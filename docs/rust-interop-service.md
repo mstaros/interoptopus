@@ -1,8 +1,8 @@
 # Rust interop service
 
-Status: **approved design**, 2026-10-17. E1 to E3 are done and E5 is in progress; progress is
-tracked in the Todo section below. Decisions confirmed on 2026-10-24 are listed under Decisions
-(2026-10-24). Since 2026-10-29 the engine writes Rust only; see Boundary with interoptopus.
+Status: **approved design**, 2026-10-17. E1 to E3 and S1 to S3 are done and E5 is in progress;
+progress is tracked in the Todo section below. Decisions confirmed on 2026-10-24 are listed under
+Decisions (2026-10-24). Since 2026-10-29 the engine writes Rust only; see Boundary with interoptopus.
 
 ## Goal
 
@@ -26,7 +26,7 @@ its own repository.
 |---|---|
 | Engine (Rust command-line tool) | This repository, `crates/rustdoc_gen` (package `interoptopus_rustdoc_gen_mps`, binary `interoptopus-rustdoc-gen`). Released on its own version line via `publish_localcargo` (0.20.0 generates facades for interoptopus 0.19); the binary is packaged with `package_rust_binary`. |
 | C# bindings | interoptopus' C# backend, run by the target's binding step, generates every C# file from the facade. |
-| C# service | `MerkleCompiler/MpsAgent.RustInteropService`, following `MpsAgent.GitService`: contract and options, an `IScriptAdapter`, an internal implementation. |
+| C# service | `MerkleCompiler/MpsAgent.RustInteropService`: a contract declared with `[assembly: ScriptService<…>]`, options bound from the package's catalog settings, and an internal implementation that runs the engine. Released on its own (`RustInteropService.Release.slnx`) against the host's script contract. |
 | Manifest, runtime and outputs | The target's repository. |
 
 ## Boundary with interoptopus
@@ -99,28 +99,47 @@ stderr.
 
 ## Service contract
 
-The lifecycle mirrors CppMcp's interop tools (`configure_interop`, `analyze_interop`,
-`get_unresolved_interop_methods`, `resolve_interop_methods`, `generate_interop`). Every call that
-writes the manifest (`Configure`, `Analyze`, `Resolve`) or generated files (`Generate`) works in
-a transaction worktree the service owns, as every repository write does (see Determinism and
-safety); the manifest path is inside it.
+Scripts reach the engine only through `Get<IRustInteropService>()`, which reads and edits the
+manifest for them: a manifest lists every public function (gix's is 320 KB), so a script
+filters it and returns only what the agent needs. The lifecycle follows CppMcp's interop tools.
 
-- `ConfigureAsync(manifestPath, configuration)`: any change invalidates readiness.
-- `AnalyzeAsync(manifestPath)`: rewrites only the manifest (items, counts and provenance);
-  returns total, automatic, unresolved and excluded counts and whether generation is ready.
-- `GetUnresolvedAsync(manifestPath)`: returns the same next batch until the manifest changes,
-  with the digest of the manifest it read.
-- `ResolveAsync(manifestPath, decisions, manifestDigest)`: each decision is checked against the
-  item's signature hash, and an item takes one decision; a manifest whose digest is no longer
-  `manifestDigest` is refused, so concurrent resolvers do not overwrite each other.
-- `GenerateAsync(manifestPath, worktreePath)`: refuses a stale manifest and, unless partial
-  generation is requested, one that is not ready; writes atomically. The service checks that
-  `worktreePath` is a transaction worktree it owns; the engine rejects output folders that are
-  absolute or lead outside the worktree, also through links, and replaces only a `mod.rs` it
-  generated.
+- `ReadAsync(manifestPath)`: the manifest without running the engine: items with their
+  signature hashes, statuses and blockers, the decisions, the summary, proposals and handle
+  candidates, the configuration as a copy to change, and the manifest's digest (SHA-256 of its
+  bytes).
+- `AnalyzeAsync(manifestPath)`: extracts, cached, and analyzes; returns the summary, whether
+  the manifest changed, whether the JSON came from the cache, and the new digest.
+- `ConfigureAsync(manifestPath, configuration, manifestDigest)` and
+  `ResolveAsync(manifestPath, decisions, manifestDigest)`: replace the configuration, or record
+  decisions (one per item, each against the item's current signature hash, replacing that
+  item's earlier decision), then analyze. A manifest whose digest is no longer
+  `manifestDigest` is refused, so concurrent writers do not overwrite each other. The engine
+  analyzes a staging copy and the manifest is replaced only when that succeeds, so a rejected
+  configuration or decision changes nothing.
+- `GenerateAsync(manifestPath, partial)`: extracts, cached, and generates into the repository
+  holding the manifest. The engine refuses a stale manifest and, unless `partial`, one that is
+  not ready, rejects output folders that are absolute or lead outside the repository, also
+  through links, and replaces only a `mod.rs` it generated.
 
-Options: `EnginePath` (override) and `CacheDirectory`. The calls are long-running, so
-scripts should run them asynchronously.
+Configuration paths (`workspace_manifest`, `rust_output`) are relative to the root of the
+repository holding the manifest.
+
+Writes follow the script platform's file guard: a worker started in a worktree on a working
+branch may change only that worktree. The service owns no worktree: scripts run with
+`workingDirectory` in a transaction worktree of the target, which is then committed or rolled
+back there. The engine writes from another process, out of the guard's sight, so the service
+checks what it will write before each call: the manifest (`Analyze`, `Configure`, `Resolve`),
+the repository root (`Generate`) and the cache directory.
+
+The engine runs as a subprocess. Its request and response are files in a temporary folder,
+which a failed command keeps; exit 1 reports the engine's error code and message, any other
+failure the end of its stderr. Cancelling a call, or ending its script run, kills the process
+tree, since cargo holds the checkout's build lock. Options, bound from the package's catalog
+settings: `EnginePath`, by default the packaged release whose requests the service sends
+(`D:\packages\interoptopus-rustdoc-gen\0.20.0\interoptopus-rustdoc-gen.exe`), and
+`CacheDirectory` (default `D:\cache\interoptopus-rustdoc-gen`), which holds the build output
+and the cached JSON: for gix about 0.13 GiB per checkout that misses the cache and 0.05 GiB per
+cache entry. A cold extract takes minutes, so scripts run those calls with `run_script_async`.
 
 ## Manifest
 
@@ -129,7 +148,7 @@ One JSON file per target repository.
 - **configuration**: workspace `Cargo.toml`, root crate, crate prefix, features, toolchain;
   interoptopus version and facade crate; the output folder for generated Rust; path of the
   hand-written runtime module; library name; type-map entries (see Type map); excluded path
-  prefixes.
+  prefixes. Paths are relative to the root of the repository holding the manifest.
 - **items**: item path, canonical signature and its hash, class, status, and every blocker
   (`reasons`).
 - **summary**, **provenance** (digests of the rustdoc JSON, dependencies included, and of the
@@ -396,9 +415,9 @@ repository.
 
 ### Service (MerkleCompiler)
 
-- [ ] S1 `MpsAgent.RustInteropService`: contract, options and adapter, following the GitService pattern.
-- [ ] S2 Engine invocation: subprocess, cancellation, logs, locating the engine binary.
-- [ ] S3 Publish, bring it into ScriptMcp, and smoke-test it from a script via `Get<IRustInteropService>()`.
+- [x] S1 `MpsAgent.RustInteropService`: contract, options and implementation (see Service contract). Integrated in MerkleCompiler at `5d2d7280` (2026-11-05). The design's `GetUnresolvedAsync` became `ReadAsync`, filtered in the script, and `GenerateAsync` lost its `worktreePath`: the worktree is the repository holding the manifest. Services are declared with `ScriptService` attributes; the `IScriptAdapter` the design named was retired on 2026-11-02.
+- [x] S2 Engine invocation: subprocess, cancellation, logs, locating the engine binary (see Service contract). The service's tests run the 0.20.0 binary over a fixture crate (extract, analyze, staged resolve and configure, generate), the first use of its command line.
+- [x] S3 Publish, bring it into ScriptMcp, and smoke-test it from a script via `Get<IRustInteropService>()`. Published `MpsAgent.RustInteropService` 1.0.0 to the local feed and ingested it (catalog revision 32). Smoke test on gix in a gitoxide transaction, rolled back (2026-11-05): analyze in 30 s with a cold cache (717 items, 213 automatic, 75 excluded, 32 resolved, 397 unresolved, not ready), partial generation unchanged (227 members emitted, 6 dropped, 397 pending), a resolve in 2.4 s from the cache, a stale digest refused, and a write from a worker on the main checkout refused by the file guard. The first attempt failed in extract: RustEditor worktrees wrote symlinks with `/` targets, which Windows cannot follow, and the cache key reads every file of a crate; RustEditor now writes `\` targets. Open: the rustdoc JSON names each dependency's `.rmeta` in the checkout's target directory (`external_crates`), so the JSON hash in the provenance differs between checkouts and cache directories, and the first analysis in another checkout rewrites it with nothing else changed.
 
 ### Dependencies
 
