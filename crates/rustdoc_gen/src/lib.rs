@@ -590,7 +590,7 @@ mod tests {
 
         let first = analyze(&request).expect("the surface is analyzed");
         assert!(first.manifest_updated);
-        assert_eq!((first.public_methods, first.public_free_functions), (24, 1));
+        assert_eq!((first.public_methods, first.public_free_functions), (33, 1));
         let manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let state = |path: &str| manifest.items.iter().find(|item| item.path == path).map(|item| (item.class, item.status));
         assert_eq!(state("demo::Repo::name"), Some((Class::Automatic, Status::Ready)));
@@ -695,6 +695,42 @@ mod inner {
             Vec::new()
         }
 
+        pub fn entry(&self) -> crate::Entry<'_> {
+            crate::Entry { name: String::new(), bits: crate::Bits(0o100644), repo: self }
+        }
+
+        pub fn mode_bits(&self) -> crate::Bits {
+            crate::Bits(0o40000)
+        }
+
+        pub fn count_bits(&self, bits: &[crate::Bits]) -> usize {
+            bits.len()
+        }
+
+        pub fn count_paths(&self, paths: &[&std::path::Path]) -> usize {
+            paths.len()
+        }
+
+        pub fn count_patterns(&self, patterns: impl IntoIterator<Item = impl Into<Vec<u8>>>) -> usize {
+            patterns.into_iter().count()
+        }
+
+        pub fn apply(&self, edits: impl IntoIterator<Item = crate::stats::Stats>) -> usize {
+            edits.into_iter().count()
+        }
+
+        pub fn listing(&self) -> crate::Listing {
+            crate::Listing { entries: Vec::new(), names: Vec::new() }
+        }
+
+        pub fn pair(&self) -> (String, u32) {
+            (String::new(), 0)
+        }
+
+        pub fn pairs(&self) -> Option<Vec<(String, crate::mode::Mode)>> {
+            None
+        }
+
         #[deprecated]
         pub fn old(&self) {}
     }
@@ -733,6 +769,19 @@ pub mod stats {
 pub struct Label<'a> {
     pub text: &'a str,
     pub data: &'a [u8],
+}
+
+pub struct Bits(pub u32);
+
+pub struct Entry<'a> {
+    pub name: String,
+    pub bits: Bits,
+    pub repo: &'a Repo,
+}
+
+pub struct Listing {
+    pub entries: Vec<stats::Stats>,
+    pub names: Vec<String>,
 }
 
 pub struct Name(String);
@@ -847,7 +896,7 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}}, "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}}, "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new() };
@@ -877,8 +926,8 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (21, 3),
-            "demo::open, seventeen Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; three items await decisions"
+            (30, 3),
+            "demo::open, twenty-six Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; three items await decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
         assert!(source.contains("pub enum ModeMode {") && source.contains("pub enum Event {"), "mirrors of a fieldless and a data enum: {source}");
@@ -896,6 +945,14 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
         assert!(source.contains("Ok(ffi::Vec::from_vec(self.inner.repo().branches().map(|item| ffi::String::from_string(item.to_string())).collect()))"), "a collected iterator: {source}");
         assert!(source.contains("Ok(ffi::Vec::from_vec(self.inner.repo().history().into_iter().map(|item| Ok::<_, runtime::Error>(to_stats_stats(&item)?)).collect::<Result<Vec<_>, _>>()?))"), "a Vec of records: {source}");
         assert!(source.contains("        .register(builtins_vec!(StatsStats))\n"), "and the helpers of its element type: {source}");
+        assert!(source.contains("pub struct Entry {\n    pub name: ffi::String,\n    pub bits: u32,\n}\n"), "a result leaves out the reference back to the handle: {source}");
+        assert!(source.contains("Ok(runtime::bits_out(&self.inner.repo().mode_bits()))"), "a custom number: {source}");
+        assert!(source.contains("&paths.iter().map(std::path::PathBuf::as_path).collect::<Vec<_>>()"), "a slice of borrowed paths: {source}");
+        assert!(source.contains("patterns.as_slice().iter().map(|value| value.as_slice().to_vec()).collect::<Vec<_>>()"), "an iterable of byte strings: {source}");
+        assert!(source.contains("edits.as_slice().iter().map(from_stats_stats).collect::<Vec<_>>()"), "an iterable of records: {source}");
+        assert!(source.contains("pub struct Listing {\n    pub entries: ffi::Vec<StatsStats>,\n    pub names: ffi::Vec<ffi::String>,\n}\n"), "`Vec` fields: {source}");
+        assert!(source.contains("pub struct PairsTuple {\n    pub item0: ffi::String,\n    pub item1: ModeMode,\n}\n"), "a tuple record: {source}");
+        assert!(source.contains("        .register(builtins_vec!(PairsTuple))\n"), "and the helpers of its `Vec`: {source}");
         assert!(
             source.contains("    pub fn rename(&mut self, name: ffi::String) -> ffi::Result<(), runtime::Error> {\n        finish(|| Ok(self.inner.update(|repo| Ok(repo.rename(name.as_str())))?))\n"),
             "a `&mut self` member runs in the holder's `update`: {source}"
@@ -929,7 +986,7 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (21, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (30, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         manifest.items[0].status = Status::Excluded;
@@ -991,6 +1048,14 @@ impl Repo {
 
 pub fn path(bytes: &ffi::Slice<u8>) -> Result<std::path::PathBuf, Error> {
     std::str::from_utf8(bytes.as_slice()).map(std::path::PathBuf::from).map_err(error)
+}
+
+pub fn bits(value: &u32) -> Result<demo::Bits, Error> {
+    Ok(demo::Bits(*value))
+}
+
+pub fn bits_out(bits: &demo::Bits) -> u32 {
+    bits.0
 }
 "#;
 

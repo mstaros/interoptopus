@@ -36,8 +36,11 @@
 //! A public struct whose named fields are all public crosses the same way, as a record: its mirror
 //! has the same fields, `to_<mirror>` copies them, and `from_<mirror>` builds an owned struct that
 //! is not `#[non_exhaustive]` from primitives, text, bytes, parsed text, custom values with a text
-//! carrier, options and nested mirrors. A `from_<mirror>` returns a `Result` when a payload or
-//! field parses.
+//! or number carrier, options and nested mirrors. A `from_<mirror>` returns a `Result` when a
+//! payload or field parses. A result's mirror leaves out a shared reference back to the runtime
+//! handle, which the caller holds, and copies `Vec` fields item by item. A tuple result crosses
+//! as a record generated for it, named after the member (`PairTuple` for a member `pair`), with
+//! fields `item0`, `item1`, …
 //!
 //! A type mapped to `string` or `bytes` other than `String` (the convert kind) converts through the
 //! traits its crate's rustdoc lists: text in through `FromStr` or `TryFrom<&str>` and out through
@@ -47,9 +50,11 @@
 //! converted value. A type from a crate without rustdoc, such as bstr's, is assumed to parse and
 //! display, and to convert from and dereference to bytes.
 //!
-//! An iterable parameter, `impl IntoIterator<Item = T>`, crosses as an `ffi::Slice` of `T`'s FFI
-//! form and is collected into a `Vec` before the call; items cross as primitives, text, parsed
-//! text and custom values, not as nested slices or mirrors.
+//! An iterable parameter (`impl IntoIterator<Item = T>`), a slice parameter (`&[T]`) and a `Vec<T>`
+//! parameter cross as an `ffi::Slice` of `T`'s FFI form and are collected into a `Vec` before the
+//! call, which a slice parameter borrows; items cross as primitives, text, parsed text, custom
+//! values, bytes and paths (as nested slices) and mirrors, and a borrowed path borrows from the
+//! paths converted first.
 //!
 //! A `Vec<T>` result crosses as an `ffi::Vec` of `T`'s FFI form, each item converted on its own,
 //! and so does the `impl Iterator<Item = T>` result, also inside an `Option` or a `Result`, of an
@@ -165,6 +170,8 @@ struct Member {
     mirrors: BTreeSet<(String, Flow)>,
     /// The FFI element types of its `ffi::Vec` results.
     vectors: BTreeSet<String>,
+    /// The records generated for its tuple results: name and definition.
+    tuples: Vec<(String, String)>,
 }
 
 /// A function's fate.
@@ -215,8 +222,9 @@ enum Conv {
     /// An enum or a record built back from its mirror by the named conversion, which returns a
     /// `Result` when `fallible`; `borrowed` passes a reference.
     Mirror { function: String, borrowed: bool, fallible: bool },
-    /// An iterable collected from a slice, each element converted by the inner conversion.
-    Slice(Box<Self>),
+    /// A slice collected into a `Vec`, each element converted by `element`; `borrowed` passes a
+    /// reference to it, for a slice parameter.
+    Slice { element: Box<Self>, borrowed: bool },
 }
 
 /// A lowered parameter: the FFI type and how it converts.
@@ -237,7 +245,7 @@ impl Input {
 ///
 /// The path of a function the emitter cannot lower, with the reason.
 pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (String, String)> {
-    let emitter = Emitter { context, service: service_name(context.classifier), used: RefCell::default(), vectors: RefCell::default() };
+    let emitter = Emitter::new(context);
     let mut kept: BTreeMap<(Place, String), Member> = BTreeMap::new();
     let mut dropped = Vec::new();
     for function in functions {
@@ -281,7 +289,7 @@ pub fn verdict(function: &Function, context: &Context<'_>) -> Verdict {
 #[must_use]
 pub fn rebuilt_verdict(function: &Function, context: &Context<'_>) -> Verdict {
     let mut verdict = context.classifier.classify(function);
-    let emitter = Emitter { context, service: service_name(context.classifier), used: RefCell::default(), vectors: RefCell::default() };
+    let emitter = Emitter::new(context);
     let lifted = match function.receiver {
         Receiver::Exclusive => Some(crate::classify::Category::MutHandle),
         Receiver::Value => Some(crate::classify::Category::Builder),
@@ -309,7 +317,7 @@ fn lowered(function: &Function, context: &Context<'_>, verdict: Verdict) -> Verd
     if verdict.class != Class::Automatic {
         return verdict;
     }
-    let emitter = Emitter { context, service: service_name(context.classifier), used: RefCell::default(), vectors: RefCell::default() };
+    let emitter = Emitter::new(context);
     match emitter.member(function) {
         Ok(Planned::Member(_)) => verdict,
         Ok(Planned::Dropped(why)) | Err(why) => Verdict { class: Class::Decision, reasons: vec![Reason::lowering(why)] },
@@ -333,6 +341,25 @@ struct Emitter<'a> {
     used: RefCell<BTreeSet<(String, Flow)>>,
     /// The FFI element types of the `ffi::Vec` results of the member being lowered.
     vectors: RefCell<BTreeSet<String>>,
+    /// The member being lowered: the name its tuple record takes, and its path.
+    current: RefCell<(String, String)>,
+    /// The records generated for the tuple results of the member being lowered: name and
+    /// definition.
+    tuples: RefCell<Vec<(String, String)>>,
+}
+
+impl<'a> Emitter<'a> {
+    fn new(context: &'a Context<'a>) -> Self {
+        let service = service_name(context.classifier);
+        Self { context, service, used: RefCell::default(), vectors: RefCell::default(), current: RefCell::default(), tuples: RefCell::default() }
+    }
+
+    /// Forgets what the previous member used.
+    fn reset(&self) {
+        self.used.borrow_mut().clear();
+        self.vectors.borrow_mut().clear();
+        self.tuples.borrow_mut().clear();
+    }
 }
 
 impl Emitter<'_> {
@@ -370,8 +397,7 @@ impl Emitter<'_> {
 
     fn member(&self, function: &Function) -> Result<Planned, String> {
         let function = &self.context.classifier.transparent(function);
-        self.used.borrow_mut().clear();
-        self.vectors.borrow_mut().clear();
+        self.reset();
         let owner = self.handle_owner(function);
         // Associated functions of a keyed type have no key to rebuild from; they are free functions.
         let keyed_owner = self.keyed_owner(function).filter(|_| function.receiver != Receiver::None);
@@ -457,6 +483,8 @@ impl Emitter<'_> {
             (Place::Service, escaped(&member_name), "", "Self".to_owned(), holder)
         } else {
             let unit = Type::Tuple(Vec::new());
+            let base = if method { member_name.clone() } else { free_name(&function.path) };
+            *self.current.borrow_mut() = (base, item_path(&function.path).to_owned());
             let (returns, value) = self.output(function, function.output.as_ref().unwrap_or(&unit), &call)?;
             if persistent {
                 let accessor = accessor.as_deref().unwrap_or_default();
@@ -472,9 +500,8 @@ impl Emitter<'_> {
             parameters.insert(0, receiver.to_owned());
         }
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &setup, &value);
-        let mirrors = self.used.take();
-        let vectors = self.vectors.take();
-        Ok(Planned::Member(Box::new(Member { place, name, rank, path: function.path.clone(), source, mirrors, vectors })))
+        let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
+        Ok(Planned::Member(Box::new(Member { place, name, rank, path: function.path.clone(), source, mirrors, vectors, tuples })))
     }
 
     fn input(&self, function: &Function, ty: &Type) -> Result<Input, String> {
@@ -510,6 +537,7 @@ impl Emitter<'_> {
                         Ok(Input { ffi: format!("ffi::Option<{}>", inner.ffi), conv: Conv::Option(Box::new(inner.conv)) })
                     }
                     ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(Input::new("ffi::Slice<u8>", Conv::BytesOwned)),
+                    ("alloc::vec::Vec", [item]) => self.slice_input(function, item, false),
                     ("alloc::boxed::Box", [inner]) => {
                         let inner = self.input(function, inner)?;
                         Ok(Input { ffi: inner.ffi, conv: Conv::Boxed(Box::new(inner.conv)) })
@@ -533,6 +561,7 @@ impl Emitter<'_> {
             Type::Primitive(name) if name == "str" => Ok(Input::new("ffi::String", Conv::Str)),
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok(Input::new(name, Conv::Ref)),
             Type::Slice(element) if is_byte(element) => Ok(Input::new("ffi::Slice<u8>", Conv::Bytes)),
+            Type::Slice(element) => self.slice_input(function, element, true),
             Type::ResolvedPath(path) => {
                 let canonical = self.context.renderer.path(path);
                 match self.mapped_input(&canonical, self.mapping(&canonical), true)? {
@@ -551,7 +580,7 @@ impl Emitter<'_> {
         let unsupported = || format!("generic parameter `{}`", self.context.renderer.bounds(bounds));
         let Some(Conversion { mapping, borrowed }) = self.context.classifier.conversion(bounds) else {
             return match self.context.classifier.iterable_item(bounds) {
-                Some(item) => self.slice_input(function, item),
+                Some(item) => self.slice_input(function, item, false),
                 None => Err(unsupported()),
             };
         };
@@ -564,14 +593,14 @@ impl Emitter<'_> {
         }
     }
 
-    /// An iterable parameter: a slice of its items' FFI form, each converted on its own and
-    /// collected into a `Vec`.
-    fn slice_input(&self, function: &Function, item: &Type) -> Result<Input, String> {
+    /// An iterable, slice or `Vec` parameter: a slice of its items' FFI form, each converted on
+    /// its own and collected into a `Vec`, which a slice parameter (`borrowed`) borrows.
+    fn slice_input(&self, function: &Function, item: &Type, borrowed: bool) -> Result<Input, String> {
         let element = self.input(function, item)?;
         if element_adapter(&element.conv).is_none() {
             return Err(format!("an iterable of {}", self.rendered(item)));
         }
-        Ok(Input { ffi: format!("ffi::Slice<{}>", element.ffi), conv: Conv::Slice(Box::new(element.conv)) })
+        Ok(Input { ffi: format!("ffi::Slice<{}>", element.ffi), conv: Conv::Slice { element: Box::new(element.conv), borrowed } })
     }
 
     /// The FFI type of a result and the conversion of `value` into it.
@@ -579,6 +608,7 @@ impl Emitter<'_> {
         match ty {
             Type::Generic(name) if name == "Self" => self.owner_output(function, value, ty),
             Type::Tuple(types) if types.is_empty() => Ok(("()".to_owned(), value.to_owned())),
+            Type::Tuple(types) => self.tuple_output(types, value),
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), value.to_owned())),
             // The handle a `&mut self` method returns stays in the holder: there is nothing to return.
             Type::BorrowedRef { is_mutable: true, type_, .. }
@@ -617,6 +647,29 @@ impl Emitter<'_> {
             },
             _ => Err(self.rendered(ty)),
         }
+    }
+
+    /// A tuple result as the record generated for it, named after the member (`{Member}Tuple`),
+    /// with fields `item0`, `item1`, … converted like record fields. A `match` keeps the
+    /// temporaries the tuple borrows alive.
+    fn tuple_output(&self, types: &[Type], value: &str) -> Result<(String, String), String> {
+        if !self.tuples.borrow().is_empty() {
+            return Err("a second tuple in one result".to_owned());
+        }
+        let (member, path) = self.current.borrow().clone();
+        let name = format!("{}Tuple", pascal(&member));
+        let mut fields = Vec::new();
+        let mut values = Vec::new();
+        for (index, ty) in types.iter().enumerate() {
+            let (ffi, convert) = self.payload_out(ty, &format!("field{index}")).map_err(|why| format!("tuple item {index}: {why}"))?;
+            fields.push(format!("    pub item{index}: {ffi},\n"));
+            values.push(format!("item{index}: {convert}"));
+        }
+        let bindings: Vec<String> = (0..types.len()).map(|index| format!("field{index}")).collect();
+        let pattern = if bindings.len() == 1 { format!("({},)", bindings[0]) } else { format!("({})", bindings.join(", ")) };
+        let definition = format!("\n/// The tuple `{path}` returns.\n#[ffi]\n#[derive(Clone)]\npub struct {name} {{\n{}}}\n", fields.concat());
+        self.tuples.borrow_mut().push((name.clone(), definition));
+        Ok((name.clone(), format!("match &({value}) {{ {pattern} => {name} {{ {} }} }}", values.join(", "))))
     }
 
     /// A mapped type as a parameter, owned or borrowed; `None` when it does not cross.
@@ -828,7 +881,7 @@ impl Emitter<'_> {
             return None;
         }
         let lowered = self.mirror_name(canonical).and_then(|name| {
-            for (field, ty) in structure.map_or(&[][..], |def| def.fields.as_slice()) {
+            for (field, ty) in structure.map(|def| self.mirrored_fields(def)).unwrap_or_default() {
                 self.payload_out(ty, "field").map_err(|why| format!("`{canonical}`, field `{field}`: {why}"))?;
             }
             for variant in enumeration.map_or(&[][..], |def| def.variants.as_slice()) {
@@ -843,6 +896,12 @@ impl Emitter<'_> {
             Ok((name.clone(), format!("to_{}(&{value})?", snake(&name))))
         });
         Some(lowered)
+    }
+
+    /// A record's fields as its mirror carries them: a shared reference back to the runtime handle
+    /// is left out, since the caller holds the handle.
+    fn mirrored_fields<'d>(&self, def: &'d StructDef) -> Vec<&'d (String, Type)> {
+        def.fields.iter().filter(|(_, ty)| !self.context.classifier.handle_reference(ty)).collect()
     }
 
     /// The FFI type of a payload field and its conversion from `binding`, a reference to it.
@@ -865,6 +924,18 @@ impl Emitter<'_> {
         let canonical = self.context.renderer.path(path);
         match (canonical.as_str(), type_args(path).as_slice()) {
             ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(bytes_out(binding)),
+            ("alloc::vec::Vec", [item]) => {
+                let (ffi, convert) = self.payload_out(item, "item")?;
+                self.vectors.borrow_mut().insert(ffi.clone());
+                let collected = if convert == "*item" {
+                    format!("{binding}.iter().copied().collect()")
+                } else if convert.contains('?') {
+                    format!("{binding}.iter().map(|item| Ok::<_, runtime::Error>({convert})).collect::<Result<Vec<_>, _>>()?")
+                } else {
+                    format!("{binding}.iter().map(|item| {convert}).collect()")
+                };
+                Ok((format!("ffi::Vec<{ffi}>"), format!("ffi::Vec::from_vec({collected})")))
+            }
             ("core::option::Option", [inner]) => {
                 let (ffi, convert) = self.payload_out(inner, "value")?;
                 let mapped = if convert.contains('?') {
@@ -921,8 +992,8 @@ impl Emitter<'_> {
                             };
                             Ok(("ffi::String".to_owned(), format!("{}.map_err(runtime::error)?", parse_text(binding, try_from))))
                         }
-                        Some(Mapping::Custom(custom)) if custom.ffi == Carrier::String => {
-                            Ok(("ffi::String".to_owned(), format!("runtime::{}({binding})?", custom.into_rust)))
+                        Some(Mapping::Custom(custom)) if custom.ffi != Carrier::Bytes => {
+                            Ok((carrier_in(custom.ffi).to_owned(), format!("runtime::{}({binding})?", custom.into_rust)))
                         }
                         Some(_) => Err(format!("{} cannot be built from a mirror yet", self.rendered(ty))),
                         None => match self.mirror_input(&canonical, false)? {
@@ -1007,9 +1078,9 @@ impl Emitter<'_> {
 
     /// The `#[ffi]` mirror of a struct.
     fn mirror_struct(&self, out: &mut String, name: &str, def: &StructDef, path: &str) -> Result<(), String> {
-        let fields = def
-            .fields
-            .iter()
+        let fields = self
+            .mirrored_fields(def)
+            .into_iter()
             .map(|(field, ty)| {
                 self.payload_out(ty, "field").map(|(ffi, _)| format!("    pub {}: {ffi},", mirror_field(field))).map_err(|why| format!("field `{field}`: {why}"))
             })
@@ -1028,9 +1099,9 @@ impl Emitter<'_> {
 
     /// `to_<mirror>`, which copies a struct into its mirror.
     fn struct_out(&self, out: &mut String, name: &str, def: &StructDef, path: &str) -> Result<(), String> {
-        let patterns: Vec<String> = def.fields.iter().enumerate().map(|(index, (field, _))| format!("{}: field{index}", raw(field))).collect();
-        let values = def
-            .fields
+        let fields = self.mirrored_fields(def);
+        let patterns: Vec<String> = fields.iter().enumerate().map(|(index, (field, _))| format!("{}: field{index}", raw(field))).collect();
+        let values = fields
             .iter()
             .enumerate()
             .map(|(index, (field, ty))| {
@@ -1246,13 +1317,18 @@ impl Emitter<'_> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "#![allow(clippy::needless_question_mark, clippy::needless_borrow, clippy::unit_arg, clippy::unnecessary_wraps, clippy::enum_variant_names, clippy::upper_case_acronyms, clippy::large_enum_variant, reason = \"generated wrappers and mirrors share one shape\")]"
+            "#![allow(clippy::needless_question_mark, clippy::needless_borrow, clippy::unit_arg, clippy::unnecessary_wraps, clippy::enum_variant_names, clippy::upper_case_acronyms, clippy::large_enum_variant, clippy::match_single_binding, reason = \"generated wrappers and mirrors share one shape\")]"
         );
         let _ = writeln!(out);
         let _ = writeln!(out, "use interoptopus::inventory::RustInventory;");
         // An `ffi::Vec` of a mirror needs helpers only this module can register.
-        let mirrors: BTreeSet<String> =
-            members.iter().flat_map(|member| member.mirrors.iter()).filter_map(|(canonical, _)| self.mirror_name(canonical).ok()).collect();
+        let tuples: Vec<&(String, String)> = members.iter().flat_map(|member| member.tuples.iter()).collect();
+        let mirrors: BTreeSet<String> = members
+            .iter()
+            .flat_map(|member| member.mirrors.iter())
+            .filter_map(|(canonical, _)| self.mirror_name(canonical).ok())
+            .chain(tuples.iter().map(|(name, _)| name.clone()))
+            .collect();
         let vectors: BTreeSet<&String> = members.iter().flat_map(|member| member.vectors.iter()).filter(|element| mirrors.contains(*element)).collect();
         let mut imports = vec!["ffi"];
         if !vectors.is_empty() {
@@ -1280,6 +1356,9 @@ impl Emitter<'_> {
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "}}");
         out.push_str(&self.mirror_items(members)?);
+        for (_, definition) in &tuples {
+            out.push_str(definition);
+        }
         if !service.is_empty() {
             let _ = writeln!(out);
             let _ = writeln!(out, "/// The runtime handle.");
@@ -1409,10 +1488,16 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
         Conv::Boxed(inner) => format!("Box::new({})", argument(name, inner, service, setup)),
         Conv::Cow(inner) => format!("std::borrow::Cow::Borrowed({})", argument(name, inner, service, setup)),
         Conv::Mirror { function, borrowed, fallible } => format!("{}{function}(&{name}){}", if *borrowed { "&" } else { "" }, if *fallible { "?" } else { "" }),
-        Conv::Slice(element) => {
+        Conv::Slice { element, borrowed } => {
             let Some((adapter, fallible)) = element_adapter(element) else { unreachable!("only convertible elements pass lowering") };
             let collect = if fallible { ".collect::<Result<Vec<_>, runtime::Error>>()?" } else { ".collect::<Vec<_>>()" };
-            format!("{name}.as_slice().iter(){adapter}{collect}")
+            let mut collected = format!("{name}.as_slice().iter(){adapter}{collect}");
+            // Borrowed items borrow from the values converted first.
+            if let Some(reference) = element_reference(element) {
+                setup.push(format!("let {name} = {collected};"));
+                collected = format!("{name}.iter(){reference}.collect::<Vec<_>>()");
+            }
+            if *borrowed { format!("&{collected}") } else { collected }
         }
         Conv::Option(inner) => {
             setup.push(format!("let {name} = {name}.into_option();"));
@@ -1433,7 +1518,7 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
                 Conv::Custom { function, borrowed } => (format!("runtime::{function}(value)"), true, if *borrowed { ".as_deref()" } else { "" }),
                 Conv::Mirror { function, fallible, .. } => (format!("{function}(value)"), *fallible, ""),
                 Conv::Option(_) => unreachable!("nested options are rejected when lowering"),
-                Conv::Keyed { .. } | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice(_) => {
+                Conv::Keyed { .. } | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } => {
                     unreachable!("only simple optional parameters pass lowering")
                 }
             };
@@ -1448,17 +1533,31 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
 }
 
 /// The iterator adapter converting each element of a slice, and whether it yields `Result`s; the
-/// elements are references to the FFI items. Items that would cross as nested slices (bytes,
-/// paths) or need setup (keyed handles, mirrors) are not lowered.
+/// elements are references to the FFI items, and a borrowed path converts to the path it borrows
+/// (see [`element_reference`]). Keyed handles, other borrowed items and bytes built by inference
+/// are not lowered.
 fn element_adapter(conv: &Conv) -> Option<(String, bool)> {
     Some(match conv {
         Conv::Same => (".copied()".to_owned(), false),
         Conv::Str => (".map(|value| value.as_str())".to_owned(), false),
         Conv::Text => (".map(|value| value.as_str().to_owned())".to_owned(), false),
+        Conv::Bytes => (".map(|value| value.as_slice())".to_owned(), false),
+        Conv::BytesOwned => (".map(|value| value.as_slice().to_vec())".to_owned(), false),
         Conv::Parse { try_from, borrowed: false } => (format!(".map(|value| {}.map_err(runtime::error))", parse_text("value", *try_from)), true),
         Conv::Custom { function, borrowed: false } => (format!(".map(runtime::{function})"), true),
+        Conv::Path { .. } => (".map(runtime::path)".to_owned(), true),
+        Conv::Mirror { function, fallible, borrowed: false } => (format!(".map({function})"), *fallible),
         _ => return None,
     })
+}
+
+/// For a borrowed path item, the adapter borrowing each path [`element_adapter`] converted, once
+/// they are collected.
+const fn element_reference(conv: &Conv) -> Option<&'static str> {
+    match conv {
+        Conv::Path { borrowed: true } => Some(".map(std::path::PathBuf::as_path)"),
+        _ => None,
+    }
 }
 
 /// Text in `name` parsed into the parameter's type, by inference.
@@ -1498,6 +1597,7 @@ const fn carrier_in(carrier: Carrier) -> &'static str {
     match carrier {
         Carrier::String => "ffi::String",
         Carrier::Bytes => "ffi::Slice<u8>",
+        Carrier::U32 => "u32",
     }
 }
 
@@ -1506,6 +1606,7 @@ const fn carrier_out(carrier: Carrier) -> &'static str {
     match carrier {
         Carrier::String => "ffi::String",
         Carrier::Bytes => "ffi::Vec<u8>",
+        Carrier::U32 => "u32",
     }
 }
 
@@ -1528,6 +1629,16 @@ fn free_name(path: &str) -> String {
 fn parameter_name(name: &str, index: usize) -> String {
     let valid = !name.is_empty() && name != "_" && name.chars().all(|c| c.is_alphanumeric() || c == '_');
     if valid { escaped(name) } else { format!("arg{index}") }
+}
+
+/// `head_prior_names` becomes `HeadPriorNames`.
+fn pascal(name: &str) -> String {
+    name.split('_')
+        .map(|part| {
+            let mut chars = part.chars();
+            chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+        })
+        .collect()
 }
 
 /// `ThreadSafeStore` becomes `thread_safe_store`.
@@ -1804,12 +1915,11 @@ mod tests {
         let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
         let reshape = function("demo::Repo::reshape", Some("demo::Repo"), Receiver::Shared, vec![("shape", ty(18))], None);
         let shape = function("demo::Repo::shape", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(ty(18)));
-        for (function, detail) in [(reshape, "`demo::Shape`, variant `Maybe`"), (shape, "`demo::Shape`, variant `Maybe`")] {
-            assert_eq!(classifier.classify(&function).class, Class::Automatic, "the classifier passes `{}`", function.path);
-            let verdict = verdict(&function, &context);
-            assert_eq!(verdict.reasons[0].category, crate::classify::Category::Lowering, "{verdict:?}");
-            assert!(verdict.reasons[0].detail.contains(detail), "{verdict:?}");
-        }
+        assert_eq!(classifier.classify(&reshape).class, Class::Automatic, "the classifier passes `reshape`");
+        let reshaped = verdict(&reshape, &context);
+        assert_eq!(reshaped.reasons[0].category, crate::classify::Category::Lowering, "{reshaped:?}");
+        assert!(reshaped.reasons[0].detail.contains("`demo::Shape`, variant `Maybe`"), "a `Vec` payload cannot be built back: {reshaped:?}");
+        assert_eq!(verdict(&shape, &context).class, Class::Automatic, "a `Vec` payload crosses as a result");
     }
 
     #[test]
@@ -1913,14 +2023,61 @@ mod tests {
         assert!(source.contains("self.inner.repo().merge(ids.as_slice().iter().map(runtime::oid).collect::<Result<Vec<_>, runtime::Error>>()?)"), "{source}");
         let renderer = renderer();
         let types = types();
-        let implementations = Implementations::default();
+        let implementations = records();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
         let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
-        let paths = iterable(Type::ImplTrait(vec![bound(6, vec![GenericArg::Type(ty(7))])]));
-        let add = function("demo::Repo::add", Some("demo::Repo"), Receiver::Shared, vec![("paths", paths)], None);
-        let verdict = verdict(&add, &context);
-        assert_eq!(verdict.class, Class::Decision, "byte items would cross as nested slices");
-        assert!(verdict.reasons[0].detail.contains("an iterable of"), "{:?}", verdict.reasons);
+        let patterns = iterable(Type::ImplTrait(vec![bound(6, vec![GenericArg::Type(ty(7))])]));
+        let stage = function("demo::Repo::stage", Some("demo::Repo"), Receiver::Shared, vec![("patterns", patterns)], None);
+        assert_eq!(verdict(&stage, &context).class, Class::Automatic, "byte items cross as nested slices");
+        let checkout = function("demo::Repo::checkout", Some("demo::Repo"), Receiver::Shared, vec![("paths", shared(Type::Slice(Box::new(shared(ty(2))))))], None);
+        let bases = function("demo::Repo::bases", Some("demo::Repo"), Receiver::Shared, vec![("ids", shared(Type::Slice(Box::new(ty(11)))))], None);
+        let save = function("demo::Repo::save", Some("demo::Repo"), Receiver::Shared, vec![("stats", generic(15, vec![ty(19)]))], None);
+        let source = emit(&[&stage, &checkout, &bases, &save], &context).expect("the functions lower").source;
+        assert!(source.contains("pub fn stage(&self, patterns: ffi::Slice<ffi::Slice<u8>>)"), "{source}");
+        assert!(source.contains("self.inner.repo().stage(patterns.as_slice().iter().map(|value| value.as_slice()).collect::<Vec<_>>())"), "{source}");
+        assert!(
+            source.contains("            let paths = paths.as_slice().iter().map(runtime::path).collect::<Result<Vec<_>, runtime::Error>>()?;\n            Ok(self.inner.repo().checkout(&paths.iter().map(std::path::PathBuf::as_path).collect::<Vec<_>>()))\n"),
+            "borrowed paths borrow from the paths converted first: {source}"
+        );
+        assert!(source.contains("self.inner.repo().bases(&ids.as_slice().iter().map(runtime::oid).collect::<Result<Vec<_>, runtime::Error>>()?)"), "a slice parameter borrows the collected values: {source}");
+        assert!(source.contains("pub fn save(&self, stats: ffi::Slice<Stats>)"), "{source}");
+        assert!(source.contains("self.inner.repo().save(stats.as_slice().iter().map(from_stats).collect::<Vec<_>>())"), "a `Vec` of mirrors: {source}");
+    }
+
+    #[test]
+    fn records_leave_out_the_handle_and_tuples_cross_as_records() {
+        let mut types = types();
+        let size = Mapping::Custom(Custom { ffi: Carrier::U32, into_rust: "size".to_owned(), into_ffi: "size_out".to_owned() });
+        types.insert("demo::Opaque".to_owned(), size);
+        let field = |name: &str, ty: Type| (name.to_owned(), ty);
+        let chunk = StructDef {
+            public: "demo::Chunk".to_owned(),
+            fields: vec![field("size", ty(25)), field("names", generic(15, vec![ty(1)])), field("repo", shared(ty(4)))],
+            borrows: true,
+            constructible: true,
+            generic: false,
+        };
+        let implementations = records().with_struct("demo::Chunk", chunk);
+        let renderer = renderer();
+        let classifier = Classifier::new(&renderer, &types, &[], &implementations);
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let chunk = function("demo::Repo::chunk", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(ty(24)));
+        let store = function("demo::Repo::store", Some("demo::Repo"), Receiver::Shared, vec![("chunk", ty(24))], None);
+        let pairs = function("demo::Repo::pairs", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(generic(15, vec![Type::Tuple(vec![ty(25), ty(16)])])));
+        assert_eq!(verdict(&chunk, &context).class, Class::Automatic, "a result leaves the handle out");
+        assert!(verdict(&store, &context).reasons[0].detail.ends_with("demo::Chunk: field `repo` holds the runtime handle"), "a parameter cannot be built without it");
+        let source = emit(&[&chunk, &pairs], &context).expect("the functions lower").source;
+        assert!(source.contains("pub struct Chunk {\n    pub size: u32,\n    pub names: ffi::Vec<ffi::String>,\n}\n"), "{source}");
+        assert!(
+            source.contains("    let demo::Chunk { size: field0, names: field1, .. } = value;\n    Ok(Chunk { size: runtime::size_out(&field0), names: ffi::Vec::from_vec(field1.iter().map(|item| ffi::String::from_string(item.to_string())).collect()) })\n"),
+            "{source}"
+        );
+        assert!(source.contains("/// The tuple `demo::Repo::pairs` returns.\n#[ffi]\n#[derive(Clone)]\npub struct PairsTuple {\n    pub item0: u32,\n    pub item1: Mode,\n}\n"), "{source}");
+        assert!(
+            source.contains("Ok(ffi::Vec::from_vec(self.inner.repo().pairs().into_iter().map(|item| Ok::<_, runtime::Error>(match &(item) { (field0, field1) => PairsTuple { item0: runtime::size_out(&field0), item1: to_mode(&field1)? } })).collect::<Result<Vec<_>, _>>()?))"),
+            "{source}"
+        );
+        assert!(source.contains("        .register(builtins_vec!(PairsTuple))\n"), "a Vec of a tuple record registers its helpers: {source}");
     }
 
     #[test]

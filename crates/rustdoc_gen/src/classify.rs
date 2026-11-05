@@ -99,6 +99,8 @@ pub enum Carrier {
     String,
     /// Bytes: `ffi::Slice<u8>` in, `ffi::Vec<u8>` out.
     Bytes,
+    /// A number: `u32` both ways.
+    U32,
 }
 
 /// How a generic parameter is satisfied.
@@ -988,6 +990,8 @@ impl<'a> Classifier<'a> {
         match ty {
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok(()),
             Type::Tuple(types) if types.is_empty() => Ok(()),
+            // A tuple result crosses as a record generated for it.
+            Type::Tuple(types) if position == Position::Output => types.iter().try_for_each(|ty| self.value(ty, function, position)),
             Type::Generic(name) if name == "Self" => self.owner_value(function),
             Type::ResolvedPath(path) => self.resolved(path, function, position),
             Type::BorrowedRef { is_mutable: false, type_, .. } => self.borrowed(type_, function, position),
@@ -1035,6 +1039,8 @@ impl<'a> Classifier<'a> {
         match inner {
             Type::Primitive(name) if name == "str" || PRIMITIVES.contains(&name.as_str()) => Ok(()),
             Type::Slice(element) if is_byte(element) => Ok(()),
+            // A slice parameter crosses as a slice of its items.
+            Type::Slice(element) if position == Position::Input => self.value(element, function, position),
             Type::ResolvedPath(path) if self.types.contains_key(&self.renderer.path(path)) => match self.types.get(&self.renderer.path(path)) {
                 Some(Mapping::Handle) if position == Position::Input => {
                     Err(Reason::new(Category::Receiver, "takes the runtime handle as a parameter"))
@@ -1089,7 +1095,8 @@ impl<'a> Classifier<'a> {
 
     /// Whether a struct crosses as its mirror: it needs a mirror name, no type parameters, at least
     /// one field, no field holding the runtime handle and no recursion, and every field must cross
-    /// in `position`; as a parameter it must also be owned and buildable.
+    /// in `position`; as a parameter it must also be owned and buildable. A result leaves out a
+    /// shared reference back to the runtime handle, which the caller holds.
     fn recorded(&self, canonical: &str, def: &StructDef, function: &Function, position: Position) -> Result<(), Reason> {
         let blocked = |category: Category, detail: &str| Err(Reason::new(category, format!("{canonical}: {detail}")).about(Some(canonical)));
         if def.generic {
@@ -1101,7 +1108,9 @@ impl<'a> Classifier<'a> {
         if def.fields.is_empty() {
             return blocked(Category::Unsupported, "a struct without fields");
         }
-        if let Some((field, _)) = def.fields.iter().find(|(_, ty)| self.holds_handle(ty)) {
+        let fields: Vec<&(String, Type)> = def.fields.iter().filter(|(_, ty)| position == Position::Input || !self.handle_reference(ty)).collect();
+        let holding = fields.iter().find(|(_, ty)| self.holds_handle(ty)).copied().or_else(|| def.fields.first().filter(|_| fields.is_empty()));
+        if let Some((field, _)) = holding {
             return blocked(Category::Unmapped, &format!("field `{field}` holds the runtime handle"));
         }
         if position == Position::Input && def.borrows {
@@ -1110,11 +1119,11 @@ impl<'a> Classifier<'a> {
         if position == Position::Input && !def.constructible {
             return blocked(Category::Unmapped, "`#[non_exhaustive]`, so its mirror cannot build it");
         }
-        if self.visiting.borrow().iter().any(|path| path == canonical) || def.fields.iter().any(|(_, ty)| mentions_self(ty)) {
+        if self.visiting.borrow().iter().any(|path| path == canonical) || fields.iter().any(|(_, ty)| mentions_self(ty)) {
             return blocked(Category::Unsupported, "a recursive struct");
         }
         self.visiting.borrow_mut().push(canonical.to_owned());
-        let checked = def.fields.iter().try_for_each(|(field, ty)| {
+        let checked = fields.iter().try_for_each(|(field, ty)| {
             self.value(ty, function, position).map_err(|reason| Reason { detail: format!("{canonical}: field `{field}`: {}", reason.detail), ..reason })
         });
         self.visiting.borrow_mut().pop();
@@ -1134,6 +1143,14 @@ impl<'a> Classifier<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether `ty` is a shared reference to a type mapped to the runtime handle: a field a
+    /// record's mirror leaves out of a result, since the caller holds the handle.
+    #[must_use]
+    pub fn handle_reference(&self, ty: &Type) -> bool {
+        matches!(ty, Type::BorrowedRef { is_mutable: false, type_, .. }
+            if matches!(type_.as_ref(), Type::ResolvedPath(path) if self.types.get(&self.renderer.path(path)) == Some(&Mapping::Handle)))
     }
 
     fn owner_value(&self, function: &Function) -> Result<(), Reason> {
@@ -1490,6 +1507,7 @@ mod tests {
             (29, "core::clone::Clone"),
             (30, "demo::Name"),
             (31, "core::convert::Into"),
+            (32, "demo::Entry"),
         ])
     }
 
@@ -1588,7 +1606,8 @@ mod tests {
         assert_eq!(implementations.mirror("demo_hash::Kind"), Some("HashKind"));
     }
 
-    /// A record, a borrowed view, a struct holding the runtime handle and a `#[non_exhaustive]` one.
+    /// A record, a borrowed view, a struct holding only the runtime handle, one holding a
+    /// reference back to it beside its data, and a `#[non_exhaustive]` one.
     fn records() -> Implementations {
         let record = |public: &str, fields: Vec<(&str, Type)>| StructDef {
             public: public.to_owned(),
@@ -1600,8 +1619,14 @@ mod tests {
         let stats = record("demo::Stats", vec![("count", Type::Primitive("u32".to_owned())), ("mode", resolved(15, Vec::new()))]);
         let label = StructDef { borrows: true, ..record("demo::Label", vec![("text", shared(Type::Primitive("str".to_owned())))]) };
         let holder = record("demo::Holder", vec![("repo", shared(resolved(14, Vec::new())))]);
+        let entry = record("demo::Entry", vec![("count", Type::Primitive("u32".to_owned())), ("repo", shared(resolved(14, Vec::new())))]);
         let open = StructDef { constructible: false, ..record("demo::Open", vec![("flag", Type::Primitive("bool".to_owned()))]) };
-        enums().with_struct("demo::Stats", stats).with_struct("demo::Label", label).with_struct("demo::Holder", holder).with_struct("demo::Open", open)
+        enums()
+            .with_struct("demo::Stats", stats)
+            .with_struct("demo::Label", label)
+            .with_struct("demo::Holder", holder)
+            .with_struct("demo::Entry", entry)
+            .with_struct("demo::Open", open)
     }
 
     #[test]
@@ -1619,7 +1644,26 @@ mod tests {
         assert!(parameter(22)[0].detail.ends_with("demo::Open: `#[non_exhaustive]`, so its mirror cannot build it"), "{:?}", parameter(22));
         let holder = result(21);
         assert_eq!((holder[0].category, holder[0].detail.as_str()), (Category::Unmapped, "demo::Holder: field `repo` holds the runtime handle"));
+        assert!(result(32).is_empty(), "a result leaves out the reference back to the handle");
+        assert!(parameter(32)[0].detail.ends_with("demo::Entry: field `repo` holds the runtime handle"), "{:?}", parameter(32));
         assert_eq!(implementations.mirror("demo::Stats"), Some("Stats"));
+    }
+
+    #[test]
+    fn tuple_results_and_slice_parameters_cross() {
+        let renderer = renderer();
+        let implementations = records();
+        let overrides = BTreeMap::from([("demo::Repo".to_owned(), Mapping::Handle)]);
+        let classifier = Classifier::new(&renderer, &overrides, &[], &implementations);
+        let reasons = |params: Vec<(&str, Type)>, output: Option<Type>| classifier.classify(&method(Receiver::Shared, params, output)).reasons;
+        let pair = || Type::Tuple(vec![Type::Primitive("u32".to_owned()), resolved(19, Vec::new())]);
+        assert!(reasons(Vec::new(), Some(pair())).is_empty(), "a tuple result crosses as a record");
+        assert_eq!(reasons(vec![("pair", pair())], None)[0].category, Category::Unsupported, "a tuple parameter does not");
+        let slice = |item: Type| shared(Type::Slice(Box::new(item)));
+        assert!(reasons(vec![("names", slice(resolved(1, Vec::new())))], None).is_empty(), "a slice of text");
+        assert!(reasons(vec![("paths", slice(shared(resolved(4, Vec::new()))))], None).is_empty(), "a slice of borrowed paths");
+        assert!(reasons(vec![("stats", slice(resolved(19, Vec::new())))], None).is_empty(), "a slice of records");
+        assert_eq!(reasons(Vec::new(), Some(slice(resolved(1, Vec::new()))))[0].category, Category::Borrowed, "a slice result waits");
     }
 
     #[test]
@@ -1880,10 +1924,11 @@ mod tests {
 
     #[test]
     fn custom_mappings_read_from_the_manifest() {
-        let json = r#"{"demo::Oid": {"custom": {"ffi": "string", "into_rust": "object_id", "into_ffi": "object_id_out"}}, "demo::Repo": "handle"}"#;
+        let json = r#"{"demo::Oid": {"custom": {"ffi": "string", "into_rust": "object_id", "into_ffi": "object_id_out"}}, "demo::Mode": {"custom": {"ffi": "u32", "into_rust": "mode", "into_ffi": "mode_out"}}, "demo::Repo": "handle"}"#;
         let map: BTreeMap<String, Mapping> = serde_json::from_str(json).expect("the mappings parse");
         let custom = Custom { ffi: Carrier::String, into_rust: "object_id".to_owned(), into_ffi: "object_id_out".to_owned() };
         assert_eq!(map["demo::Oid"], Mapping::Custom(custom));
+        assert_eq!(map["demo::Mode"], Mapping::Custom(Custom { ffi: Carrier::U32, into_rust: "mode".to_owned(), into_ffi: "mode_out".to_owned() }));
         assert_eq!(map["demo::Repo"], Mapping::Handle);
     }
 }
