@@ -63,23 +63,36 @@ pub struct CrateJson {
 /// Runs `extract`, reusing the cached result when no input has changed.
 pub fn extract(request: &ExtractRequest) -> Result<ExtractResult, EngineError> {
     let metadata = cargo_metadata(request)?;
-    let crates = select_crates(&metadata, &request.root_crate, &request.crate_prefix)?;
-    let cache_key = cache_key(request, &crates)?;
+    let selection = select_crates(&metadata, &request.root_crate, &request.crate_prefix)?;
+    let cache_key = cache_key(request, &selection)?;
     let entry = request.cache_dir.join(&cache_key);
     if let Some(cached) = read_entry(&entry)? {
         return Ok(ExtractResult { cache_hit: true, ..cached });
     }
-    let doc_dir = cargo_doc(request, &crates)?;
-    publish_entry(&entry, &cache_key, &doc_dir, &crates, &request.root_crate)
+    let doc_dir = cargo_doc(request, &selection.documented)?;
+    publish_entry(&entry, &cache_key, &doc_dir, &selection.documented, &request.root_crate)
 }
 
-/// A package selected for documentation.
+/// A package selected for documentation, or a path dependency whose sources feed the cache key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SelectedCrate {
     name: String,
     version: String,
     lib_name: String,
     dir: PathBuf,
+    /// The features cargo resolved for it, sorted.
+    features: Vec<String>,
+}
+
+/// What `extract` documents, and what else its result depends on.
+#[derive(Debug)]
+struct Selection {
+    /// The root crate and its prefixed dependencies, sorted by name.
+    documented: Vec<SelectedCrate>,
+    /// Packages from a path, such as other workspace members, that the root crate reaches through
+    /// normal dependencies without documenting them; through macros and re-exports their sources
+    /// still shape the documentation. Sorted by name.
+    paths: Vec<SelectedCrate>,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +107,9 @@ struct Package {
     id: String,
     name: String,
     version: String,
+    /// Where the package comes from; none for a path, such as a workspace member.
+    #[serde(default)]
+    source: Option<String>,
     manifest_path: PathBuf,
     targets: Vec<Target>,
 }
@@ -113,6 +129,9 @@ struct Resolve {
 struct Node {
     id: String,
     deps: Vec<NodeDep>,
+    /// The features cargo resolved for the package.
+    #[serde(default)]
+    features: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -131,9 +150,14 @@ struct FormatProbe {
     format_version: u32,
 }
 
-fn cargo(toolchain: &str) -> Process {
+/// Cargo with `toolchain`, run in the workspace's folder, so the Cargo configuration it reads is
+/// the one the cache key covers (see [`cargo_configs`]).
+fn cargo(toolchain: &str, workspace_manifest: &Path) -> Process {
     let mut command = Process::new("cargo");
     command.arg(format!("+{toolchain}"));
+    if let Some(workspace) = workspace_manifest.parent().filter(|workspace| workspace.is_absolute()) {
+        command.current_dir(workspace);
+    }
     command
 }
 
@@ -155,7 +179,7 @@ fn run(mut command: Process, tool: &str) -> Result<Vec<u8>, EngineError> {
 }
 
 fn cargo_metadata(request: &ExtractRequest) -> Result<Metadata, EngineError> {
-    let mut command = cargo(&request.toolchain);
+    let mut command = cargo(&request.toolchain, &request.workspace_manifest);
     command.args(["metadata", "--locked", "--format-version", "1", "--manifest-path"]).arg(&request.workspace_manifest);
     if let Some(features) = feature_list(request) {
         command.arg("--features").arg(features);
@@ -166,8 +190,8 @@ fn cargo_metadata(request: &ExtractRequest) -> Result<Metadata, EngineError> {
 }
 
 /// The root crate plus every crate reachable through normal dependencies whose package name
-/// starts with `prefix`, sorted by name.
-fn select_crates(metadata: &Metadata, root: &str, prefix: &str) -> Result<Vec<SelectedCrate>, EngineError> {
+/// starts with `prefix`, and the path dependencies the root reaches beyond them.
+fn select_crates(metadata: &Metadata, root: &str, prefix: &str) -> Result<Selection, EngineError> {
     let packages: BTreeMap<&str, &Package> = metadata.packages.iter().map(|package| (package.id.as_str(), package)).collect();
     let root_id = metadata
         .workspace_members
@@ -180,28 +204,38 @@ fn select_crates(metadata: &Metadata, root: &str, prefix: &str) -> Result<Vec<Se
         .as_ref()
         .ok_or_else(|| EngineError::new(ErrorCode::Internal, "cargo metadata returned no dependency resolution"))?;
     let nodes: BTreeMap<&str, &Node> = resolve.nodes.iter().map(|node| (node.id.as_str(), node)).collect();
-    let mut selected = BTreeSet::from([root_id]);
-    let mut pending = VecDeque::from([root_id]);
-    while let Some(id) = pending.pop_front() {
-        let Some(node) = nodes.get(id) else { continue };
-        for dep in &node.deps {
-            let normal = dep.dep_kinds.iter().any(|kind| kind.kind.is_none());
-            let prefixed = packages.get(dep.pkg.as_str()).is_some_and(|package| package.name.starts_with(prefix));
-            if normal && prefixed && selected.insert(dep.pkg.as_str()) {
-                pending.push_back(dep.pkg.as_str());
+    // The packages the root reaches through normal dependencies on packages `follow` accepts.
+    let reachable = |follow: &dyn Fn(&Package) -> bool| {
+        let mut reached = BTreeSet::from([root_id]);
+        let mut pending = VecDeque::from([root_id]);
+        while let Some(id) = pending.pop_front() {
+            let Some(node) = nodes.get(id) else { continue };
+            for dep in &node.deps {
+                let normal = dep.dep_kinds.iter().any(|kind| kind.kind.is_none());
+                if normal && packages.get(dep.pkg.as_str()).is_some_and(|package| follow(package)) && reached.insert(dep.pkg.as_str()) {
+                    pending.push_back(dep.pkg.as_str());
+                }
             }
         }
-    }
-    let mut crates = selected
+        reached
+    };
+    let documented = reachable(&|package: &Package| package.name.starts_with(prefix));
+    let paths: BTreeSet<&str> = reachable(&|_: &Package| true)
         .into_iter()
-        .filter_map(|id| packages.get(id).copied())
-        .map(selected_crate)
-        .collect::<Result<Vec<_>, _>>()?;
-    crates.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(crates)
+        .filter(|id| !documented.contains(id) && packages.get(id).is_some_and(|package| package.source.is_none()))
+        .collect();
+    let crates = |ids: &BTreeSet<&str>| -> Result<Vec<SelectedCrate>, EngineError> {
+        let mut crates = ids
+            .iter()
+            .filter_map(|id| packages.get(id).map(|package| selected_crate(package, nodes.get(id).copied())))
+            .collect::<Result<Vec<_>, _>>()?;
+        crates.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(crates)
+    };
+    Ok(Selection { documented: crates(&documented)?, paths: crates(&paths)? })
 }
 
-fn selected_crate(package: &Package) -> Result<SelectedCrate, EngineError> {
+fn selected_crate(package: &Package, node: Option<&Node>) -> Result<SelectedCrate, EngineError> {
     let lib_name = package
         .targets
         .iter()
@@ -213,27 +247,55 @@ fn selected_crate(package: &Package) -> Result<SelectedCrate, EngineError> {
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| EngineError::new(ErrorCode::Internal, format!("`{}` has no manifest directory", package.name)))?;
-    Ok(SelectedCrate { name: package.name.clone(), version: package.version.clone(), lib_name, dir })
+    let mut features = node.map(|node| node.features.clone()).unwrap_or_default();
+    features.sort();
+    Ok(SelectedCrate { name: package.name.clone(), version: package.version.clone(), lib_name, dir, features })
 }
 
 /// Hash of everything that can change the rustdoc output: engine version, toolchain, features,
-/// `Cargo.lock` and the sources of every selected crate.
-fn cache_key(request: &ExtractRequest, crates: &[SelectedCrate]) -> Result<String, EngineError> {
+/// `Cargo.lock`, the workspace manifest, the Cargo configuration, and the resolved features and
+/// sources of the documented crates and of the path dependencies they reach. It holds no path, so
+/// checkouts of the same sources share an entry.
+fn cache_key(request: &ExtractRequest, selection: &Selection) -> Result<String, EngineError> {
     let mut hash = Fnv::new();
     hash.field(env!("CARGO_PKG_VERSION").as_bytes());
     hash.field(request.toolchain.as_bytes());
     hash.field(feature_list(request).unwrap_or_default().as_bytes());
     hash.field(&read(&request.workspace_manifest.with_file_name("Cargo.lock"))?);
-    for krate in crates {
-        hash.field(krate.name.as_bytes());
-        hash.field(krate.version.as_bytes());
-        for file in source_files(&krate.dir)? {
-            let relative = file.strip_prefix(&krate.dir).unwrap_or(&file);
-            hash.field(relative.to_string_lossy().as_bytes());
-            hash.field(&read(&file)?);
+    hash.field(&read(&request.workspace_manifest)?);
+    for config in cargo_configs(&request.workspace_manifest) {
+        hash.field(&read(&config)?);
+    }
+    for (group, crates) in [("documented", &selection.documented), ("paths", &selection.paths)] {
+        hash.field(group.as_bytes());
+        for krate in crates {
+            hash.field(krate.name.as_bytes());
+            hash.field(krate.version.as_bytes());
+            hash.field(krate.features.join(",").as_bytes());
+            for file in source_files(&krate.dir)? {
+                let relative = file.strip_prefix(&krate.dir).unwrap_or(&file);
+                hash.field(relative.to_string_lossy().as_bytes());
+                hash.field(&read(&file)?);
+            }
         }
     }
     Ok(hash.hex())
+}
+
+/// The Cargo configuration files cargo reads when it runs in the workspace's folder: those of the
+/// folder and its ancestors, then the one in Cargo's home.
+fn cargo_configs(workspace_manifest: &Path) -> Vec<PathBuf> {
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|home| PathBuf::from(home).join(".cargo")));
+    workspace_manifest
+        .ancestors()
+        .skip(1)
+        .map(|folder| folder.join(".cargo"))
+        .chain(home)
+        .flat_map(|folder| [folder.join("config.toml"), folder.join("config")])
+        .filter(|config| config.is_file())
+        .collect()
 }
 
 /// All files below `dir`, sorted, skipping directories that never feed rustdoc.
@@ -269,7 +331,7 @@ fn cargo_doc(request: &ExtractRequest, crates: &[SelectedCrate]) -> Result<PathB
     // every checkout and judges freshness by modification time, so a shared directory can link
     // artifacts built from another checkout's sources.
     let target = request.cache_dir.join(format!("target-{}", checkout.hex()));
-    let mut command = cargo(&request.toolchain);
+    let mut command = cargo(&request.toolchain, &request.workspace_manifest);
     command.args(["doc", "--locked", "--no-deps", "--manifest-path"]).arg(&request.workspace_manifest);
     for krate in crates {
         command.arg("-p").arg(format!("{}@{}", krate.name, krate.version));
@@ -360,15 +422,18 @@ mod tests {
             {"id": "hash", "name": "demo-hash", "version": "1.0.0", "manifest_path": "/w/demo-hash/Cargo.toml", "targets": [{"name": "demo_hash", "kind": ["lib"]}]},
             {"id": "feat", "name": "demo-features", "version": "1.0.0", "manifest_path": "/w/demo-features/Cargo.toml", "targets": [{"name": "demo_features", "kind": ["lib"]}]},
             {"id": "tools", "name": "demo-testtools", "version": "1.0.0", "manifest_path": "/w/tests/tools/Cargo.toml", "targets": [{"name": "demo_testtools", "kind": ["lib"]}]},
-            {"id": "bstr", "name": "bstr", "version": "1.0.0", "manifest_path": "/r/bstr/Cargo.toml", "targets": [{"name": "bstr", "kind": ["lib"]}]}
+            {"id": "util", "name": "util", "version": "1.0.0", "manifest_path": "/w/util/Cargo.toml", "targets": [{"name": "util", "kind": ["lib"]}]},
+            {"id": "bstr", "name": "bstr", "version": "1.0.0", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/r/bstr/Cargo.toml", "targets": [{"name": "bstr", "kind": ["lib"]}]}
         ],
         "workspace_members": ["root", "hash", "feat", "tools"],
         "resolve": {"nodes": [
-            {"id": "root", "deps": [
+            {"id": "root", "features": ["extra", "default"], "deps": [
                 {"pkg": "hash", "dep_kinds": [{"kind": null}]},
                 {"pkg": "bstr", "dep_kinds": [{"kind": null}]},
+                {"pkg": "util", "dep_kinds": [{"kind": null}]},
                 {"pkg": "tools", "dep_kinds": [{"kind": "dev"}]}
             ]},
+            {"id": "util", "deps": []},
             {"id": "hash", "deps": [{"pkg": "feat", "dep_kinds": [{"kind": null}]}]},
             {"id": "feat", "deps": []},
             {"id": "tools", "deps": []},
@@ -393,11 +458,14 @@ mod tests {
 
     #[test]
     fn selects_the_root_and_prefixed_normal_dependencies() {
-        let crates = select_crates(&metadata(), "demo", "demo").unwrap();
-        let names: Vec<&str> = crates.iter().map(|krate| krate.name.as_str()).collect();
+        let selection = select_crates(&metadata(), "demo", "demo").unwrap();
+        let names: Vec<&str> = selection.documented.iter().map(|krate| krate.name.as_str()).collect();
         assert_eq!(names, ["demo", "demo-features", "demo-hash"], "dev and unprefixed dependencies are left out");
-        assert_eq!(crates[1].lib_name, "demo_features");
-        assert_eq!(crates[2].dir, PathBuf::from("/w/demo-hash"));
+        assert_eq!(selection.documented[1].lib_name, "demo_features");
+        assert_eq!(selection.documented[2].dir, PathBuf::from("/w/demo-hash"));
+        assert_eq!(selection.documented[0].features, ["default", "extra"], "resolved features, sorted");
+        let paths: Vec<&str> = selection.paths.iter().map(|krate| krate.name.as_str()).collect();
+        assert_eq!(paths, ["util"], "an unprefixed path dependency feeds the key; a registry one and a dev one do not");
     }
 
     #[test]
@@ -418,17 +486,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::write(root.join("Cargo.lock"), "lock").unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
         fs::create_dir_all(root.join("demo/src")).unwrap();
         fs::create_dir_all(root.join("demo/tests")).unwrap();
+        fs::create_dir_all(root.join("util/src")).unwrap();
         fs::write(root.join("demo/src/lib.rs"), "pub fn first() {}").unwrap();
-        let crates = [SelectedCrate { name: "demo".to_owned(), version: "0.1.0".to_owned(), lib_name: "demo".to_owned(), dir: root.join("demo") }];
+        fs::write(root.join("util/src/lib.rs"), "macro_rules! first { () => {} }").unwrap();
+        let krate = |name: &str| SelectedCrate {
+            name: name.to_owned(),
+            version: "0.1.0".to_owned(),
+            lib_name: name.to_owned(),
+            dir: root.join(name),
+            features: Vec::new(),
+        };
+        let selection = Selection { documented: vec![krate("demo")], paths: vec![krate("util")] };
+        let key = |features: &[&str], selection: &Selection| cache_key(&demo_request(root, features), selection).unwrap();
 
-        let key = cache_key(&demo_request(root, &["b", "a"]), &crates).unwrap();
-        assert_eq!(key, cache_key(&demo_request(root, &["a", "b"]), &crates).unwrap());
+        let first = key(&["b", "a"], &selection);
+        assert_eq!(first, key(&["a", "b"], &selection));
         fs::write(root.join("demo/tests/extra.rs"), "#[test] fn extra() {}").unwrap();
-        assert_eq!(key, cache_key(&demo_request(root, &["a", "b"]), &crates).unwrap(), "tests do not feed rustdoc");
+        assert_eq!(first, key(&["a", "b"], &selection), "tests do not feed rustdoc");
         fs::write(root.join("demo/src/lib.rs"), "pub fn second() {}").unwrap();
-        assert_ne!(key, cache_key(&demo_request(root, &["a", "b"]), &crates).unwrap());
+        let second = key(&["a", "b"], &selection);
+        assert_ne!(first, second);
+        fs::write(root.join("util/src/lib.rs"), "macro_rules! second { () => {} }").unwrap();
+        let third = key(&["a", "b"], &selection);
+        assert_ne!(second, third, "a path dependency's sources");
+        let featured = Selection { documented: vec![SelectedCrate { features: vec!["serde".to_owned()], ..krate("demo") }], paths: vec![krate("util")] };
+        assert_ne!(third, key(&["a", "b"], &featured), "resolved features");
+        fs::write(root.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\n").unwrap();
+        let fourth = key(&["a", "b"], &selection);
+        assert_ne!(third, fourth, "the workspace manifest");
+        fs::create_dir_all(root.join(".cargo")).unwrap();
+        fs::write(root.join(".cargo/config.toml"), "[build]\ntarget = \"x86_64-unknown-linux-gnu\"\n").unwrap();
+        assert_ne!(fourth, key(&["a", "b"], &selection), "the Cargo configuration");
     }
 
     #[test]
@@ -453,7 +544,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, content).unwrap();
         }
-        let mut lock = cargo(TOOLCHAIN);
+        let mut lock = cargo(TOOLCHAIN, &root.join("Cargo.toml"));
         lock.args(["generate-lockfile", "--offline", "--manifest-path"]).arg(root.join("Cargo.toml"));
         run(lock, "cargo generate-lockfile").unwrap();
 

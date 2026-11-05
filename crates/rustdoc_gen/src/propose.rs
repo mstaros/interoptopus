@@ -238,6 +238,7 @@ mod tests {
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),
             output,
             generics: BTreeMap::new(),
+            consts: Vec::new(),
             deprecated: false,
             is_async: false,
             is_unsafe: false,

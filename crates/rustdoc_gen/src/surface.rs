@@ -1,5 +1,5 @@
-//! The public function surface of a crate: the public inherent methods of its types and the public
-//! free functions of its public modules, each under its public path.
+//! The public function surface of a crate: the public inherent methods of its types and its public
+//! free functions, re-exported ones included, each under its public path.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -44,6 +44,8 @@ pub struct Function {
     pub output: Option<Type>,
     /// Bounds of each declared generic type parameter, from its declaration and `where` clauses.
     pub generics: BTreeMap<String, Vec<GenericBound>>,
+    /// Declared const generic parameters and their types; the facade has no value for them.
+    pub consts: Vec<(String, Type)>,
     /// Whether the item is deprecated.
     pub deprecated: bool,
     /// Whether the function is `async`.
@@ -56,19 +58,16 @@ impl Function {
     /// The canonical, lifetime-free signature, such as `fn head_id(&self) -> ...`.
     #[must_use]
     pub fn signature(&self, renderer: &Renderer) -> String {
-        let generics = if self.generics.is_empty() {
-            String::new()
-        } else {
-            let params: Vec<String> = self
-                .generics
-                .iter()
-                .map(|(name, bounds)| match renderer.bounds(bounds) {
-                    text if text.is_empty() => name.clone(),
-                    text => format!("{name}: {text}"),
-                })
-                .collect();
-            format!("<{}>", params.join(", "))
-        };
+        let generics: Vec<String> = self
+            .generics
+            .iter()
+            .map(|(name, bounds)| match renderer.bounds(bounds) {
+                text if text.is_empty() => name.clone(),
+                text => format!("{name}: {text}"),
+            })
+            .chain(self.consts.iter().map(|(name, ty)| format!("const {name}: {}", renderer.ty(ty))))
+            .collect();
+        let generics = if generics.is_empty() { String::new() } else { format!("<{}>", generics.join(", ")) };
         let receiver = match &self.receiver {
             Receiver::None => None,
             Receiver::Shared => Some("&self".to_owned()),
@@ -113,8 +112,7 @@ pub fn collect(krate: &Crate, renderer: &Renderer) -> Vec<Function> {
             }
         }
     }
-    let crate_name = krate.index.get(&krate.root).and_then(|root| root.name.clone()).unwrap_or_default();
-    free_functions(krate, krate.root, &crate_name, renderer, &mut functions);
+    free_functions(krate, &public, renderer, &mut functions);
     disambiguate(&mut functions, renderer);
     functions
 }
@@ -168,16 +166,16 @@ pub fn public_paths(krate: &Crate) -> HashMap<Id, String> {
     paths
 }
 
-/// Public free functions of public modules; re-exports are not followed.
-fn free_functions(krate: &Crate, module_id: Id, prefix: &str, renderer: &Renderer, out: &mut Vec<Function>) {
-    let Some(ItemEnum::Module(module)) = krate.index.get(&module_id).map(|item| &item.inner) else { return };
-    for id in &module.items {
-        let Some(item) = krate.index.get(id).filter(|item| matches!(item.visibility, Visibility::Public)) else { continue };
-        match (&item.inner, &item.name) {
-            (ItemEnum::Module(_), Some(name)) => free_functions(krate, *id, &format!("{prefix}::{name}"), renderer, out),
-            (ItemEnum::Function(_), _) => out.extend(function(item, prefix, renderer)),
-            _ => {}
-        }
+/// The crate's public free functions under their public paths (see [`public_paths`]), each once:
+/// those of public modules and those a `pub use` re-exports from other modules. A function another
+/// crate defines is that crate's.
+fn free_functions(krate: &Crate, public: &HashMap<Id, String>, renderer: &Renderer, out: &mut Vec<Function>) {
+    for (id, path) in public {
+        let Some(item) = krate.index.get(id).filter(|item| item.crate_id == LOCAL_CRATE && matches!(item.inner, ItemEnum::Function(_))) else {
+            continue;
+        };
+        let Some((prefix, name)) = path.rsplit_once("::") else { continue };
+        out.extend(function(item, prefix, renderer).map(|function| Function { name: name.to_owned(), path: path.clone(), ..function }));
     }
 }
 
@@ -201,6 +199,7 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
         params: params.to_vec(),
         output: function.sig.output.clone(),
         generics: generic_bounds(function),
+        consts: const_generics(function),
         deprecated: item.deprecation.is_some(),
         is_async: function.header.is_async,
         is_unsafe: function.header.is_unsafe,
@@ -237,6 +236,19 @@ fn generic_bounds(function: &rustdoc_types::Function) -> BTreeMap<String, Vec<Ge
         }
     }
     generics
+}
+
+/// The declared const generic parameters and their types.
+fn const_generics(function: &rustdoc_types::Function) -> Vec<(String, Type)> {
+    function
+        .generics
+        .params
+        .iter()
+        .filter_map(|param| match &param.kind {
+            GenericParamDefKind::Const { type_, .. } => Some((param.name.clone(), type_.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Sorts by path and suffixes duplicate paths with `#2`, `#3`, ordered by signature.

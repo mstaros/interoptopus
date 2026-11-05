@@ -191,6 +191,9 @@ pub enum Category {
     Unsupported,
     /// The classifier passes the item, but the emitter does not generate it yet.
     Lowering,
+    /// Another generated member takes the item's member name; deciding one of the two `exclude`
+    /// settles it.
+    NameClash,
 }
 
 impl Category {
@@ -212,6 +215,7 @@ impl Category {
             Self::Io => "io",
             Self::Unsupported => "unsupported",
             Self::Lowering => "lowering",
+            Self::NameClash => "name_clash",
         }
     }
 }
@@ -237,6 +241,12 @@ impl Reason {
     #[must_use]
     pub fn lowering(detail: impl Into<String>) -> Self {
         Self::new(Category::Lowering, detail)
+    }
+
+    /// An item whose member name another generated member takes.
+    #[must_use]
+    pub fn name_clash(detail: impl Into<String>) -> Self {
+        Self::new(Category::NameClash, detail)
     }
 
     fn about(self, ty: Option<&str>) -> Self {
@@ -921,16 +931,18 @@ impl<'a> Classifier<'a> {
         }
     }
 
-    /// Every blocker: the receiver, then each parameter in order, then the result.
+    /// Every blocker: const generic parameters, which the facade has no value for, the receiver,
+    /// then each parameter in order, then the result.
     fn blockers(&self, function: &Function) -> Vec<Reason> {
         if function.is_async || function.is_unsafe {
             return vec![Reason::new(Category::Unsupported, if function.is_async { "async" } else { "unsafe" })];
         }
+        let consts = function.consts.iter().map(|(name, _)| Reason::new(Category::Generic, format!("const generic parameter `{name}`")));
         let receiver = self.receiver(function).err().or_else(|| self.builder(function));
         let parameters =
             function.params.iter().filter_map(|(name, ty)| self.input(ty, function).err().map(|reason| reason.in_parameter(name)));
         let result = function.output.as_ref().and_then(|output| self.value(output, function, Position::Output).err());
-        receiver.into_iter().chain(parameters).chain(result).collect()
+        consts.chain(receiver).chain(parameters).chain(result).collect()
     }
 
     /// A by-value method of a keyed type that returns the type would lose its change.
@@ -1521,6 +1533,7 @@ mod tests {
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),
             output,
             generics: BTreeMap::new(),
+            consts: Vec::new(),
             deprecated: false,
             is_async: false,
             is_unsafe: false,
@@ -1579,6 +1592,16 @@ mod tests {
         assert_eq!(parameter.class, Class::Automatic);
         assert_eq!(implementations.mirror("demo::Mode"), Some("Mode"));
         assert_eq!(implementations.nameable("demo::Mode").as_deref(), Some("demo::Mode"));
+    }
+
+    #[test]
+    fn const_generic_parameters_are_blockers() {
+        let mut sized = method(Receiver::Shared, Vec::new(), Some(Type::Primitive("usize".to_owned())));
+        assert_eq!(classify(&sized).class, Class::Automatic);
+        sized.consts = vec![("N".to_owned(), Type::Primitive("usize".to_owned()))];
+        let reasons: Vec<String> = classify(&sized).reasons.iter().map(ToString::to_string).collect();
+        assert_eq!(reasons, ["generic: const generic parameter `N`"], "the facade has no value for it");
+        assert_eq!(sized.signature(&renderer()), "fn method<const N: usize>(&self) -> usize", "and it is part of the signature hash");
     }
 
     #[test]

@@ -169,7 +169,8 @@ pub struct Item {
     pub class: Class,
     /// Where the item stands.
     pub status: Status,
-    /// Why the item is not automatic: every blocker, the receiver first.
+    /// Why the item is not automatic: every blocker, in the order const generic parameters,
+    /// receiver, parameters, result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
 }
@@ -235,11 +236,23 @@ pub struct Summary {
 }
 
 impl Manifest {
-    /// Reads a manifest file.
+    /// Reads a manifest file, which holds at most one decision per item: of two, which one applied
+    /// would depend on the order they are written in.
     pub fn read(path: &Path) -> Result<Self, EngineError> {
         let text = fs::read_to_string(path).map_err(|error| EngineError::new(ErrorCode::Io, format!("{}: {error}", path.display())))?;
-        serde_json::from_str(&text)
-            .map_err(|error| EngineError::new(ErrorCode::InvalidRequest, format!("invalid manifest {}: {error}", path.display())))
+        let manifest: Self = serde_json::from_str(&text)
+            .map_err(|error| EngineError::new(ErrorCode::InvalidRequest, format!("invalid manifest {}: {error}", path.display())))?;
+        let twice = {
+            let mut paths = HashSet::new();
+            manifest.decisions.iter().find(|decision| !paths.insert(decision.path.as_str())).map(|decision| decision.path.clone())
+        };
+        match twice {
+            Some(twice) => Err(EngineError::new(
+                ErrorCode::InvalidRequest,
+                format!("invalid manifest {}: two decisions for `{twice}`; keep one", path.display()),
+            )),
+            None => Ok(manifest),
+        }
     }
 
     /// The manifest as pretty JSON with a trailing newline.
@@ -314,11 +327,13 @@ pub fn items(
         let signature = function.signature(renderer);
         let signature_hash = signature_hash(&function.path, &signature);
         let verdict = verdict(function, generated_kinds.get(signature_hash.as_str()).copied());
+        // A decision made for another signature makes the item stale whatever the engine now does
+        // with it, so a changed signature cannot undo an `exclude` or `manual` decision.
         let status = match verdict.class {
             _ if decided.contains(signature_hash.as_str()) => Status::Resolved,
-            Class::Automatic => Status::Ready,
             Class::Excluded => Status::Excluded,
-            Class::Decision if decided_paths.contains(function.path.as_str()) => Status::Stale,
+            _ if decided_paths.contains(function.path.as_str()) => Status::Stale,
+            Class::Automatic => Status::Ready,
             Class::Decision => Status::Unresolved,
         };
         summary.total += 1;
@@ -374,6 +389,7 @@ mod tests {
             params: Vec::new(),
             output: Some(Type::Primitive("bool".to_owned())),
             generics: BTreeMap::new(),
+            consts: Vec::new(),
             deprecated: false,
             is_async: false,
             is_unsafe: false,
@@ -395,18 +411,24 @@ mod tests {
             function("demo::Repo::decided", Receiver::Value),
             function("demo::Repo::changed", Receiver::Value),
             function("demo::Repo::open", Receiver::Value),
+            function("demo::Repo::guarded", Receiver::Shared),
         ];
         let decided_hash = signature_hash("demo::Repo::decided", &functions[1].signature(&renderer));
         let decisions = vec![
             decision("demo::Repo::decided", decided_hash),
             decision("demo::Repo::changed", "0000000000000000".to_owned()),
             decision("demo::Repo::removed", "0000000000000001".to_owned()),
+            decision("demo::Repo::guarded", "0000000000000002".to_owned()),
         ];
 
         let (items, summary) = items(&functions, &renderer, |function, _| classifier.classify(function), &decisions);
         let statuses: Vec<Status> = items.iter().map(|item| item.status).collect();
-        assert_eq!(statuses, [Status::Ready, Status::Resolved, Status::Stale, Status::Unresolved]);
-        assert_eq!((summary.total, summary.automatic, summary.resolved, summary.stale, summary.unresolved), (4, 1, 1, 1, 1));
+        assert_eq!(
+            statuses,
+            [Status::Ready, Status::Resolved, Status::Stale, Status::Unresolved, Status::Stale],
+            "an exclusion made for another signature keeps an automatic item out"
+        );
+        assert_eq!((summary.total, summary.automatic, summary.resolved, summary.stale, summary.unresolved), (5, 1, 1, 2, 1));
         assert_eq!(summary.orphaned_decisions, 1);
         assert!(!summary.ready);
         assert_eq!(summary.reasons.get("receiver"), Some(&2));
@@ -464,5 +486,18 @@ mod tests {
             !text.contains("\"decisions\"") && !text.contains("\"type_map\""),
             "empty sections stay out of the file"
         );
+    }
+
+    #[test]
+    fn two_decisions_for_one_item_are_rejected() {
+        let dir = tempfile::tempdir().expect("temporary directory can be created");
+        let path = dir.path().join("manifest.json");
+        let first = decision("demo::Repo::find", "0000000000000000".to_owned());
+        let second = Decision { kind: DecisionKind::Collect, ..decision("demo::Repo::find", "0000000000000001".to_owned()) };
+        let manifest = Manifest { decisions: vec![first, second], ..Manifest::default() };
+        manifest.write(&path).expect("the manifest can be written");
+        let error = Manifest::read(&path).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(error.message.contains("two decisions for `demo::Repo::find`"), "{}", error.message);
     }
 }

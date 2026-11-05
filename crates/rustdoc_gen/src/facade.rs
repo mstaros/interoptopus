@@ -3,9 +3,14 @@
 //! Types mapped to `handle` become one interoptopus service, named after the shortest of
 //! them. Functions that return the handle become its constructors (a `&self` method that does
 //! becomes a constructor taking the service by reference), `&self` methods become its methods, and everything else
-//! becomes a free function named after its module path. On a name clash a free function wins
-//! over a method of the service's own type, which wins over the other handle types; methods of
-//! the other handle types that only convert between handle types are dropped. A `&mut self`
+//! becomes a free function named after its module path. When two members take one name and both
+//! are the service's, wrapping functions of that name at different ranks (the same method of two
+//! handle types, or a free function and a handle constructor of its name), one is the other's
+//! duplicate: a free function wins over a method of the service's own type, which wins over the
+//! other handle types. Any other clash, such as a keyed member `{type}_{method}` named like a
+//! method of the handle, or two module paths joined into one free-function name, is a decision
+//! (`name_clash`, see [`clashes`]). Methods of the other handle types that only convert between
+//! handle types are dropped. A `&mut self`
 //! method of the service's own type becomes a `&mut self` method that runs in the runtime's
 //! `update`, which keeps the change for later calls; a result that is the handle itself
 //! (`&mut Self`) returns nothing, and one taking a keyed handle is a decision, since that handle
@@ -83,7 +88,7 @@
 //!   `into_ffi(&T) -> ffi value` functions.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use rustdoc_types::{GenericBound, Path, Type};
@@ -243,36 +248,69 @@ impl Input {
 ///
 /// # Errors
 ///
-/// The path of a function the emitter cannot lower, with the reason.
+/// The path of a function the emitter cannot lower, or of one whose member name another member
+/// takes (see [`clashes`]), with the reason.
 pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (String, String)> {
     let emitter = Emitter::new(context);
-    let mut kept: BTreeMap<(Place, String), Member> = BTreeMap::new();
-    let mut dropped = Vec::new();
-    for function in functions {
-        match emitter.member(function).map_err(|why| (function.path.clone(), why))? {
-            Planned::Member(member) => {
-                let member = *member;
-                let key = (member.place, member.name.clone());
-                match kept.get(&key) {
-                    Some(existing) if existing.rank <= member.rank => {
-                        dropped.push((member.path, format!("duplicate of `{}`", existing.path)));
-                    }
-                    _ => {
-                        let winner = member.path.clone();
-                        if let Some(replaced) = kept.insert(key, member) {
-                            dropped.push((replaced.path, format!("duplicate of `{winner}`")));
-                        }
-                    }
-                }
-            }
-            Planned::Dropped(reason) => dropped.push((function.path.clone(), reason)),
-        }
+    let Settled { kept, mut dropped, clashes } = settle(&emitter, functions)?;
+    if let Some(clash) = clashes.into_iter().next() {
+        return Err(clash);
     }
     dropped.sort();
     let mut paths: Vec<String> = kept.values().map(|member| member.path.clone()).collect();
     paths.sort();
     let members: Vec<&Member> = kept.values().collect();
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
+}
+
+/// The functions among `functions`, all of which generate, whose member name another one takes,
+/// with the reason; analysis makes them decisions. The duplicates `emit` drops are not clashes.
+#[must_use]
+pub fn clashes(functions: &[&Function], context: &Context<'_>) -> BTreeMap<String, String> {
+    settle(&Emitter::new(context), functions).map(|settled| settled.clashes).unwrap_or_default()
+}
+
+/// The members by place and name, and the functions that lost a name.
+struct Settled {
+    kept: BTreeMap<(Place, String), Member>,
+    /// Duplicates, and functions the emitter drops, with the reason.
+    dropped: Vec<(String, String)>,
+    /// Functions whose member name another member takes, with the reason.
+    clashes: BTreeMap<String, String>,
+}
+
+/// Lowers `functions` and settles their names: the lower rank keeps a name, and of two equal ranks
+/// the first. The other is a duplicate when both are the service's and wrap functions of the same
+/// name at two ranks below the keyed types', and a clash otherwise.
+fn settle(emitter: &Emitter<'_>, functions: &[&Function]) -> Result<Settled, (String, String)> {
+    let names: HashMap<&str, &str> = functions.iter().map(|function| (function.path.as_str(), function.name.as_str())).collect();
+    let duplicate = |winner: &Member, loser: &Member| {
+        winner.place == Place::Service && winner.rank < loser.rank && loser.rank < 3 && names.get(winner.path.as_str()) == names.get(loser.path.as_str())
+    };
+    let mut settled = Settled { kept: BTreeMap::new(), dropped: Vec::new(), clashes: BTreeMap::new() };
+    for function in functions {
+        match emitter.member(function).map_err(|why| (function.path.clone(), why))? {
+            Planned::Member(member) => {
+                let key = (member.place, member.name.clone());
+                let (winner, loser) = match settled.kept.remove(&key) {
+                    None => {
+                        settled.kept.insert(key, *member);
+                        continue;
+                    }
+                    Some(existing) if existing.rank <= member.rank => (existing, *member),
+                    Some(existing) => (*member, existing),
+                };
+                if duplicate(&winner, &loser) {
+                    settled.dropped.push((loser.path, format!("duplicate of `{}`", winner.path)));
+                } else {
+                    settled.clashes.insert(loser.path, format!("its member name `{}` is taken by `{}`", loser.name, winner.path));
+                }
+                settled.kept.insert(key, winner);
+            }
+            Planned::Dropped(reason) => settled.dropped.push((function.path.clone(), reason)),
+        }
+    }
+    Ok(settled)
 }
 
 /// The classifier's verdict, with an automatic function the emitter does not generate turned
@@ -1717,6 +1755,7 @@ mod tests {
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),
             output,
             generics: BTreeMap::new(),
+            consts: Vec::new(),
             deprecated: false,
             is_async: false,
             is_unsafe: false,
@@ -2303,6 +2342,33 @@ mod tests {
         );
         assert!(facade.source.contains("runtime::path_out(&self.inner.thread_safe_repo().objects_dir())"), "{}", facade.source);
         assert!(facade.source.contains("        .register(service!(Repo))"), "{}", facade.source);
+    }
+
+    #[test]
+    fn other_name_clashes_are_decisions() {
+        let renderer = renderer();
+        let types = types();
+        let implementations = Implementations::default();
+        let classifier = Classifier::new(&renderer, &types, &[], &implementations);
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let flag = || Some(Type::Primitive("bool".to_owned()));
+        let functions = [
+            function("demo::Repo::head_id", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(ty(11))),
+            function("demo::Head::id", Some("demo::Head"), Receiver::Shared, Vec::new(), Some(ty(11))),
+            function("demo::a_b::c", None, Receiver::None, Vec::new(), flag()),
+            function("demo::a::b_c", None, Receiver::None, Vec::new(), flag()),
+            function("demo::Repo::git_dir", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(shared(ty(2)))),
+            function("demo::ThreadSafeRepo::git_dir", Some("demo::ThreadSafeRepo"), Receiver::Shared, Vec::new(), Some(shared(ty(2)))),
+        ];
+        let functions: Vec<&Function> = functions.iter().collect();
+        let expected = BTreeMap::from([
+            ("demo::Head::id".to_owned(), "its member name `head_id` is taken by `demo::Repo::head_id`".to_owned()),
+            ("demo::a::b_c".to_owned(), "its member name `demo_a_b_c` is taken by `demo::a_b::c`".to_owned()),
+        ]);
+        assert_eq!(clashes(&functions, &context), expected, "the same method of another handle type is a duplicate, not a clash");
+        assert_eq!(emit(&functions, &context).unwrap_err().0, "demo::Head::id", "generation refuses a clash analysis did not settle");
+        let settled: Vec<&Function> = functions.into_iter().filter(|function| !expected.contains_key(&function.path)).collect();
+        assert_eq!(emit(&settled, &context).expect("the rest lowers").dropped.len(), 1, "once decided, only the duplicate is dropped");
     }
 
     #[test]

@@ -15,7 +15,9 @@ its own repository.
 ## Not in v1
 
 - Generating callbacks, progress, cancellation or IO APIs. These stay hand-written.
-- Semantic tests. Only smoke tests are generated.
+- Generated tests. The engine's end-to-end test builds a demo facade, runs clippy on it and runs
+  interoptopus' C# backend over it; a target's own tests call its generated members, also
+  through its C# bindings.
 - Replacing a target's hand-written API. The generated facade is additive.
 
 ## Components
@@ -60,17 +62,25 @@ Fixed in interoptopus 0.19.1 (2026-10-29):
 ## Engine
 
 The engine runs as a subprocess of the service. It reads a JSON request and writes a JSON
-response; failures exit non-zero with a structured error.
+response. A failed command exits 1 with a structured error in the response; a malformed command
+line, or a request or response file that cannot be read or written, exits 2 with the error on
+stderr.
 
 1. **extract** runs `cargo doc` with rustdoc JSON output
    (`RUSTDOCFLAGS=-Z unstable-options --output-format json`):
    - pinned nightly, `--locked`, `--no-deps`;
-   - the crate list is the transitive closure of the root crate in `Cargo.lock`, filtered by
-     name prefix;
-   - the output cache lives outside the repository, keyed by commit, features, toolchain and
-     crate list.
+   - the crate list is the root crate and the crates it reaches through normal dependencies
+     whose package names share its prefix (`cargo metadata`);
+   - cargo runs in the workspace's folder, so it reads that folder's Cargo configuration;
+   - the output cache lives outside the repository, keyed by a content hash of the engine
+     version, toolchain, features, `Cargo.lock`, the workspace manifest, the Cargo
+     configuration, and the resolved features and sources of the documented crates and of the
+     path dependencies the root reaches beyond them. The key holds no path, so checkouts of the
+     same sources share an entry.
 2. **analyze** loads the JSON with `rustdoc-types` (format 60), classifies every public
-   function, hashes each signature, and rewrites the manifest items and counts. It records
+   function of the root crate (the inherent methods of its public types, and its free functions
+   under their public paths, `pub use` re-exports included; a function another crate defines is
+   that crate's), hashes each signature, and rewrites the manifest items and counts. It records
    the provenance it analyzed: hashes of the rustdoc JSON and of the configuration. The
    service extracts again before generating, so a changed checkout yields different JSON and
    a stale manifest.
@@ -81,24 +91,33 @@ response; failures exit non-zero with a structured error.
    ask for partial generation, which emits the ready items only and reports the rest as
    pending. Items decided `exclude` or `manual` need no generated code and are not pending,
    items decided `rebuilt` or `collect` are generated, and an item decided with a kind generation does not
-   support yet keeps the manifest from being ready. Decisions are checked by building the
-   generated facade (see E4).
+   support yet keeps the manifest from being ready. Ready is one rule, which `analyze` reports
+   and `generate` applies: no item unresolved or stale, no decision naming an item that is gone,
+   and none of a kind generation does not support yet. A decision made for another signature
+   makes its item stale even when the item would now be automatic, so a changed signature
+   cannot undo an `exclude`. Decisions are checked by building the generated facade (see E4).
 
 ## Service contract
 
 The lifecycle mirrors CppMcp's interop tools (`configure_interop`, `analyze_interop`,
-`get_unresolved_interop_methods`, `resolve_interop_methods`, `generate_interop`).
+`get_unresolved_interop_methods`, `resolve_interop_methods`, `generate_interop`). Every call that
+writes the manifest (`Configure`, `Analyze`, `Resolve`) or generated files (`Generate`) works in
+a transaction worktree the service owns, as every repository write does (see Determinism and
+safety); the manifest path is inside it.
 
 - `ConfigureAsync(manifestPath, configuration)`: any change invalidates readiness.
 - `AnalyzeAsync(manifestPath)`: rewrites only the manifest (items, counts and provenance);
   returns total, automatic, unresolved and excluded counts and whether generation is ready.
-- `GetUnresolvedAsync(manifestPath)`: returns the same next batch until the manifest changes.
-- `ResolveAsync(manifestPath, decisions)`: each decision is checked against the item's
-  signature hash.
+- `GetUnresolvedAsync(manifestPath)`: returns the same next batch until the manifest changes,
+  with the digest of the manifest it read.
+- `ResolveAsync(manifestPath, decisions, manifestDigest)`: each decision is checked against the
+  item's signature hash, and an item takes one decision; a manifest whose digest is no longer
+  `manifestDigest` is refused, so concurrent resolvers do not overwrite each other.
 - `GenerateAsync(manifestPath, worktreePath)`: refuses a stale manifest and, unless partial
   generation is requested, one that is not ready; writes atomically. The service checks that
   `worktreePath` is a transaction worktree it owns; the engine rejects output folders that are
-  absolute or lead outside the worktree.
+  absolute or lead outside the worktree, also through links, and replaces only a `mod.rs` it
+  generated.
 
 Options: `EnginePath` (override) and `CacheDirectory`. The calls are long-running, so
 scripts should run them asynchronously.
@@ -115,7 +134,7 @@ One JSON file per target repository.
   (`reasons`).
 - **summary**, **provenance** (digests of the rustdoc JSON, dependencies included, and of the
   configuration), **proposals** and **handle_candidates**, written by `analyze`.
-- **decisions**, checked against the item's signature hash. A per-type handle answer is a
+- **decisions**, at most one per item, checked against the item's signature hash. A per-type handle answer is a
   `keyed` type-map entry (see Handles), and a per-item decision overrides it. Payloads are
   structured, and Rust fragments use only the placeholders `{value}`, `{handle}` and `{key}`:
   - `handle`: the fields of a `keyed` entry (`handle`, `key`, `rebuild`, `fallible`, `key_of`),
@@ -130,21 +149,27 @@ One JSON file per target repository.
   - `collect`: a reason; an `impl Iterator` result, also inside an `Option` or a `Result`, is
     collected into an `ffi::Vec` before the call returns, for an iterator that ends.
 
+  `rebuilt` and `collect` do not combine: an item that needs both, such as a `&mut self` method
+  of a keyed type returning an iterator, is decided `manual`.
+
 ## Classification (v1)
 
 - **Automatic**: every type is in the type map or is a public enum or record the facade
-  mirrors (see Mirrors); borrowed results only for handle types that have a decision; generic
-  arguments only when a mapped type satisfies their bounds (see Type map). `&mut self` methods
+  mirrors (see Mirrors); a borrowed result crosses as a copy when its type is mapped or
+  mirrored, and otherwise only for a handle type that has a decision; generic arguments only
+  when a mapped type satisfies their bounds (see Type map), and no const generic parameter,
+  which the facade has no value for. `&mut self` methods
   of the runtime handle are automatic: they run in the runtime's `update`, which keeps the
   change (see Hand-written runtime).
 - **Needs a decision**: unmapped borrowed results and other generics; results implementing
   `Iterator` (an `impl Iterator` decided `collect` crosses as a `Vec`, a named iterator type
   waits for a cursor template). Categories come from trait implementations (`Iterator`, `Fn*`,
-  `Read`/`Write`), not type names.
+  `Read`/`Write`), not type names. A member whose name another generated member takes is a
+  `name_clash` decision (see Naming and namespaces).
 - **Excluded**: deprecated items, `doc(hidden)` items, trait-impl methods, and configured path
   prefixes.
-- An item can have several blockers, and lists all of them: the receiver first, then the
-  parameters, then the result. The summary counts first blockers per category (`reasons`) and
+- An item can have several blockers, and lists all of them: const generic parameters, the
+  receiver, then the parameters, then the result. The summary counts first blockers per category (`reasons`) and
   the items whose blockers all share one category (`sole_blockers`), which one kind of answer
   can unblock. How many items an answer unblocks is measured by re-classifying with it applied.
 
@@ -193,6 +218,14 @@ interoptopus names each FFI type by its bare Rust identifier, or by the `name` a
   through the generated struct name or the `name` argument.
 - **A public API over the bindings** is not the engine's: interoptopus' (see Boundary with
   interoptopus) or hand-written.
+- **Members**: a member of the service is named after its function (`{type}_{method}` for a
+  keyed type), a free function after its module path (`demo_env_agent`). When two members take
+  one name, one is the other's duplicate only when both are the service's and wrap functions of
+  that name at different ranks (a free function, then the service's own type, then another
+  handle type): the same method of two handle types, or a free function and a handle
+  constructor of its name. Any other clash, such as a keyed member named like a method of the
+  handle, or two module paths joined into one name, is a `name_clash` decision, settled by
+  excluding one of the two.
 
 interoptopus itself needs no change for this.
 
@@ -319,11 +352,12 @@ and the C# shape (a plain enum, a union or a struct) are interoptopus'.
 
 ## Determinism and safety
 
-- Stable ordering; generated file headers record the engine version, rustdoc format version
-  and source commit.
+- Stable ordering; a generated file's header records the engine version, the crate and its
+  version, and the rustdoc format version; the manifest's provenance records the digests of the
+  rustdoc JSON and of the configuration.
 - A check that regenerating produces no diff.
-- Generated code lives in its own folders and namespace and never touches hand-written
-  files.
+- Generated code lives in its own folder: `generate` replaces only a `mod.rs` that begins with
+  its header, and the folder must resolve inside the worktree, also through links.
 - Writes to repositories happen only in transactions.
 - Machine requirements: rustup with the pinned nightly and MSVC build tools.
 
@@ -349,13 +383,13 @@ repository.
 ### Engine (this repository)
 
 - [x] E1 Pick the `rustdoc-types` release whose `FORMAT_VERSION` is 60; create the engine crate with `extract`, `analyze` and `generate` subcommands and JSON input/output. Integrated at `97c9ffbc`: `rustdoc-types` 0.60.0.
-- [x] E2 `extract`: crate list, plus caching. Integrated at `744975c5`: the crate list comes from `cargo metadata --locked` (normal dependencies sharing the root's prefix), rustdoc runs in a target directory owned by the checkout, and results are cached under a content hash of toolchain, features, `Cargo.lock` and crate sources.
+- [x] E2 `extract`: crate list, plus caching. Integrated at `744975c5`: the crate list comes from `cargo metadata --locked` (normal dependencies sharing the root's prefix), rustdoc runs in a target directory owned by the checkout, and results are cached under a content hash of toolchain, features, `Cargo.lock` and crate sources. Cache key inputs (2026-11-05): also the workspace manifest, the Cargo configuration (cargo now runs in the workspace's folder), the resolved features of each documented crate and the sources of the path dependencies the root reaches beyond them; the key still holds no path, so worktrees share entries.
 - [x] E3 Model, classifier and signature hashes; `analyze` writes the manifest. Done: items carry a canonical signature, its hash, a class and a status (ready, unresolved, resolved, stale, excluded), and `analyze` rewrites the manifest only when it changes.
 - [x] E3a No target knowledge in the engine: built-in mappings for std only; `string`, `bytes`, `path`, `handle` and `custom` mappings from the manifest; the generic conversion rule over rustdoc trait implementations, reading the dependency crates' JSON; categories from trait implementations. Target mappings live in target manifests. Done: a custom mapping names its carrier (`string` or `bytes`) and the runtime functions `into_rust` and `into_ffi`; `AsRef`, `Borrow`, `Into` and `TryInto` bounds follow their target's mapping, other traits the implementations rustdoc lists (std carriers first); `Iterator` comes from implementations, not names; `analyze` and `generate` take `dependency_json`, which provenance covers; the reason `mut_repository` is now `mut_handle`.
 - [x] E3b Report every blocker per item. Done: items list `reasons` in order (receiver, parameters, result), the summary adds `sole_blockers`, and items ignore fields that older engine versions wrote.
 - [ ] E3c `analyze` proposes type-map entries ranked by how many items each unblocks. First increment (report only): the manifest carries `proposals` and `handle_candidates`, ranked by unblocks and reduces (see Type map). Accepted string and bytes mappings lower through the convert kind (E5, 2026-10-29). Handle candidates are measured and labeled as `keyed` (2026-10-28).
-- [ ] E4 Decision validation: structured payloads (see Manifest), per-type handle answers covering `&self` methods only with per-item overrides, and the check that builds the generated facade with the target's features. Needs E3a, and a buildable runtime: a target's runtime or a stub of the runtime contract. First part (2026-10-28): `analyze` and `generate` check keyed payloads (placeholders, `handle` mapped as a handle, a primitive key or one with a data mapping); the build check is the target's build of the generated facade. Readiness (2026-10-29): items decided `exclude` or `manual` count as done, and `ready` stays false while an item is decided with a kind generation does not support yet (`handle`, `record`, `convert`), so a ready manifest generates without `partial`; before, every decided item was pending while the summary said ready. Target-agnostic names (2026-10-31): the keyed payload names its runtime handle `handle` and the placeholder `{handle}` (before: `repo` and `{repo}`), the default service name is `Handle`, and comments and tests use demo names. Keyless payloads (2026-10-31) have neither `key` nor `key_of`, and no `{key}` in `rebuild`. Rebuilt decisions (2026-11-02): an item decided `rebuilt` is generated when the classifier blocks it only for `&mut self` on a keyed handle and the emitter lowers it; otherwise it stays pending with its other blockers. Rebuilt by-value methods (2026-11-04): a `rebuilt` decision also lifts the `builder` blocker of a by-value method of a keyed type returning the type, which returns the key of the value it returns. One value (2026-11-04): a `key_of` that names `{value}` more than once is rejected; the engine substitutes the expression producing the value, so a second use called the wrapped function twice. Open: per-item decision payloads, and running the build from the service.
-- [ ] E5 Rust facade emitter (automatic, handle, convert and record kinds) plus inventory registration; handles cross the boundary as keys (see Handles). Facade types get unique module-qualified names (see Naming and namespaces). First increment, the automatic kind: `generate` emits one service for all types mapped to the runtime handle (functions returning the handle become constructors, including `&self` methods as constructors taking `&Self`; free functions and the handle's own type win name clashes; conversions between handle types are dropped), its `&self` methods, and free functions named after their module path. Every member returns `ffi::Result`. It refuses a stale manifest (provenance or items differ from a fresh analysis) and, unless the request sets `partial`, one that is not ready; it rejects output folders outside the worktree and writes `mod.rs` into `rust_output` only when it changes. An end-to-end test builds the generated facade for a demo crate and validates its inventory. Keyed handles (2026-10-28) are the handle kind: see Handles. Keyed generation moved two cases from automatic to blocked, since the emitter cannot lower them yet: parameters `impl IntoIterator<Item = …>` ("waits for slice parameters") and parameters borrowing the runtime handle ("takes the runtime handle as a parameter"). Automatic means generated (2026-10-28): `facade::verdict` runs the emitter on every function the classifier passes, and `analyze`, `generate` and `propose` use it, so what the emitter does not generate is a decision with category `lowering` and the emitter's reason, and `generate` cannot fail on an automatic item. The emitter lowers `Box<T>` and `Cow<T>` parameters and results, `&String` parameters, and `Self`/`&Self` through the owner's mapping. Open: nested options, and borrowed records as parameters (see the 2026-11-05 note). The first real generation added two fixes: names interoptopus forbids get a trailing underscore (`init` becomes `init_`), and constructors taking the service named its type, because interoptopus copied their parameters into a free function where `Self` is unknown; the second was a workaround, removed with interoptopus 0.19.1 (see Boundary with interoptopus). Enum kind (2026-10-29): public enums cross as `#[ffi]` mirrors (see Mirrors): fieldless enums both ways, enums with data as results, unknown variants of open enums as runtime errors; a service with an inherent `kind` compiles since interoptopus 0.19.1. Record kind (2026-10-29): public structs with named, public fields cross as `#[ffi]` mirrors (see Mirrors): `to_<mirror>` for results, borrowed views included, and `from_<mirror>` for owned, buildable parameters; mirror names follow glob re-exports and other crates, and keyword path segments become raw identifiers. The end-to-end test also runs clippy on the generated facade. Convert kind (2026-10-29): types mapped to `string` or `bytes` other than `String` convert through the traits their crate's rustdoc lists (text in through `FromStr` or `TryFrom<&str>` and out through `Display`; bytes in through `From<&[u8]>` or `From<Vec<u8>>` and out through a `Deref` to bytes or `AsRef<[u8]>`), and a direction without them is a `lowering` decision; before, such items were automatic but their facade did not compile. Types from crates without rustdoc, such as bstr's, keep the default conversions, except that text in now parses instead of passing a `String`. Generic parameters converting through such a type are unchanged. Type aliases (2026-10-31): seen through (see Type map); before, an alias was unmapped, so a record whose fields are aliases of primitives could not cross. Keyless handles (2026-10-31): see Handles. Generic bounds (2026-11-01): a parameter's conversion must be offered by every bound; before, the first bound that offered one won, so `TryInto<&T> + Clone` passed a `String` that satisfied only `Clone`, and the facade did not compile. Borrowed targets (2026-11-01): `TryInto<&T>` passes `&str` when `&T` implements `TryFrom<&str>`, and the std carriers satisfy `Clone`, `Copy` (borrowed ones), `Send` and `Sync`. Bytes into borrowed targets (2026-11-01): `Into<&T>` and `TryInto<&T>` pass `&[u8]` when `T` maps to `bytes`. Borrowed text parameters (2026-11-04): a `&T` parameter whose reference type implements `TryFrom<&str>`, as an unsized name's does, is built directly; before, the emitter borrowed a value parsed into `T`, which needs `T: TryFrom<&str>`, so the facade did not compile. Iterable parameters (2026-11-01): `impl IntoIterator<Item = T>` crosses as an `ffi::Slice` of `T`'s FFI form (primitives, text, parsed text, custom values) and is collected into a `Vec`; before, it waited for slice parameters. Handle results of keyed types (2026-11-01): a keyed or keyless member returning the runtime handle becomes a constructor taking `&Self` and the key (see Handles); before, it was a `lowering` decision ("returns the handle it is rebuilt from"), although the handle it returns is a separate instance. Options of results (2026-11-01): an `Option<Result<T, E>>` result crosses like `Result<Option<T>, E>`, through `transpose`; before, it was a `lowering` decision ("an Option of a Result"). Enum parameters with data (2026-11-02): `from_<mirror>` builds enums with data, and payloads and fields that parse or are custom values with a text carrier, in which case it returns a `Result`; before, enum parameters with data were `lowering` decisions. Vec results and collect decisions (2026-11-04): a `Vec<T>` result crosses as an `ffi::Vec` of `T`'s FFI form, each item converted on its own, and an item decided `collect` collects its `impl Iterator<Item = T>` result, also inside an `Option` or a `Result`, the same way; a conversion that can fail, such as an item that is a `Result`, ends the call at the first failure. Before, `Vec` results were `lowering` decisions. Named iterator types keep the `iterator` blocker. Payloads that are a `Cow` (2026-11-04) convert like what they borrow; before, they were `lowering` decisions. Persistent holder (2026-11-05): a `&mut self` method of the runtime handle becomes a `&mut self` member that runs in the runtime's `update(body)`, which keeps the change for later calls; before, it was a `mut_handle` decision. A result that is the handle itself (`&mut Self`) returns nothing, a `&mut self` member taking a keyed handle is a `lowering` decision, since that handle would be rebuilt from the one being changed, and so is one returning a handle. The generated `register` adds the `builtins_vec!` helpers of the mirrors an `ffi::Vec` carries (mirrors derive `Clone` for them), and the target's inventory registers those of std element types, which its own exports share. Engine gaps found through gix (2026-11-05): a result's mirror leaves out a shared reference back to the runtime handle, which the caller holds, and copies `Vec` fields item by item; custom mappings get a `u32` carrier; slice (`&[T]`) and `Vec<T>` parameters cross like iterables, and items also cross as bytes and paths (nested slices) and as mirrors, a borrowed path borrowing from the paths converted first; a tuple result crosses as a record named after the member (`{Member}Tuple`, fields `item0`, `item1`, …), converted in a `match` so that the temporaries it borrows live. Before, these were `unmapped`, `borrowed`, `lowering` or `unsupported` decisions. Borrowed records as parameters, such as gix's `SignatureRef`, wait: interoptopus' `ffi::Vec` cannot lend its bytes, so a borrowed view cannot borrow from its mirror.
+- [ ] E4 Decision validation: structured payloads (see Manifest), per-type handle answers covering `&self` methods only with per-item overrides, and the check that builds the generated facade with the target's features. Needs E3a, and a buildable runtime: a target's runtime or a stub of the runtime contract. First part (2026-10-28): `analyze` and `generate` check keyed payloads (placeholders, `handle` mapped as a handle, a primitive key or one with a data mapping); the build check is the target's build of the generated facade. Readiness (2026-10-29): items decided `exclude` or `manual` count as done, and `ready` stays false while an item is decided with a kind generation does not support yet (`handle`, `record`, `convert`), so a ready manifest generates without `partial`; before, every decided item was pending while the summary said ready. Target-agnostic names (2026-10-31): the keyed payload names its runtime handle `handle` and the placeholder `{handle}` (before: `repo` and `{repo}`), the default service name is `Handle`, and comments and tests use demo names. Keyless payloads (2026-10-31) have neither `key` nor `key_of`, and no `{key}` in `rebuild`. Rebuilt decisions (2026-11-02): an item decided `rebuilt` is generated when the classifier blocks it only for `&mut self` on a keyed handle and the emitter lowers it; otherwise it stays pending with its other blockers. Rebuilt by-value methods (2026-11-04): a `rebuilt` decision also lifts the `builder` blocker of a by-value method of a keyed type returning the type, which returns the key of the value it returns. One value (2026-11-04): a `key_of` that names `{value}` more than once is rejected; the engine substitutes the expression producing the value, so a second use called the wrapped function twice. Review fixes (2026-11-05): a decision made for another signature makes its item stale even when the item is automatic now, so a changed signature cannot undo an `exclude`; `generate` applies the readiness `analyze` reports, orphaned decisions included; a manifest with two decisions for one item is rejected; `rebuilt` and `collect` do not combine (`manual`). Open: per-item decision payloads, and running the build from the service.
+- [ ] E5 Rust facade emitter (automatic, handle, convert and record kinds) plus inventory registration; handles cross the boundary as keys (see Handles). Facade types get unique module-qualified names (see Naming and namespaces). First increment, the automatic kind: `generate` emits one service for all types mapped to the runtime handle (functions returning the handle become constructors, including `&self` methods as constructors taking `&Self`; free functions and the handle's own type win name clashes; conversions between handle types are dropped), its `&self` methods, and free functions named after their module path. Every member returns `ffi::Result`. It refuses a stale manifest (provenance or items differ from a fresh analysis) and, unless the request sets `partial`, one that is not ready; it rejects output folders outside the worktree and writes `mod.rs` into `rust_output` only when it changes. An end-to-end test builds the generated facade for a demo crate and validates its inventory. Keyed handles (2026-10-28) are the handle kind: see Handles. Keyed generation moved two cases from automatic to blocked, since the emitter cannot lower them yet: parameters `impl IntoIterator<Item = …>` ("waits for slice parameters") and parameters borrowing the runtime handle ("takes the runtime handle as a parameter"). Automatic means generated (2026-10-28): `facade::verdict` runs the emitter on every function the classifier passes, and `analyze`, `generate` and `propose` use it, so what the emitter does not generate is a decision with category `lowering` and the emitter's reason, and `generate` cannot fail on an automatic item. The emitter lowers `Box<T>` and `Cow<T>` parameters and results, `&String` parameters, and `Self`/`&Self` through the owner's mapping. Open: nested options, and borrowed records as parameters (see the 2026-11-05 note). The first real generation added two fixes: names interoptopus forbids get a trailing underscore (`init` becomes `init_`), and constructors taking the service named its type, because interoptopus copied their parameters into a free function where `Self` is unknown; the second was a workaround, removed with interoptopus 0.19.1 (see Boundary with interoptopus). Enum kind (2026-10-29): public enums cross as `#[ffi]` mirrors (see Mirrors): fieldless enums both ways, enums with data as results, unknown variants of open enums as runtime errors; a service with an inherent `kind` compiles since interoptopus 0.19.1. Record kind (2026-10-29): public structs with named, public fields cross as `#[ffi]` mirrors (see Mirrors): `to_<mirror>` for results, borrowed views included, and `from_<mirror>` for owned, buildable parameters; mirror names follow glob re-exports and other crates, and keyword path segments become raw identifiers. The end-to-end test also runs clippy on the generated facade. Convert kind (2026-10-29): types mapped to `string` or `bytes` other than `String` convert through the traits their crate's rustdoc lists (text in through `FromStr` or `TryFrom<&str>` and out through `Display`; bytes in through `From<&[u8]>` or `From<Vec<u8>>` and out through a `Deref` to bytes or `AsRef<[u8]>`), and a direction without them is a `lowering` decision; before, such items were automatic but their facade did not compile. Types from crates without rustdoc, such as bstr's, keep the default conversions, except that text in now parses instead of passing a `String`. Generic parameters converting through such a type are unchanged. Type aliases (2026-10-31): seen through (see Type map); before, an alias was unmapped, so a record whose fields are aliases of primitives could not cross. Keyless handles (2026-10-31): see Handles. Generic bounds (2026-11-01): a parameter's conversion must be offered by every bound; before, the first bound that offered one won, so `TryInto<&T> + Clone` passed a `String` that satisfied only `Clone`, and the facade did not compile. Borrowed targets (2026-11-01): `TryInto<&T>` passes `&str` when `&T` implements `TryFrom<&str>`, and the std carriers satisfy `Clone`, `Copy` (borrowed ones), `Send` and `Sync`. Bytes into borrowed targets (2026-11-01): `Into<&T>` and `TryInto<&T>` pass `&[u8]` when `T` maps to `bytes`. Borrowed text parameters (2026-11-04): a `&T` parameter whose reference type implements `TryFrom<&str>`, as an unsized name's does, is built directly; before, the emitter borrowed a value parsed into `T`, which needs `T: TryFrom<&str>`, so the facade did not compile. Iterable parameters (2026-11-01): `impl IntoIterator<Item = T>` crosses as an `ffi::Slice` of `T`'s FFI form (primitives, text, parsed text, custom values) and is collected into a `Vec`; before, it waited for slice parameters. Handle results of keyed types (2026-11-01): a keyed or keyless member returning the runtime handle becomes a constructor taking `&Self` and the key (see Handles); before, it was a `lowering` decision ("returns the handle it is rebuilt from"), although the handle it returns is a separate instance. Options of results (2026-11-01): an `Option<Result<T, E>>` result crosses like `Result<Option<T>, E>`, through `transpose`; before, it was a `lowering` decision ("an Option of a Result"). Enum parameters with data (2026-11-02): `from_<mirror>` builds enums with data, and payloads and fields that parse or are custom values with a text carrier, in which case it returns a `Result`; before, enum parameters with data were `lowering` decisions. Vec results and collect decisions (2026-11-04): a `Vec<T>` result crosses as an `ffi::Vec` of `T`'s FFI form, each item converted on its own, and an item decided `collect` collects its `impl Iterator<Item = T>` result, also inside an `Option` or a `Result`, the same way; a conversion that can fail, such as an item that is a `Result`, ends the call at the first failure. Before, `Vec` results were `lowering` decisions. Named iterator types keep the `iterator` blocker. Payloads that are a `Cow` (2026-11-04) convert like what they borrow; before, they were `lowering` decisions. Persistent holder (2026-11-05): a `&mut self` method of the runtime handle becomes a `&mut self` member that runs in the runtime's `update(body)`, which keeps the change for later calls; before, it was a `mut_handle` decision. A result that is the handle itself (`&mut Self`) returns nothing, a `&mut self` member taking a keyed handle is a `lowering` decision, since that handle would be rebuilt from the one being changed, and so is one returning a handle. The generated `register` adds the `builtins_vec!` helpers of the mirrors an `ffi::Vec` carries (mirrors derive `Clone` for them), and the target's inventory registers those of std element types, which its own exports share. Engine gaps found through gix (2026-11-05): a result's mirror leaves out a shared reference back to the runtime handle, which the caller holds, and copies `Vec` fields item by item; custom mappings get a `u32` carrier; slice (`&[T]`) and `Vec<T>` parameters cross like iterables, and items also cross as bytes and paths (nested slices) and as mirrors, a borrowed path borrowing from the paths converted first; a tuple result crosses as a record named after the member (`{Member}Tuple`, fields `item0`, `item1`, …), converted in a `match` so that the temporaries it borrows live. Before, these were `unmapped`, `borrowed`, `lowering` or `unsupported` decisions. Borrowed records as parameters, such as gix's `SignatureRef`, wait: interoptopus' `ffi::Vec` cannot lend its bytes, so a borrowed view cannot borrow from its mirror. Review fixes (2026-11-05): free functions follow `pub use` re-exports from the crate's own modules (gix had four public functions missing from the manifest), const generic parameters are `generic` blockers and part of the signature, and a member name another member takes is a `name_clash` decision unless it is an intended duplicate; `generate` replaces only a `mod.rs` it generated, and output folders must resolve inside the worktree, also through links. The end-to-end test also runs interoptopus' C# backend over the demo facade, which refuses an `ffi::Vec` whose helpers are not registered.
 - [x] E6 Names sidecar in the C# backend. Not needed: the engine writes no C# (2026-10-29, see Boundary with interoptopus).
 - [x] E7 Public C# layer: out of the engine (2026-10-29, see Boundary with interoptopus). A first increment (2026-10-28) emitted `{ManagedNamespace}.g.cs` with its own names, conversions and keyed classes, re-implementing interoptopus' member naming; it was removed with its settings (`csharp_output`, `csharp_runtime`, `managed_namespace`, `native_namespace`) and the keyed payload's `key_name`.
 - [x] E8 Release with `publish_localcargo`; package the binary with `package_rust_binary`. Released `interoptopus_rustdoc_gen_mps` 0.19.1 from `6467b704` (local registry commit `8471d489`); the Windows binary is packaged as `D:\packages\interoptopus-rustdoc-gen\0.19.1\interoptopus-rustdoc-gen-0.19.1-x86_64-pc-windows-msvc.zip` with its SHA-256 sidecar.
