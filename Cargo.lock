@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "interoptopus_rustdoc_gen_mps"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "rustdoc-types",
  "serde",

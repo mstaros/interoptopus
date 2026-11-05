@@ -24,7 +24,7 @@ its own repository.
 
 | Component | Location |
 |---|---|
-| Engine (Rust command-line tool) | This repository, `crates/rustdoc_gen` (package `interoptopus_rustdoc_gen_mps`, binary `interoptopus-rustdoc-gen`). Released with interoptopus via `publish_localcargo`; the binary is packaged with `package_rust_binary`. |
+| Engine (Rust command-line tool) | This repository, `crates/rustdoc_gen` (package `interoptopus_rustdoc_gen_mps`, binary `interoptopus-rustdoc-gen`). Released on its own version line via `publish_localcargo` (0.20.0 generates facades for interoptopus 0.19); the binary is packaged with `package_rust_binary`. |
 | C# bindings | interoptopus' C# backend, run by the target's binding step, generates every C# file from the facade. |
 | C# service | `MerkleCompiler/MpsAgent.RustInteropService`, following `MpsAgent.GitService`: contract and options, an `IScriptAdapter`, an internal implementation. |
 | Manifest, runtime and outputs | The target's repository. |
