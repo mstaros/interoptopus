@@ -5,7 +5,11 @@
 //! becomes a constructor taking the service by reference), `&self` methods become its methods, and everything else
 //! becomes a free function named after its module path. On a name clash a free function wins
 //! over a method of the service's own type, which wins over the other handle types; methods of
-//! the other handle types that only convert between handle types are dropped.
+//! the other handle types that only convert between handle types are dropped. A `&mut self`
+//! method of the service's own type becomes a `&mut self` method that runs in the runtime's
+//! `update`, which keeps the change for later calls; a result that is the handle itself
+//! (`&mut Self`) returns nothing, and one taking a keyed handle is a decision, since that handle
+//! would be rebuilt from the one being changed.
 //!
 //! A keyed type crosses as its key: its members become service methods named `{type}_{method}`
 //! that take the key first and rebuild the value from the handle and the key (`rebuild`); keyed
@@ -66,7 +70,9 @@
 //! - `Error`, an FFI type, and `error(e) -> Error` for every error a wrapped call returns;
 //! - the handle holder, named like the service, with `From` for each type mapped to `handle`
 //!   and one accessor per such type, named after it in snake case (a type `Store` gives
-//!   `store()`), whose result dereferences to that type;
+//!   `store()`), whose result dereferences to that type, and `update(body)`, which runs `body` on
+//!   a mutable value of the service's own type and keeps its changes for later calls, also when
+//!   `body` fails: a Rust caller, too, keeps what a failing `&mut self` method changed;
 //! - `path(&ffi::Slice<u8>) -> Result<PathBuf, Error>` and `path_out(&Path) -> ffi::Vec<u8>`;
 //! - for each custom mapping, its `into_rust(&ffi value) -> Result<T, Error>` and
 //!   `into_ffi(&T) -> ffi value` functions.
@@ -376,10 +382,15 @@ impl Emitter<'_> {
             (Some(_), None) => 2,
         };
         let constructor = function.output.as_ref().and_then(|output| self.handle_result(function, output));
+        // `&mut self` on the service's own type runs in the runtime's `update`, which keeps the change.
+        let persistent = rank == 1 && function.receiver == Receiver::Exclusive;
         // `&mut self` on a keyed type reaches the emitter only when decided `rebuilt`.
-        let method = function.receiver == Receiver::Shared || (keyed_owner.is_some() && matches!(function.receiver, Receiver::Value | Receiver::Exclusive));
+        let method = function.receiver == Receiver::Shared || persistent || (keyed_owner.is_some() && matches!(function.receiver, Receiver::Value | Receiver::Exclusive));
         if method && constructor.is_some() && rank == 2 {
             return Ok(Planned::Dropped("converts between handle types".to_owned()));
+        }
+        if persistent && constructor.is_some() {
+            return Err("a `&mut self` method returning a handle".to_owned());
         }
         if !method && function.receiver != Receiver::None {
             return Err(format!("receiver {:?}", function.receiver));
@@ -403,6 +414,9 @@ impl Emitter<'_> {
         if takes_keyed && (!method || constructor.is_some()) {
             return Ok(Planned::Dropped("takes a keyed handle, which needs the handle to rebuild from".to_owned()));
         }
+        if takes_keyed && persistent {
+            return Err("takes a keyed handle, rebuilt from the handle `&mut self` changes".to_owned());
+        }
         let member_name = keyed_owner.as_ref().map_or_else(|| function.name.clone(), |(path, _)| format!("{}_{}", snake(last_segment(path)), function.name));
         let call = if let Some((path, keyed)) = &keyed_owner {
             // A keyless receiver has no FFI parameter; its rebuilt value is named after its type.
@@ -423,6 +437,7 @@ impl Emitter<'_> {
             format!("{receiver}.{}({})", function.name, arguments.join(", "))
         } else {
             match (method, &accessor) {
+            (true, Some(accessor)) if persistent => format!("{accessor}.{}({})", function.name, arguments.join(", ")),
             (true, Some(accessor)) if constructor.is_some() => {
                 declarations.insert(0, format!("{handle_parameter}: &Self"));
                 format!("{handle_parameter}.inner.{accessor}().{}({})", function.name, arguments.join(", "))
@@ -443,7 +458,10 @@ impl Emitter<'_> {
         } else {
             let unit = Type::Tuple(Vec::new());
             let (returns, value) = self.output(function, function.output.as_ref().unwrap_or(&unit), &call)?;
-            if method {
+            if persistent {
+                let accessor = accessor.as_deref().unwrap_or_default();
+                (Place::Service, escaped(&member_name), "&mut self", returns, format!("self.inner.update(|{accessor}| Ok({value}))?"))
+            } else if method {
                 (Place::Service, escaped(&member_name), "&self", returns, value)
             } else {
                 (Place::Free, escaped(&free_name(&function.path)), "", returns, value)
@@ -562,6 +580,12 @@ impl Emitter<'_> {
             Type::Generic(name) if name == "Self" => self.owner_output(function, value, ty),
             Type::Tuple(types) if types.is_empty() => Ok(("()".to_owned(), value.to_owned())),
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), value.to_owned())),
+            // The handle a `&mut self` method returns stays in the holder: there is nothing to return.
+            Type::BorrowedRef { is_mutable: true, type_, .. }
+                if matches!(type_.as_ref(), Type::Generic(name) if name == "Self") && self.handle_owner(function).is_some() =>
+            {
+                Ok(("()".to_owned(), format!("{{ {value}; }}")))
+            }
             Type::BorrowedRef { is_mutable: false, type_, .. } => match type_.as_ref() {
                 Type::Primitive(name) if name == "str" => Ok(text_out(value)),
                 Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("*{value}"))),
@@ -2032,13 +2056,34 @@ mod tests {
         assert_eq!(verdict(&peel, &context).reasons[0].category, crate::classify::Category::MutHandle, "undecided, it loses its changes");
         assert_eq!(rebuilt_verdict(&peel, &context).class, Class::Automatic);
         let reload = function("demo::Repo::reload", Some("demo::Repo"), Receiver::Exclusive, Vec::new(), None);
-        assert_eq!(rebuilt_verdict(&reload, &context).class, Class::Decision, "the runtime handle's own `&mut self` still needs its holder");
+        assert_eq!(verdict(&reload, &context).class, Class::Automatic, "the runtime handle's own `&mut self` runs in its holder, undecided");
         let peeled = function("demo::Commit::peeled", Some("demo::Commit"), Receiver::Value, Vec::new(), Some(generic(3, vec![Type::Generic("Self".to_owned()), ty(5)])));
         assert_eq!(verdict(&peeled, &context).reasons[0].category, crate::classify::Category::Builder, "undecided, a by-value method returning the type is a builder");
         assert_eq!(rebuilt_verdict(&peeled, &context).class, Class::Automatic, "decided, it returns the key of the value it returns");
         let source = emit(&[&peel, &peeled], &context).expect("the functions lower").source;
         assert!(source.contains("            let mut commit_key = repo.find_commit(runtime::oid(&commit_key)?).map_err(runtime::error)?;\n            Ok(runtime::oid_out(&commit_key.peel()))\n"), "{source}");
         assert!(source.contains("Ok(runtime::oid_out(&(commit_key.peeled().map_err(runtime::error)?).id))"), "{source}");
+    }
+
+    #[test]
+    fn mut_methods_of_the_handle_keep_their_changes_in_the_holder() {
+        let renderer = renderer();
+        let types = types();
+        let implementations = Implementations::default();
+        let classifier = Classifier::new(&renderer, &types, &[], &implementations);
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let rename = function("demo::Repo::rename", Some("demo::Repo"), Receiver::Exclusive, vec![("name", shared(Type::Primitive("str".to_owned())))], None);
+        let itself = Type::BorrowedRef { lifetime: None, is_mutable: true, type_: Box::new(Type::Generic("Self".to_owned())) };
+        let reload = function("demo::Repo::reload", Some("demo::Repo"), Receiver::Exclusive, Vec::new(), Some(generic(3, vec![itself, ty(5)])));
+        let source = emit(&[&rename, &reload], &context).expect("the functions lower").source;
+        assert!(source.contains("    pub fn rename(&mut self, name: ffi::String) -> ffi::Result<(), runtime::Error> {\n        finish(|| Ok(self.inner.update(|repo| Ok(repo.rename(name.as_str())))?))\n"), "{source}");
+        assert!(
+            source.contains("    pub fn reload(&mut self) -> ffi::Result<(), runtime::Error> {\n        finish(|| Ok(self.inner.update(|repo| Ok({ repo.reload().map_err(runtime::error)?; }))?))\n"),
+            "a method returning the handle it changed returns nothing: {source}"
+        );
+        let retarget = function("demo::Repo::retarget", Some("demo::Repo"), Receiver::Exclusive, vec![("commit", shared(ty(12)))], None);
+        let verdict = verdict(&retarget, &context);
+        assert_eq!(verdict.reasons[0].category, crate::classify::Category::Lowering, "a keyed parameter would be rebuilt from the handle being changed: {verdict:?}");
     }
 
     #[test]

@@ -167,7 +167,7 @@ pub enum Category {
     ExcludedPath,
     /// The receiver is not a runtime handle.
     Receiver,
-    /// `&mut self` on the runtime handle needs the persistent runtime holder.
+    /// `&mut self` on a keyed handle loses its changes, unless decided `rebuilt`.
     MutHandle,
     /// A by-value method of a keyed type that returns the type: its key cannot carry the change.
     Builder,
@@ -959,10 +959,8 @@ impl<'a> Classifier<'a> {
 
     fn receiver(&self, function: &Function) -> Result<(), Reason> {
         match (&function.receiver, self.owner_mapping(function)) {
-            (Receiver::None, _) | (Receiver::Shared, Some(Mapping::Handle)) => Ok(()),
-            (Receiver::Exclusive, Some(Mapping::Handle)) => {
-                Err(Reason::new(Category::MutHandle, "&mut self needs the persistent runtime holder"))
-            }
+            // `&mut self` on the runtime handle runs in the runtime's `update`, which keeps the change.
+            (Receiver::None, _) | (Receiver::Shared | Receiver::Exclusive, Some(Mapping::Handle)) => Ok(()),
             (Receiver::Value | Receiver::Other(_), Some(Mapping::Handle)) => {
                 Err(Reason::new(Category::Receiver, "takes the runtime handle by value or wrapped"))
             }
@@ -993,6 +991,14 @@ impl<'a> Classifier<'a> {
             Type::Generic(name) if name == "Self" => self.owner_value(function),
             Type::ResolvedPath(path) => self.resolved(path, function, position),
             Type::BorrowedRef { is_mutable: false, type_, .. } => self.borrowed(type_, function, position),
+            // The runtime handle a `&mut self` method returns stays in its holder.
+            Type::BorrowedRef { type_, .. }
+                if position == Position::Output
+                    && matches!(type_.as_ref(), Type::Generic(name) if name == "Self")
+                    && self.owner_mapping(function) == Some(Mapping::Handle) =>
+            {
+                Ok(())
+            }
             Type::BorrowedRef { type_, .. } => Err(self.blocked(type_, Category::Borrowed)),
             Type::ImplTrait(bounds) => Err(Reason::new(self.bounds_category(bounds, Category::Generic), self.renderer.ty(ty))),
             Type::DynTrait(_) => Err(self.blocked(ty, Category::Unsupported)),
@@ -1655,8 +1661,11 @@ mod tests {
     }
 
     #[test]
-    fn receivers_need_the_runtime_handle_without_mut() {
-        assert_eq!(category(&method(Receiver::Exclusive, Vec::new(), None)), Some(Category::MutHandle));
+    fn receivers_take_the_runtime_handle_by_reference() {
+        assert_eq!(category(&method(Receiver::Exclusive, Vec::new(), None)), None, "its holder keeps what `&mut self` changes");
+        let itself = Type::BorrowedRef { lifetime: None, is_mutable: true, type_: Box::new(Type::Generic("Self".to_owned())) };
+        assert_eq!(category(&method(Receiver::Exclusive, Vec::new(), Some(itself))), None, "returning itself, it returns nothing");
+        assert_eq!(category(&method(Receiver::Value, Vec::new(), None)), Some(Category::Receiver));
         let mut other_owner = method(Receiver::Shared, Vec::new(), None);
         other_owner.owner = Some("demo::Commit".to_owned());
         other_owner.owner_public = None;
@@ -1665,14 +1674,14 @@ mod tests {
 
     #[test]
     fn every_blocker_is_reported_in_order() {
-        let function = method(Receiver::Exclusive, vec![("error", resolved(7, Vec::new()))], Some(resolved(8, Vec::new())));
+        let function = method(Receiver::Value, vec![("error", resolved(7, Vec::new()))], Some(resolved(8, Vec::new())));
         let categories: Vec<Category> = classify(&function).reasons.iter().map(|reason| reason.category).collect();
-        assert_eq!(categories, [Category::MutHandle, Category::Unmapped, Category::Iterator]);
+        assert_eq!(categories, [Category::Receiver, Category::Unmapped, Category::Iterator]);
     }
 
     #[test]
     fn blockers_name_the_type_they_are_about() {
-        let function = method(Receiver::Exclusive, vec![("error", resolved(7, Vec::new()))], None);
+        let function = method(Receiver::Value, vec![("error", resolved(7, Vec::new()))], None);
         let verdict = classify(&function);
         let types: Vec<Option<&str>> = verdict.reasons.iter().map(|reason| reason.ty.as_deref()).collect();
         assert_eq!(types, [None, Some("demo::Error")]);

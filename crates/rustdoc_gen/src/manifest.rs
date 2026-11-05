@@ -392,9 +392,9 @@ mod tests {
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
         let functions = vec![
             function("demo::Repo::automatic", Receiver::Shared),
-            function("demo::Repo::decided", Receiver::Exclusive),
-            function("demo::Repo::changed", Receiver::Exclusive),
-            function("demo::Repo::open", Receiver::Exclusive),
+            function("demo::Repo::decided", Receiver::Value),
+            function("demo::Repo::changed", Receiver::Value),
+            function("demo::Repo::open", Receiver::Value),
         ];
         let decided_hash = signature_hash("demo::Repo::decided", &functions[1].signature(&renderer));
         let decisions = vec![
@@ -409,8 +409,8 @@ mod tests {
         assert_eq!((summary.total, summary.automatic, summary.resolved, summary.stale, summary.unresolved), (4, 1, 1, 1, 1));
         assert_eq!(summary.orphaned_decisions, 1);
         assert!(!summary.ready);
-        assert_eq!(summary.reasons.get("mut_handle"), Some(&2));
-        assert_eq!(summary.sole_blockers.get("mut_handle"), Some(&2));
+        assert_eq!(summary.reasons.get("receiver"), Some(&2));
+        assert_eq!(summary.sole_blockers.get("receiver"), Some(&2));
     }
 
     #[test]
@@ -421,7 +421,7 @@ mod tests {
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
         let functions = vec![
             function("demo::Repo::automatic", Receiver::Shared),
-            function("demo::Repo::decided", Receiver::Exclusive),
+            function("demo::Repo::decided", Receiver::Value),
         ];
         let hash = signature_hash("demo::Repo::decided", &functions[1].signature(&renderer));
         let ready = |kind| {

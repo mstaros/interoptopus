@@ -590,7 +590,7 @@ mod tests {
 
         let first = analyze(&request).expect("the surface is analyzed");
         assert!(first.manifest_updated);
-        assert_eq!((first.public_methods, first.public_free_functions), (23, 1));
+        assert_eq!((first.public_methods, first.public_free_functions), (24, 1));
         let manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let state = |path: &str| manifest.items.iter().find(|item| item.path == path).map(|item| (item.class, item.status));
         assert_eq!(state("demo::Repo::name"), Some((Class::Automatic, Status::Ready)));
@@ -601,7 +601,8 @@ mod tests {
         }
         assert_eq!(state("demo::Repo::history"), Some((Class::Automatic, Status::Ready)), "a Vec crosses as its items");
         assert_eq!(state("demo::Repo::branches"), Some((Class::Decision, Status::Unresolved)), "an iterator waits for a `collect` decision");
-        assert_eq!(state("demo::Repo::rename"), Some((Class::Decision, Status::Unresolved)));
+        assert_eq!(state("demo::Repo::rename"), Some((Class::Automatic, Status::Ready)), "the holder keeps what `&mut self` changes");
+        assert_eq!(state("demo::Repo::reload"), Some((Class::Automatic, Status::Ready)), "returning itself, it returns nothing");
         assert_eq!(state("demo::Repo::find"), Some((Class::Decision, Status::Unresolved)));
         assert_eq!(state("demo::Item::id"), Some((Class::Decision, Status::Unresolved)));
         assert_eq!(state("demo::Repo::old"), Some((Class::Excluded, Status::Excluded)));
@@ -623,6 +624,10 @@ mod inner {
 
         pub fn rename(&mut self, name: impl AsRef<str>) {
             let _ = name.as_ref();
+        }
+
+        pub fn reload(&mut self) -> std::io::Result<&mut Self> {
+            Ok(self)
         }
 
         pub fn find(&self, id: u32) -> Option<crate::Item> {
@@ -866,11 +871,15 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
             dependency_json: Vec::new(),
         };
         let complete = GenerateRequest { partial: false, ..request.clone() };
-        assert_eq!(generate(&complete).unwrap_err().code, ErrorCode::NotReady, "four items await decisions");
+        assert_eq!(generate(&complete).unwrap_err().code, ErrorCode::NotReady, "three items await decisions");
 
         let generated = generate(&request).expect("the facade is generated");
         assert!(generated.written);
-        assert_eq!((generated.emitted, generated.pending), (19, 4), "demo::open, fifteen Repo methods (one decided `collect`), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions");
+        assert_eq!(
+            (generated.emitted, generated.pending),
+            (21, 3),
+            "demo::open, seventeen Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; three items await decisions"
+        );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
         assert!(source.contains("pub enum ModeMode {") && source.contains("pub enum Event {"), "mirrors of a fieldless and a data enum: {source}");
         assert!(source.contains("pub struct StatsStats {") && source.contains("fn from_stats_stats("), "a record both ways: {source}");
@@ -887,6 +896,11 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
         assert!(source.contains("Ok(ffi::Vec::from_vec(self.inner.repo().branches().map(|item| ffi::String::from_string(item.to_string())).collect()))"), "a collected iterator: {source}");
         assert!(source.contains("Ok(ffi::Vec::from_vec(self.inner.repo().history().into_iter().map(|item| Ok::<_, runtime::Error>(to_stats_stats(&item)?)).collect::<Result<Vec<_>, _>>()?))"), "a Vec of records: {source}");
         assert!(source.contains("        .register(builtins_vec!(StatsStats))\n"), "and the helpers of its element type: {source}");
+        assert!(
+            source.contains("    pub fn rename(&mut self, name: ffi::String) -> ffi::Result<(), runtime::Error> {\n        finish(|| Ok(self.inner.update(|repo| Ok(repo.rename(name.as_str())))?))\n"),
+            "a `&mut self` member runs in the holder's `update`: {source}"
+        );
+        assert!(source.contains("finish(|| Ok(self.inner.update(|repo| Ok({ repo.reload().map_err(runtime::error)?; }))?))"), "returning itself, it returns nothing: {source}");
         assert!(!generate(&request).expect("the facade is generated again").written, "regenerating changes nothing");
         assert!(cargo(&["test", "--offline", "-p", "facade"]), "the generated facade builds and registers with an inventory");
         let clippy = std::process::Command::new("cargo")
@@ -915,7 +929,7 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (19, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (21, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         manifest.items[0].status = Status::Excluded;
@@ -968,6 +982,10 @@ impl From<demo::Repo> for Repo {
 impl Repo {
     pub fn repo(&self) -> &demo::Repo {
         &self.0
+    }
+
+    pub fn update<T>(&mut self, body: impl FnOnce(&mut demo::Repo) -> Result<T, Error>) -> Result<T, Error> {
+        body(&mut self.0)
     }
 }
 
