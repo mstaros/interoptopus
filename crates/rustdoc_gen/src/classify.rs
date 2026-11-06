@@ -793,6 +793,11 @@ impl<'a> Classifier<'a> {
         self.types.get(canonical).cloned()
     }
 
+    /// The paths the type map maps as keyed, keyless types included.
+    pub fn keyed_types(&self) -> impl Iterator<Item = &str> {
+        self.types.iter().filter(|(_, mapping)| matches!(mapping, Mapping::Keyed(_))).map(|(path, _)| path.as_str())
+    }
+
     /// Checks the type map's keyed mappings: their placeholders, a handle behind `handle`, and a
     /// primitive key or one with a mapping that is neither a handle nor keyed (E4), and a `key_of`
     /// that names `{value}` exactly once. A keyless entry has neither `key` nor `key_of`, and its

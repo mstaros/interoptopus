@@ -6,7 +6,7 @@ authors.workspace = true
 keywords = ["ffi", "code-generation", "bindings", "rustdoc"]
 categories = ["development-tools::ffi"]
 # Its own version line; 0.20 generates facades for interoptopus 0.19.
-version = "0.20.4"
+version = "0.20.5"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

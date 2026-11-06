@@ -28,6 +28,9 @@
 //! rebuilt from the handle alone: its members become service methods named `{type}_{method}`
 //! without a key, and parameters and results of the type are not generated, since there is no
 //! key to cross.
+//! `{type}` is the type's name in snake case, or, when another keyed type in the type map has that
+//! name too, its path below the root crate (`note_platform_get` for `demo::note::Platform::get`
+//! beside `demo::describe::Platform`).
 //!
 //! A public enum crosses as an `#[ffi]` mirror named after its public path through the root
 //! crate (`RemoteDirection` for `demo::remote::Direction`), with explicit discriminants copied
@@ -45,7 +48,9 @@
 //! payload or field parses. A result's mirror leaves out a shared reference back to the runtime
 //! handle, which the caller holds, and copies `Vec` fields item by item. A tuple result crosses
 //! as a record generated for it, named after the member (`PairTuple` for a member `pair`), with
-//! fields `item0`, `item1`, …
+//! fields `item0`, `item1`, …, and so does a tuple in a result's record field, the record named
+//! after the mirror and the field (`ChunkSpanTuple` for a field `span` of `Chunk`); a tuple in the
+//! tuple does not cross.
 //!
 //! A type mapped to `string` or `bytes` other than `String` (the convert kind) converts through the
 //! traits its crate's rustdoc lists: text in through `FromStr` or `TryFrom<&str>` and out through
@@ -384,12 +389,25 @@ struct Emitter<'a> {
     /// The records generated for the tuple results of the member being lowered: name and
     /// definition.
     tuples: RefCell<Vec<(String, String)>>,
+    /// The record a tuple in the record field being lowered takes: its name and doc comment.
+    field_tuple: RefCell<Option<(String, String)>>,
+    /// The records generated for tuples in record fields, by name: their definitions.
+    field_tuples: RefCell<BTreeMap<String, String>>,
 }
 
 impl<'a> Emitter<'a> {
     fn new(context: &'a Context<'a>) -> Self {
         let service = service_name(context.classifier);
-        Self { context, service, used: RefCell::default(), vectors: RefCell::default(), current: RefCell::default(), tuples: RefCell::default() }
+        Self {
+            context,
+            service,
+            used: RefCell::default(),
+            vectors: RefCell::default(),
+            current: RefCell::default(),
+            tuples: RefCell::default(),
+            field_tuple: RefCell::default(),
+            field_tuples: RefCell::default(),
+        }
     }
 
     /// Forgets what the previous member used.
@@ -481,16 +499,16 @@ impl Emitter<'_> {
         if takes_keyed && persistent {
             return Err("takes a keyed handle, rebuilt from the handle `&mut self` changes".to_owned());
         }
-        let member_name = keyed_owner.as_ref().map_or_else(|| function.name.clone(), |(path, _)| format!("{}_{}", snake(last_segment(path)), function.name));
+        let member_name = keyed_owner.as_ref().map_or_else(|| function.name.clone(), |(path, _)| format!("{}_{}", self.keyed_prefix(path), function.name));
         let call = if let Some((path, keyed)) = &keyed_owner {
             // A keyless receiver has no FFI parameter; its rebuilt value is named after its type.
             let (parameter, key) = if keyed.key.is_some() {
-                let parameter = format!("{}_key", snake(last_segment(path)));
+                let parameter = format!("{}_key", self.keyed_prefix(path));
                 let key = self.key_input(keyed).map_err(|why| format!("receiver: {why}"))?;
                 declarations.insert(0, format!("{parameter}: {}", key.ffi));
                 (parameter, Some(Box::new(key.conv)))
             } else {
-                (snake(last_segment(path)), None)
+                (self.keyed_prefix(path), None)
             };
             if constructor.is_some() {
                 declarations.insert(0, format!("{handle_parameter}: &Self"));
@@ -920,7 +938,7 @@ impl Emitter<'_> {
         }
         let lowered = self.mirror_name(canonical).and_then(|name| {
             for (field, ty) in structure.map(|def| self.mirrored_fields(def)).unwrap_or_default() {
-                self.payload_out(ty, "field").map_err(|why| format!("`{canonical}`, field `{field}`: {why}"))?;
+                self.in_field(&name, field, canonical, || self.payload_out(ty, "field")).map_err(|why| format!("`{canonical}`, field `{field}`: {why}"))?;
             }
             for variant in enumeration.map_or(&[][..], |def| def.variants.as_slice()) {
                 if variant.fields == VariantFields::Hidden {
@@ -942,6 +960,45 @@ impl Emitter<'_> {
         def.fields.iter().filter(|(_, ty)| !self.context.classifier.handle_reference(ty)).collect()
     }
 
+    /// Runs `body`, which lowers the field `field` of the mirror `mirror` of `path`, with the name
+    /// a tuple in the field takes: `{Mirror}{Field}Tuple`.
+    fn in_field<T>(&self, mirror: &str, field: &str, path: &str, body: impl FnOnce() -> T) -> T {
+        let record = (format!("{mirror}{}Tuple", pascal(&mirror_field(field))), format!("The tuple in the field `{field}` of `{path}`."));
+        let outer = self.field_tuple.replace(Some(record));
+        let lowered = body();
+        *self.field_tuple.borrow_mut() = outer;
+        lowered
+    }
+
+    /// A tuple in a record field as the record generated for it (see [`Self::in_field`]), with
+    /// fields `item0`, `item1`, … converted like record fields from `binding`, a reference to
+    /// the tuple; `None` outside a record field. A tuple in the tuple has no record of its own.
+    fn field_tuple_out(&self, types: &[Type], binding: &str) -> Option<Result<(String, String), String>> {
+        let (name, doc) = self.field_tuple.take()?;
+        let items = self.tuple_items(types);
+        *self.field_tuple.borrow_mut() = Some((name.clone(), doc.clone()));
+        Some(items.map(|(fields, values)| {
+            let bindings: Vec<String> = (0..types.len()).map(|index| format!("part{index}")).collect();
+            let pattern = if bindings.len() == 1 { format!("({},)", bindings[0]) } else { format!("({})", bindings.join(", ")) };
+            let definition = format!("\n/// {doc}\n#[ffi]\n#[derive(Clone)]\npub struct {name} {{\n{}}}\n", fields.concat());
+            self.field_tuples.borrow_mut().insert(name.clone(), definition);
+            (name.clone(), format!("match {binding} {{ {pattern} => {name} {{ {} }} }}", values.join(", ")))
+        }))
+    }
+
+    /// The fields of a tuple's record, and their values converted from the bindings `part0`,
+    /// `part1`, … of its items.
+    fn tuple_items(&self, types: &[Type]) -> Result<(Vec<String>, Vec<String>), String> {
+        let mut fields = Vec::new();
+        let mut values = Vec::new();
+        for (index, ty) in types.iter().enumerate() {
+            let (ffi, convert) = self.payload_out(ty, &format!("part{index}")).map_err(|why| format!("tuple item {index}: {why}"))?;
+            fields.push(format!("    pub item{index}: {ffi},\n"));
+            values.push(format!("item{index}: {convert}"));
+        }
+        Ok((fields, values))
+    }
+
     /// The FFI type of a payload field and its conversion from `binding`, a reference to it.
     fn payload_out(&self, ty: &Type, binding: &str) -> Result<(String, String), String> {
         match ty {
@@ -954,6 +1011,7 @@ impl Emitter<'_> {
                 _ => Err(self.rendered(ty)),
             },
             Type::ResolvedPath(path) => self.payload_path(path, binding, ty),
+            Type::Tuple(types) if !types.is_empty() => self.field_tuple_out(types, binding).unwrap_or_else(|| Err(self.rendered(ty))),
             _ => Err(self.rendered(ty)),
         }
     }
@@ -1050,6 +1108,8 @@ impl Emitter<'_> {
 
     /// The mirrors `members` use, with the conversions each needs.
     fn mirror_items(&self, members: &[&Member]) -> Result<String, (String, String)> {
+        // Collected afresh while the mirrors below are written: lowering the members filled it too.
+        self.field_tuples.borrow_mut().clear();
         let implementations = self.context.classifier.implementations();
         let mut flows: BTreeMap<&str, BTreeSet<Flow>> = BTreeMap::new();
         for (canonical, flow) in members.iter().flat_map(|member| member.mirrors.iter()) {
@@ -1086,6 +1146,9 @@ impl Emitter<'_> {
         for (name, def, path, flows) in &mirrors {
             self.mirror_definition(&mut out, name, *def, path, flows).map_err(|why| (path.clone(), why))?;
         }
+        for definition in self.field_tuples.borrow().values() {
+            out.push_str(definition);
+        }
         Ok(out)
     }
 
@@ -1120,7 +1183,9 @@ impl Emitter<'_> {
             .mirrored_fields(def)
             .into_iter()
             .map(|(field, ty)| {
-                self.payload_out(ty, "field").map(|(ffi, _)| format!("    pub {}: {ffi},", mirror_field(field))).map_err(|why| format!("field `{field}`: {why}"))
+                self.in_field(name, field, path, || self.payload_out(ty, "field"))
+                    .map(|(ffi, _)| format!("    pub {}: {ffi},", mirror_field(field)))
+                    .map_err(|why| format!("field `{field}`: {why}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let _ = writeln!(out);
@@ -1143,7 +1208,7 @@ impl Emitter<'_> {
             .iter()
             .enumerate()
             .map(|(index, (field, ty))| {
-                self.payload_out(ty, &format!("field{index}"))
+                self.in_field(name, field, path, || self.payload_out(ty, &format!("field{index}")))
                     .map(|(_, value)| format!("{}: {value}", mirror_field(field)))
                     .map_err(|why| format!("field `{field}`: {why}"))
             })
@@ -1306,6 +1371,19 @@ impl Emitter<'_> {
         })
     }
 
+    /// The prefix of a keyed type's members (`{prefix}_{method}`) and of its key parameter
+    /// (`{prefix}_key`): the type's name in snake case, or, when another keyed type in the type
+    /// map has that name too, its path below the root crate in snake case (`note_platform` for
+    /// `demo::note::Platform` beside `demo::describe::Platform`), so that the members of the
+    /// two neither collide nor hide which type they belong to.
+    fn keyed_prefix(&self, path: &str) -> String {
+        let name = last_segment(path);
+        if self.context.classifier.keyed_types().filter(|other| last_segment(other) == name).count() < 2 {
+            return snake(name);
+        }
+        path.split("::").skip(1).map(snake).collect::<Vec<_>>().join("_")
+    }
+
     /// A keyed handle parameter: its key's FFI form, rebuilt in the body.
     fn keyed_input(&self, keyed: &Keyed, borrowed: bool) -> Result<Input, String> {
         let key = self.key_input(keyed)?;
@@ -1361,11 +1439,14 @@ impl Emitter<'_> {
         let _ = writeln!(out, "use interoptopus::inventory::RustInventory;");
         // An `ffi::Vec` of a mirror needs helpers only this module can register.
         let tuples: Vec<&(String, String)> = members.iter().flat_map(|member| member.tuples.iter()).collect();
+        // The mirrors come first: writing them collects the records their tuple fields take.
+        let mirror_items = self.mirror_items(members)?;
         let mirrors: BTreeSet<String> = members
             .iter()
             .flat_map(|member| member.mirrors.iter())
             .filter_map(|(canonical, _)| self.mirror_name(canonical).ok())
             .chain(tuples.iter().map(|(name, _)| name.clone()))
+            .chain(self.field_tuples.borrow().keys().cloned())
             .collect();
         let vectors: BTreeSet<&String> = members.iter().flat_map(|member| member.vectors.iter()).filter(|element| mirrors.contains(*element)).collect();
         let mut imports = vec!["ffi"];
@@ -1393,7 +1474,7 @@ impl Emitter<'_> {
         let _ = writeln!(out, "        Err(error) => ffi::Err(error),");
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "}}");
-        out.push_str(&self.mirror_items(members)?);
+        out.push_str(&mirror_items);
         for (_, definition) in &tuples {
             out.push_str(definition);
         }
@@ -1734,6 +1815,7 @@ mod tests {
             (28, "core::iter::traits::collect::IntoIterator"),
             (29, "core::convert::Into"),
             (30, "core::iter::traits::iterator::Iterator"),
+            (31, "demo::Span"),
         ])
     }
 
@@ -2408,5 +2490,49 @@ mod tests {
         assert_eq!(rust_path("demo::admin::move::Options"), "demo::admin::r#move::Options");
         assert_eq!(snake("ThreadSafeStore"), "thread_safe_store");
         assert_eq!(parameter_name("_", 3), "arg3");
+    }
+
+    #[test]
+    fn tuple_fields_cross_as_records_named_after_the_mirror_and_the_field() {
+        let field = |name: &str, ty: Type| (name.to_owned(), ty);
+        let span = StructDef {
+            public: "demo::Span".to_owned(),
+            fields: vec![field("path", generic(8, vec![Type::Tuple(vec![ty(9), ty(16)])])), field("repo", shared(ty(4)))],
+            borrows: true,
+            constructible: true,
+            generic: false,
+        };
+        let implementations = records().with_struct("demo::Span", span);
+        let span = function("demo::Repo::span", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(ty(31)));
+        let source = facade_with(&[span], &implementations).source;
+        assert!(source.contains("pub struct Span {\n    pub path: ffi::Option<SpanPathTuple>,\n}\n"), "the handle is left out: {source}");
+        assert!(source.contains("/// The tuple in the field `path` of `demo::Span`.\n#[ffi]\n#[derive(Clone)]\npub struct SpanPathTuple {\n    pub item0: ffi::Vec<u8>,\n    pub item1: Mode,\n}\n"), "{source}");
+        assert!(
+            source.contains("path: ffi::Option::from(field0.as_ref().map(|value| Ok::<_, runtime::Error>(match value { (part0, part1) => SpanPathTuple { item0: ffi::Vec::from_vec(part0.to_vec()), item1: to_mode(&part1)? } })).transpose()?)"),
+            "{source}"
+        );
+        assert!(source.contains("Ok(to_span(&self.inner.repo().span())?)"), "{source}");
+    }
+
+    #[test]
+    fn keyed_types_sharing_a_name_take_their_paths_as_prefixes() {
+        let mut types = types();
+        let keyless = |name: &str, rebuild: &str| {
+            Mapping::Keyed(Keyed { handle: "demo::Repo".to_owned(), key: None, rebuild: rebuild.to_owned(), fallible: false, key_of: None, name: name.to_owned() })
+        };
+        types.insert("demo::note::Platform".to_owned(), keyless("demo::note::Platform", "{handle}.notes()"));
+        types.insert("demo::describe::Platform".to_owned(), keyless("demo::describe::Platform", "{handle}.describe()"));
+        let renderer = renderer();
+        let implementations = Implementations::default();
+        let classifier = Classifier::new(&renderer, &types, &[], &implementations);
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let get = function("demo::note::Platform::get", Some("demo::note::Platform"), Receiver::Shared, Vec::new(), Some(ty(1)));
+        let format = function("demo::describe::Platform::format", Some("demo::describe::Platform"), Receiver::Shared, Vec::new(), Some(ty(1)));
+        let tree = function("demo::Commit::tree", Some("demo::Commit"), Receiver::Shared, Vec::new(), Some(ty(12)));
+        let source = emit(&[&get, &format, &tree], &context).expect("the functions lower").source;
+        assert!(source.contains("    pub fn note_platform_get(&self) -> ffi::Result<ffi::String, runtime::Error> {\n"), "{source}");
+        assert!(source.contains("Ok(ffi::String::from_string(note_platform.get().to_string()))"), "{source}");
+        assert!(source.contains("    pub fn describe_platform_format(&self) -> ffi::Result<ffi::String, runtime::Error> {\n"), "{source}");
+        assert!(source.contains("    pub fn commit_tree(&self, commit_key: ffi::String)"), "a name no other keyed type has stays short: {source}");
     }
 }
