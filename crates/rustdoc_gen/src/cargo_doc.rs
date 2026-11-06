@@ -104,6 +104,8 @@ struct Selection {
     paths: Vec<SelectedCrate>,
     /// Whether the root crate is a workspace member rather than a crate the members depend on.
     root_is_member: bool,
+    /// Whether the root crate has a dependency of its own name, such as itself as a dev-dependency.
+    root_depends_on_itself: bool,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +125,17 @@ struct Package {
     source: Option<String>,
     manifest_path: PathBuf,
     targets: Vec<Target>,
+    /// Its declared dependencies, of every kind.
+    #[serde(default)]
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    /// The name it has in the manifest, when that differs from the package name.
+    #[serde(default)]
+    rename: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -179,15 +192,29 @@ fn feature_list(request: &ExtractRequest) -> Option<String> {
 }
 
 /// Cargo refuses `--features` for a package outside the workspace and enables the features the
-/// members' dependency declarations name, so a root the members depend on takes none.
+/// members' dependency declarations name, so a root the members depend on takes none. Nor does a
+/// member with a dependency of its own name: cargo reads `root/feature` as a feature of that
+/// dependency, and `cargo doc`, which builds no dev-dependencies, drops it without a word.
 fn check_features(request: &ExtractRequest, selection: &Selection) -> Result<(), EngineError> {
-    if selection.root_is_member || request.features.is_empty() {
+    if request.features.is_empty() {
         return Ok(());
     }
-    Err(EngineError::new(
-        ErrorCode::InvalidRequest,
-        format!("`{}` is a dependency of the workspace, not a member: it gets the features its dependents declare, so `features` must be empty", request.root_crate),
-    ))
+    if !selection.root_is_member {
+        return Err(EngineError::new(
+            ErrorCode::InvalidRequest,
+            format!("`{}` is a dependency of the workspace, not a member: it gets the features its dependents declare, so `features` must be empty", request.root_crate),
+        ));
+    }
+    if selection.root_depends_on_itself {
+        return Err(EngineError::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "`{root}` has a dependency named `{root}`, such as itself as a dev-dependency, which cargo would give the features: document `{root}` as a dependency of a crate that declares them, and leave `features` empty",
+                root = request.root_crate
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn run(mut command: Process, tool: &str) -> Result<Vec<u8>, EngineError> {
@@ -258,7 +285,9 @@ fn select_crates(metadata: &Metadata, root: &str, prefix: &str) -> Result<Select
         crates.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(crates)
     };
-    Ok(Selection { documented: crates(&documented)?, paths: crates(&paths)?, root_is_member: member.is_some() })
+    let root_depends_on_itself =
+        packages.get(root_id).is_some_and(|package| package.dependencies.iter().any(|dependency| dependency.rename.as_deref().unwrap_or(&dependency.name) == root));
+    Ok(Selection { documented: crates(&documented)?, paths: crates(&paths)?, root_is_member: member.is_some(), root_depends_on_itself })
 }
 
 fn selected_crate(package: &Package, node: Option<&Node>) -> Result<SelectedCrate, EngineError> {
@@ -517,6 +546,17 @@ mod tests {
     }
 
     #[test]
+    fn notices_a_root_that_depends_on_itself() {
+        assert!(!select_crates(&metadata(), "demo", "demo").unwrap().root_depends_on_itself);
+        let mut itself = metadata();
+        itself.packages[0].dependencies.push(Dependency { name: "demo".to_owned(), rename: None });
+        assert!(select_crates(&itself, "demo", "demo").unwrap().root_depends_on_itself);
+        let mut renamed = metadata();
+        renamed.packages[0].dependencies.push(Dependency { name: "other".to_owned(), rename: Some("demo".to_owned()) });
+        assert!(select_crates(&renamed, "demo", "demo").unwrap().root_depends_on_itself);
+    }
+
+    #[test]
     fn rejects_a_root_the_graph_lacks_or_names_twice() {
         assert_eq!(select_crates(&metadata(), "missing", "demo").unwrap_err().code, ErrorCode::InvalidRequest);
         let mut twice = metadata();
@@ -527,6 +567,7 @@ mod tests {
             source: None,
             manifest_path: PathBuf::from("/r/bstr-2/Cargo.toml"),
             targets: vec![Target { name: "bstr".to_owned(), kind: vec!["lib".to_owned()] }],
+            dependencies: Vec::new(),
         });
         assert_eq!(select_crates(&twice, "bstr", "demo").unwrap_err().code, ErrorCode::InvalidRequest);
     }
@@ -534,11 +575,14 @@ mod tests {
     #[test]
     fn only_a_member_root_takes_features() {
         let root = Path::new("/w");
-        let dependency = Selection { documented: Vec::new(), paths: Vec::new(), root_is_member: false };
+        let dependency = Selection { documented: Vec::new(), paths: Vec::new(), root_is_member: false, root_depends_on_itself: false };
         assert_eq!(check_features(&demo_request(root, &["extra"]), &dependency).unwrap_err().code, ErrorCode::InvalidRequest);
         assert!(check_features(&demo_request(root, &[]), &dependency).is_ok());
         let member = Selection { root_is_member: true, ..dependency };
         assert!(check_features(&demo_request(root, &["extra"]), &member).is_ok());
+        let itself = Selection { root_depends_on_itself: true, ..member };
+        assert_eq!(check_features(&demo_request(root, &["extra"]), &itself).unwrap_err().code, ErrorCode::InvalidRequest);
+        assert!(check_features(&demo_request(root, &[]), &itself).is_ok());
     }
 
     #[test]
@@ -566,7 +610,7 @@ mod tests {
             dir: root.join(name),
             features: Vec::new(),
         };
-        let selection = Selection { documented: vec![krate("demo")], paths: vec![krate("util")], root_is_member: true };
+        let selection = Selection { documented: vec![krate("demo")], paths: vec![krate("util")], root_is_member: true, root_depends_on_itself: false };
         let key = |features: &[&str], selection: &Selection| cache_key(&demo_request(root, features), selection).unwrap();
 
         let first = key(&["b", "a"], &selection);
@@ -579,7 +623,12 @@ mod tests {
         fs::write(root.join("util/src/lib.rs"), "macro_rules! second { () => {} }").unwrap();
         let third = key(&["a", "b"], &selection);
         assert_ne!(second, third, "a path dependency's sources");
-        let featured = Selection { documented: vec![SelectedCrate { features: vec!["serde".to_owned()], ..krate("demo") }], paths: vec![krate("util")], root_is_member: true };
+        let featured = Selection {
+            documented: vec![SelectedCrate { features: vec!["serde".to_owned()], ..krate("demo") }],
+            paths: vec![krate("util")],
+            root_is_member: true,
+            root_depends_on_itself: false,
+        };
         assert_ne!(third, key(&["a", "b"], &featured), "resolved features");
         fs::write(root.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\n").unwrap();
         let fourth = key(&["a", "b"], &selection);
@@ -626,7 +675,7 @@ mod tests {
             dir: root.join("demo"),
             features: Vec::new(),
         };
-        let selection = Selection { documented: vec![demo], paths: Vec::new(), root_is_member: true };
+        let selection = Selection { documented: vec![demo], paths: Vec::new(), root_is_member: true, root_depends_on_itself: false };
         let key = || cache_key(&demo_request(root, &[]), &selection).unwrap();
         let first = key();
         fs::remove_file(&license).unwrap();
@@ -645,7 +694,7 @@ mod tests {
                 "demo/Cargo.toml",
                 "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndemo-core = { path = \"../demo-core\" }\nother = { path = \"../other\" }\n\n[features]\nextra = []\n",
             ),
-            ("demo/src/lib.rs", "pub fn answer() -> demo_core::Value {\n    demo_core::Value(42)\n}\n"),
+            ("demo/src/lib.rs", "pub fn answer() -> demo_core::Value {\n    demo_core::Value(42)\n}\n\n#[cfg(feature = \"extra\")]\npub fn extra() {}\n"),
             ("demo-core/Cargo.toml", "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
             ("demo-core/src/lib.rs", "pub struct Value(pub u32);\n"),
             ("other/Cargo.toml", "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
@@ -667,6 +716,8 @@ mod tests {
         let names: Vec<&str> = first.crates.iter().map(|krate| krate.name.as_str()).collect();
         assert_eq!(names, ["demo", "demo-core"]);
         assert!(first.crates.iter().all(|krate| krate.json.is_file()));
+        let demo = fs::read_to_string(&first.crates[0].json).unwrap();
+        assert!(demo.contains("\"name\":\"extra\""), "the requested feature `extra` takes effect");
         let targets: Vec<String> = fs::read_dir(&request.cache_dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -678,6 +729,33 @@ mod tests {
         assert!(second.cache_hit);
         assert_eq!(second.cache_key, first.cache_key);
         assert_eq!(second.crates, first.crates);
+    }
+
+    #[test]
+    #[ignore = "runs cargo doc with the pinned nightly toolchain"]
+    fn extract_rejects_features_for_a_root_that_depends_on_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // gix's shape: a dev-dependency on the crate itself, for which cargo reads `demo/extra` as a
+        // feature of that dependency, and `cargo doc` drops it.
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"demo\"]\nresolver = \"3\"\n"),
+            (
+                "demo/Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nextra = []\n\n[dev-dependencies]\ndemo = { path = \".\" }\n",
+            ),
+            ("demo/src/lib.rs", "#[cfg(feature = \"extra\")]\npub fn extra() {}\n"),
+        ];
+        for (relative, content) in files {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let mut lock = cargo(TOOLCHAIN, &root.join("Cargo.toml"));
+        lock.args(["generate-lockfile", "--offline", "--manifest-path"]).arg(root.join("Cargo.toml"));
+        run(lock, "cargo generate-lockfile").unwrap();
+
+        assert_eq!(extract(&demo_request(root, &["extra"])).unwrap_err().code, ErrorCode::InvalidRequest);
     }
 
     #[test]
