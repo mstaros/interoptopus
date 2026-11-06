@@ -23,13 +23,15 @@ const MANIFEST: &str = "extract.json";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtractRequest {
-    /// The workspace `Cargo.toml` that contains the root crate.
+    /// The workspace `Cargo.toml` whose members are, or depend on, the root crate.
     pub workspace_manifest: PathBuf,
     /// The crate whose public API is documented, for example `demo`.
     pub root_crate: String,
     /// Dependencies are documented only when their package name starts with this prefix.
     pub crate_prefix: String,
-    /// Features enabled on the root crate.
+    /// Features enabled on the root crate. Only a workspace member takes them: for a crate the
+    /// members depend on, such as a git dependency, cargo enables the features their dependency
+    /// declarations name.
     #[serde(default)]
     pub features: Vec<String>,
     /// The rustup toolchain whose rustdoc writes the JSON, for example `nightly-2026-07-18`.
@@ -64,6 +66,7 @@ pub struct CrateJson {
 pub fn extract(request: &ExtractRequest) -> Result<ExtractResult, EngineError> {
     let metadata = cargo_metadata(request)?;
     let selection = select_crates(&metadata, &request.root_crate, &request.crate_prefix)?;
+    check_features(request, &selection)?;
     let cache_key = cache_key(request, &selection)?;
     let entry = request.cache_dir.join(&cache_key);
     if let Some(cached) = read_entry(&entry)? {
@@ -93,6 +96,8 @@ struct Selection {
     /// normal dependencies without documenting them; through macros and re-exports their sources
     /// still shape the documentation. Sorted by name.
     paths: Vec<SelectedCrate>,
+    /// Whether the root crate is a workspace member rather than a crate the members depend on.
+    root_is_member: bool,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +172,18 @@ fn feature_list(request: &ExtractRequest) -> Option<String> {
     if features.is_empty() { None } else { Some(features.into_iter().collect::<Vec<_>>().join(",")) }
 }
 
+/// Cargo refuses `--features` for a package outside the workspace and enables the features the
+/// members' dependency declarations name, so a root the members depend on takes none.
+fn check_features(request: &ExtractRequest, selection: &Selection) -> Result<(), EngineError> {
+    if selection.root_is_member || request.features.is_empty() {
+        return Ok(());
+    }
+    Err(EngineError::new(
+        ErrorCode::InvalidRequest,
+        format!("`{}` is a dependency of the workspace, not a member: it gets the features its dependents declare, so `features` must be empty", request.root_crate),
+    ))
+}
+
 fn run(mut command: Process, tool: &str) -> Result<Vec<u8>, EngineError> {
     let output = command.output().map_err(|error| EngineError::new(ErrorCode::Io, format!("cannot start {tool}: {error}")))?;
     if output.status.success() {
@@ -193,12 +210,15 @@ fn cargo_metadata(request: &ExtractRequest) -> Result<Metadata, EngineError> {
 /// starts with `prefix`, and the path dependencies the root reaches beyond them.
 fn select_crates(metadata: &Metadata, root: &str, prefix: &str) -> Result<Selection, EngineError> {
     let packages: BTreeMap<&str, &Package> = metadata.packages.iter().map(|package| (package.id.as_str(), package)).collect();
-    let root_id = metadata
-        .workspace_members
-        .iter()
-        .map(String::as_str)
-        .find(|id| packages.get(*id).is_some_and(|package| package.name == root))
-        .ok_or_else(|| EngineError::new(ErrorCode::InvalidRequest, format!("`{root}` is not a member of the workspace")))?;
+    let named = |id: &&str| packages.get(*id).is_some_and(|package| package.name == root);
+    let member = metadata.workspace_members.iter().map(String::as_str).find(named);
+    // Otherwise a crate the members depend on, such as a git dependency, when one package has its name.
+    let mut dependencies = packages.keys().copied().filter(named);
+    let root_id = match (member, dependencies.next(), dependencies.next()) {
+        (Some(id), _, _) | (None, Some(id), None) => id,
+        (None, None, _) => return Err(EngineError::new(ErrorCode::InvalidRequest, format!("`{root}` is neither a member of the workspace nor one of its dependencies"))),
+        (None, Some(_), Some(_)) => return Err(EngineError::new(ErrorCode::InvalidRequest, format!("`{root}` names more than one dependency of the workspace"))),
+    };
     let resolve = metadata
         .resolve
         .as_ref()
@@ -232,7 +252,7 @@ fn select_crates(metadata: &Metadata, root: &str, prefix: &str) -> Result<Select
         crates.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(crates)
     };
-    Ok(Selection { documented: crates(&documented)?, paths: crates(&paths)? })
+    Ok(Selection { documented: crates(&documented)?, paths: crates(&paths)?, root_is_member: member.is_some() })
 }
 
 fn selected_crate(package: &Package, node: Option<&Node>) -> Result<SelectedCrate, EngineError> {
@@ -482,9 +502,37 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_root_outside_the_workspace() {
-        let error = select_crates(&metadata(), "bstr", "demo").unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidRequest);
+    fn documents_a_root_the_workspace_depends_on() {
+        let selection = select_crates(&metadata(), "bstr", "demo").unwrap();
+        let names: Vec<&str> = selection.documented.iter().map(|krate| krate.name.as_str()).collect();
+        assert_eq!(names, ["bstr"]);
+        assert!(!selection.root_is_member);
+        assert!(select_crates(&metadata(), "demo", "demo").unwrap().root_is_member);
+    }
+
+    #[test]
+    fn rejects_a_root_the_graph_lacks_or_names_twice() {
+        assert_eq!(select_crates(&metadata(), "missing", "demo").unwrap_err().code, ErrorCode::InvalidRequest);
+        let mut twice = metadata();
+        twice.packages.push(Package {
+            id: "bstr-2".to_owned(),
+            name: "bstr".to_owned(),
+            version: "2.0.0".to_owned(),
+            source: None,
+            manifest_path: PathBuf::from("/r/bstr-2/Cargo.toml"),
+            targets: vec![Target { name: "bstr".to_owned(), kind: vec!["lib".to_owned()] }],
+        });
+        assert_eq!(select_crates(&twice, "bstr", "demo").unwrap_err().code, ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn only_a_member_root_takes_features() {
+        let root = Path::new("/w");
+        let dependency = Selection { documented: Vec::new(), paths: Vec::new(), root_is_member: false };
+        assert_eq!(check_features(&demo_request(root, &["extra"]), &dependency).unwrap_err().code, ErrorCode::InvalidRequest);
+        assert!(check_features(&demo_request(root, &[]), &dependency).is_ok());
+        let member = Selection { root_is_member: true, ..dependency };
+        assert!(check_features(&demo_request(root, &["extra"]), &member).is_ok());
     }
 
     #[test]
@@ -512,7 +560,7 @@ mod tests {
             dir: root.join(name),
             features: Vec::new(),
         };
-        let selection = Selection { documented: vec![krate("demo")], paths: vec![krate("util")] };
+        let selection = Selection { documented: vec![krate("demo")], paths: vec![krate("util")], root_is_member: true };
         let key = |features: &[&str], selection: &Selection| cache_key(&demo_request(root, features), selection).unwrap();
 
         let first = key(&["b", "a"], &selection);
@@ -525,7 +573,7 @@ mod tests {
         fs::write(root.join("util/src/lib.rs"), "macro_rules! second { () => {} }").unwrap();
         let third = key(&["a", "b"], &selection);
         assert_ne!(second, third, "a path dependency's sources");
-        let featured = Selection { documented: vec![SelectedCrate { features: vec!["serde".to_owned()], ..krate("demo") }], paths: vec![krate("util")] };
+        let featured = Selection { documented: vec![SelectedCrate { features: vec!["serde".to_owned()], ..krate("demo") }], paths: vec![krate("util")], root_is_member: true };
         assert_ne!(third, key(&["a", "b"], &featured), "resolved features");
         fs::write(root.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\n").unwrap();
         let fourth = key(&["a", "b"], &selection);
@@ -572,7 +620,7 @@ mod tests {
             dir: root.join("demo"),
             features: Vec::new(),
         };
-        let selection = Selection { documented: vec![demo], paths: Vec::new() };
+        let selection = Selection { documented: vec![demo], paths: Vec::new(), root_is_member: true };
         let key = || cache_key(&demo_request(root, &[]), &selection).unwrap();
         let first = key();
         fs::remove_file(&license).unwrap();
@@ -618,5 +666,41 @@ mod tests {
         assert!(second.cache_hit);
         assert_eq!(second.cache_key, first.cache_key);
         assert_eq!(second.crates, first.crates);
+    }
+
+    #[test]
+    #[ignore = "runs cargo doc with the pinned nightly toolchain"]
+    fn extract_documents_a_dependency_with_the_features_its_dependent_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = [
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\ndemo = { path = \"../demo\", features = [\"extra\"] }\n",
+            ),
+            ("app/src/lib.rs", ""),
+            ("demo/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nextra = []\n"),
+            ("demo/src/lib.rs", "#[cfg(feature = \"extra\")]\npub fn extra() {}\n"),
+        ];
+        for (relative, content) in files {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let manifest = root.join("app/Cargo.toml");
+        let mut lock = cargo(TOOLCHAIN, &manifest);
+        lock.args(["generate-lockfile", "--offline", "--manifest-path"]).arg(&manifest);
+        run(lock, "cargo generate-lockfile").unwrap();
+
+        // `demo` lies outside the workspace of `app`, as gix lies outside GixSharp's as a git dependency.
+        let request = ExtractRequest { workspace_manifest: manifest, ..demo_request(root, &[]) };
+        let result = extract(&request).unwrap();
+        let names: Vec<&str> = result.crates.iter().map(|krate| krate.name.as_str()).collect();
+        assert_eq!(names, ["demo"]);
+        let json = fs::read_to_string(&result.crates[0].json).unwrap();
+        assert!(json.contains("\"name\":\"extra\""), "`app` enables `extra`, so the function is documented");
+
+        let featured = ExtractRequest { features: vec!["extra".to_owned()], ..request };
+        assert_eq!(extract(&featured).unwrap_err().code, ErrorCode::InvalidRequest);
     }
 }
