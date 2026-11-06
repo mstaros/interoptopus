@@ -1,4 +1,4 @@
-//! Generates interoptopus facades and C# bindings from rustdoc JSON.
+//! Generates interoptopus facades from rustdoc JSON.
 //!
 //! The `interoptopus-rustdoc-gen` binary reads a JSON request file and writes a JSON
 //! response file (see `docs/rust-interop-service.md`):
@@ -12,12 +12,14 @@
 //!
 //! `extract` runs rustdoc with JSON output for a crate and its prefixed dependencies.
 //! `analyze` classifies the public function surface of the root crate's JSON and, given a
-//! manifest, rewrites its items and summary. `generate` answers with `not_implemented`.
+//! manifest, rewrites its items and summary. `generate` emits the Rust facade for the manifest's
+//! ready automatic items into a worktree. The C# bindings are interoptopus': its C# backend
+//! generates them from the facade, and the engine writes no C#.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use rustdoc_types::{Crate, FORMAT_VERSION};
@@ -26,14 +28,17 @@ use serde::{Deserialize, Serialize};
 
 mod cargo_doc;
 mod classify;
+mod facade;
+mod forbidden;
 mod hash;
 mod manifest;
+mod propose;
 mod render;
 mod surface;
 
 pub use cargo_doc::{CrateJson, ExtractRequest, ExtractResult, extract};
-pub use classify::{Category, Class, Mapping};
-pub use manifest::{Configuration, Decision, DecisionKind, Item, Manifest, Status, Summary};
+pub use classify::{Carrier, Category, Class, Custom, Implementations, Mapping};
+pub use manifest::{Configuration, Decision, DecisionKind, Item, Manifest, Proposal, Provenance, Status, Summary};
 
 /// An engine subcommand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -43,7 +48,7 @@ pub enum Command {
     Extract,
     /// Classify the public surface and update the manifest.
     Analyze,
-    /// Emit the Rust facade and the C# layer.
+    /// Emit the Rust facade.
     Generate,
 }
 
@@ -86,6 +91,11 @@ pub enum ErrorCode {
     Io,
     /// The rustdoc JSON format version differs from the one this engine reads.
     UnsupportedFormat,
+    /// The manifest does not match the current surface; run `analyze` first.
+    StaleManifest,
+    /// Items are undecided, stale or decided with a kind generation does not support yet, and the
+    /// request did not ask for partial generation.
+    NotReady,
     /// The subcommand is not implemented yet.
     NotImplemented,
     /// An external tool such as cargo or rustdoc failed.
@@ -150,6 +160,9 @@ pub struct AnalyzeRequest {
     /// is written.
     #[serde(default)]
     pub manifest: Option<PathBuf>,
+    /// The dependency crates' rustdoc JSON files, read for their trait implementations.
+    #[serde(default)]
+    pub dependency_json: Vec<PathBuf>,
 }
 
 /// Result of `analyze`: the classified public function surface of one crate.
@@ -163,12 +176,56 @@ pub struct AnalyzeResult {
     pub index_items: usize,
     /// Public, non-deprecated inherent methods of public types.
     pub public_methods: usize,
-    /// Public, non-deprecated free functions reachable through public modules.
+    /// Public, non-deprecated free functions, re-exported ones included.
     pub public_free_functions: usize,
     /// Counts over the classified surface.
     pub summary: Summary,
     /// Whether the manifest file changed.
     pub manifest_updated: bool,
+}
+
+/// Request for `generate`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerateRequest {
+    /// The root crate's rustdoc JSON file.
+    pub rustdoc_json: PathBuf,
+    /// The manifest; its items must match the current surface.
+    pub manifest: PathBuf,
+    /// The transaction worktree that receives the generated files; the manifest's output
+    /// folders are relative to it.
+    pub worktree: PathBuf,
+    /// Emit the ready items only and report the rest as pending, instead of refusing.
+    #[serde(default)]
+    pub partial: bool,
+    /// The dependency crates' rustdoc JSON files, read for their trait implementations.
+    #[serde(default)]
+    pub dependency_json: Vec<PathBuf>,
+}
+
+/// An item left out of the facade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Dropped {
+    /// The item path.
+    pub path: String,
+    /// Why it was left out.
+    pub reason: String,
+}
+
+/// Result of `generate`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GenerateResult {
+    /// The generated facade module, `mod.rs` in the manifest's Rust output folder.
+    pub rust_module: PathBuf,
+    /// Whether the module file changed.
+    pub written: bool,
+    /// Items emitted into the facade.
+    pub emitted: usize,
+    /// Ready items left out, such as another handle type's duplicate of a method.
+    pub dropped: Vec<Dropped>,
+    /// Items not generated yet: unresolved, stale, or decided with a kind the emitter does not
+    /// support yet. Items decided `exclude` or `manual` need no generated code.
+    pub pending: usize,
 }
 
 /// Runs one command against a JSON request and returns the response envelope.
@@ -177,7 +234,7 @@ pub fn run(command: Command, request_json: &str) -> Response {
     let outcome = match command {
         Command::Extract => handle(command, request_json, extract),
         Command::Analyze => handle(command, request_json, analyze),
-        Command::Generate => Err(EngineError::new(ErrorCode::NotImplemented, format!("`{command}` is not implemented yet"))),
+        Command::Generate => handle(command, request_json, generate),
     };
     match outcome {
         Ok(result) => Response { command, result: Some(result), error: None },
@@ -210,19 +267,31 @@ pub fn analyze(request: &AnalyzeRequest) -> Result<AnalyzeResult, EngineError> {
     let configuration = manifest.as_ref().map(|manifest| manifest.configuration.clone()).unwrap_or_default();
     let renderer = render::Renderer::new(&krate);
     let functions = surface::collect(&krate, &renderer);
-    let aliases = surface::public_to_canonical(&krate);
-    let type_map: BTreeMap<String, Mapping> = configuration
-        .type_map
-        .iter()
-        .map(|(path, mapping)| (aliases.get(path).cloned().unwrap_or_else(|| path.clone()), *mapping))
-        .collect();
-    let classifier = classify::Classifier::new(&renderer, &type_map, &configuration.exclude_paths);
+    let type_map = type_map(&krate, &configuration);
+    let (implementations, digests) = dependencies(&krate, &request.dependency_json)?;
+    let classifier = classify::Classifier::new(&renderer, &type_map, &configuration.exclude_paths, &implementations);
+    classifier.validate().map_err(|why| EngineError::new(ErrorCode::InvalidRequest, why))?;
     let decisions = manifest.as_ref().map_or(&[][..], |manifest| manifest.decisions.as_slice());
-    let (items, summary) = manifest::items(&functions, &renderer, &classifier, decisions);
+    let runtime = configuration.runtime_module.as_deref().unwrap_or("crate::runtime");
+    let lowering = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: "" };
+    let (items, summary) = classified(&functions, &renderer, &lowering, decisions);
+    let proposals = {
+        let pending: std::collections::HashSet<&str> = items
+            .iter()
+            .filter(|item| matches!(item.status, manifest::Status::Unresolved | manifest::Status::Stale))
+            .map(|item| item.path.as_str())
+            .collect();
+        let public = surface::public_to_canonical(&krate);
+        let context = propose::Context { renderer: &renderer, classifier: &classifier, implementations: &implementations, public: &public };
+        propose::propose(&functions, &pending, &context)
+    };
     let manifest_updated = match (manifest.as_mut(), request.manifest.as_deref()) {
         (Some(manifest), Some(path)) => {
+            manifest.proposals = proposals.entries;
+            manifest.handle_candidates = proposals.handles;
             manifest.items = items;
             manifest.summary = summary.clone();
+            manifest.provenance = Some(Provenance::of(&sources(&json, &digests)?, &configuration)?);
             manifest.write(path)?
         }
         _ => false,
@@ -237,6 +306,226 @@ pub fn analyze(request: &AnalyzeRequest) -> Result<AnalyzeResult, EngineError> {
         summary,
         manifest_updated,
     })
+}
+
+/// Emits the Rust facade for the manifest's ready automatic items and its items decided `rebuilt`
+/// or `collect`.
+///
+/// # Errors
+///
+/// Fails when the manifest was analyzed from other input or its items differ from a fresh
+/// analysis (`stale_manifest`), when items are not ready and the request does not ask for
+/// partial generation (`not_ready`), when the Rust output folder is missing or leaves the
+/// worktree, or when a ready item cannot be lowered.
+pub fn generate(request: &GenerateRequest) -> Result<GenerateResult, EngineError> {
+    let json = fs::read_to_string(&request.rustdoc_json)
+        .map_err(|e| EngineError::new(ErrorCode::Io, format!("cannot read {}: {e}", request.rustdoc_json.display())))?;
+    let krate = load_crate(&json)?;
+    let manifest = Manifest::read(&request.manifest)?;
+    let configuration = &manifest.configuration;
+    let rust_output = configuration
+        .rust_output
+        .as_ref()
+        .ok_or_else(|| EngineError::new(ErrorCode::InvalidRequest, "the manifest configuration names no `rust_output` folder"))?;
+    let rust_module = contained(&request.worktree, rust_output)?.join("mod.rs");
+    let (implementations, digests) = dependencies(&krate, &request.dependency_json)?;
+    if manifest.provenance.as_ref() != Some(&Provenance::of(&sources(&json, &digests)?, configuration)?) {
+        return Err(EngineError::new(
+            ErrorCode::StaleManifest,
+            "the manifest was analyzed from other rustdoc JSON or another configuration; run analyze first",
+        ));
+    }
+    let renderer = render::Renderer::new(&krate);
+    let functions = surface::collect(&krate, &renderer);
+    let type_map = type_map(&krate, configuration);
+    let classifier = classify::Classifier::new(&renderer, &type_map, &configuration.exclude_paths, &implementations);
+    classifier.validate().map_err(|why| EngineError::new(ErrorCode::InvalidRequest, why))?;
+    let runtime = configuration.runtime_module.as_deref().unwrap_or("crate::runtime");
+    let lowering = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: "" };
+    let (items, summary) = classified(&functions, &renderer, &lowering, &manifest.decisions);
+    if items != manifest.items {
+        return Err(EngineError::new(ErrorCode::StaleManifest, "the manifest items differ from a fresh analysis; run analyze first"));
+    }
+    let generated = manifest::generated(&manifest.decisions);
+    let ready: BTreeSet<&str> = items.iter().filter(|item| generates(item, &generated)).map(|item| item.path.as_str()).collect();
+    let settled = manifest::settled(&manifest.decisions);
+    let pending = items
+        .iter()
+        .filter(|item| item.status != Status::Excluded && !ready.contains(item.path.as_str()) && !settled.contains(item.signature_hash.as_str()))
+        .count();
+    // The readiness `analyze` reports, which also counts decisions that name no item.
+    if !summary.ready && !request.partial {
+        return Err(EngineError::new(
+            ErrorCode::NotReady,
+            format!(
+                "{pending} items are undecided, stale or decided with a kind generation does not support yet, and {} decisions name no item; decide them or request partial generation",
+                summary.orphaned_decisions
+            ),
+        ));
+    }
+    let selected: Vec<&surface::Function> = functions.iter().filter(|function| ready.contains(function.path.as_str())).collect();
+    let crate_name = krate.index.get(&krate.root).and_then(|root| root.name.clone()).unwrap_or_default();
+    let header = format!(
+        "{GENERATED} {} from `{crate_name}` {} (rustdoc format {}). Do not edit.",
+        env!("CARGO_PKG_VERSION"),
+        krate.crate_version.as_deref().unwrap_or("(unversioned)"),
+        krate.format_version
+    );
+    let context = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: &header };
+    let facade = facade::emit(&selected, &context)
+        .map_err(|(path, why)| EngineError::new(ErrorCode::Internal, format!("cannot emit `{path}`: {why}")))?;
+    let written = write_if_changed(&rust_module, &facade.source)?;
+    Ok(GenerateResult {
+        rust_module,
+        written,
+        emitted: facade.emitted.len(),
+        dropped: facade.dropped.into_iter().map(|(path, reason)| Dropped { path, reason }).collect(),
+        pending,
+    })
+}
+
+/// The emitter's verdict on `function`, as decided `rebuilt`, `collect` or neither.
+fn facade_verdict(function: &surface::Function, lowering: &facade::Context<'_>, kind: Option<DecisionKind>) -> classify::Verdict {
+    match kind {
+        Some(DecisionKind::Rebuilt) => facade::rebuilt_verdict(function, lowering),
+        Some(DecisionKind::Collect) => facade::collect_verdict(function, lowering),
+        _ => facade::verdict(function, lowering),
+    }
+}
+
+/// The manifest items and summary for the surface, from the emitter's verdicts; a function whose
+/// member name another generated function takes is a decision (`name_clash`, see
+/// [`facade::clashes`]).
+fn classified(
+    functions: &[surface::Function],
+    renderer: &render::Renderer,
+    lowering: &facade::Context<'_>,
+    decisions: &[Decision],
+) -> (Vec<Item>, Summary) {
+    let verdict = |function: &surface::Function, kind| facade_verdict(function, lowering, kind);
+    let (items, summary) = manifest::items(functions, renderer, verdict, decisions);
+    let generated = manifest::generated(decisions);
+    let candidates: Vec<&surface::Function> =
+        functions.iter().zip(&items).filter(|(_, item)| generates(item, &generated)).map(|(function, _)| function).collect();
+    let clashes = facade::clashes(&candidates, lowering);
+    if clashes.is_empty() {
+        return (items, summary);
+    }
+    let settled = |function: &surface::Function, kind| match clashes.get(&function.path) {
+        Some(why) => classify::Verdict { class: Class::Decision, reasons: vec![classify::Reason::name_clash(why.clone())] },
+        None => verdict(function, kind),
+    };
+    manifest::items(functions, renderer, settled, decisions)
+}
+
+/// Whether `item` is generated: automatic and ready, or decided `rebuilt` or `collect` and lowered.
+fn generates(item: &Item, generated: &HashMap<&str, DecisionKind>) -> bool {
+    item.class == Class::Automatic && (item.status == Status::Ready || generated.contains_key(item.signature_hash.as_str()))
+}
+
+/// How a generated file begins, after `//! `; `generate` replaces only a file that begins so.
+const GENERATED: &str = "Generated by interoptopus-rustdoc-gen";
+
+/// `worktree` joined with `folder`, which must be relative and stay inside it, also through links:
+/// its deepest existing folder must resolve inside the worktree.
+fn contained(worktree: &Path, folder: &Path) -> Result<PathBuf, EngineError> {
+    let outside = || {
+        EngineError::new(ErrorCode::InvalidRequest, format!("the output folder `{}` must be relative and stay inside the worktree", folder.display()))
+    };
+    let inside = folder.components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+        && folder.components().any(|component| matches!(component, Component::Normal(_)));
+    if !inside {
+        return Err(outside());
+    }
+    let joined = worktree.join(folder);
+    if let (Ok(root), Some(existing)) = (fs::canonicalize(worktree), joined.ancestors().find(|dir| dir.exists())) {
+        let resolved = fs::canonicalize(existing).map_err(|e| EngineError::new(ErrorCode::Io, format!("{}: {e}", existing.display())))?;
+        if !resolved.starts_with(&root) {
+            return Err(outside());
+        }
+    }
+    Ok(joined)
+}
+
+/// The manifest's type map keyed by canonical paths.
+fn type_map(krate: &Crate, configuration: &Configuration) -> BTreeMap<String, Mapping> {
+    let aliases = surface::public_to_canonical(krate);
+    let canonical = |path: &String| aliases.get(path).cloned().unwrap_or_else(|| path.clone());
+    configuration
+        .type_map
+        .iter()
+        .map(|(path, mapping)| {
+            let mapping = match mapping {
+                Mapping::Keyed(keyed) => Mapping::Keyed(classify::Keyed {
+                    handle: canonical(&keyed.handle),
+                    key: keyed.key.as_ref().map(canonical),
+                    name: path.clone(),
+                    ..keyed.clone()
+                }),
+                other => other.clone(),
+            };
+            (canonical(path), mapping)
+        })
+        .collect()
+}
+
+/// The trait implementations and mirror definitions of the root crate and of the dependency
+/// crates' JSON, with a digest of each dependency's JSON for provenance.
+fn dependencies(krate: &Crate, dependency_json: &[PathBuf]) -> Result<(classify::Implementations, Vec<String>), EngineError> {
+    let mut implementations = classify::Implementations::default();
+    implementations.add_root(krate);
+    let mut digests = Vec::with_capacity(dependency_json.len());
+    for path in dependency_json {
+        let text = fs::read_to_string(path).map_err(|e| EngineError::new(ErrorCode::Io, format!("cannot read {}: {e}", path.display())))?;
+        implementations.add(&load_crate(&text)?);
+        digests.push(json_digest(&text)?);
+    }
+    implementations.finish();
+    Ok((implementations, digests))
+}
+
+/// The provenance sources: the digests of the root crate's JSON and of each dependency's.
+fn sources(json: &str, digests: &[String]) -> Result<Vec<String>, EngineError> {
+    Ok(std::iter::once(json_digest(json)?).chain(digests.iter().cloned()).collect())
+}
+
+/// A digest of rustdoc JSON without the paths of the dependencies' build output, which rustdoc
+/// records under `external_crates` and which differ between checkouts and caches.
+fn json_digest(json: &str) -> Result<String, EngineError> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| EngineError::new(ErrorCode::InvalidRequest, format!("not rustdoc JSON: {e}")))?;
+    if let Some(crates) = value.get_mut("external_crates").and_then(serde_json::Value::as_object_mut) {
+        for external in crates.values_mut().filter_map(serde_json::Value::as_object_mut) {
+            external.remove("path");
+        }
+    }
+    let text = serde_json::to_vec(&value).map_err(|e| EngineError::new(ErrorCode::Internal, e.to_string()))?;
+    let mut digest = hash::Fnv::new();
+    digest.field(&text);
+    Ok(digest.hex())
+}
+
+/// Replaces `path` with `text` through a temporary file, unless it already holds exactly that; a
+/// file the engine did not generate is left alone.
+fn write_if_changed(path: &Path, text: &str) -> Result<bool, EngineError> {
+    match fs::read(path) {
+        Ok(existing) if existing == text.as_bytes() => return Ok(false),
+        Ok(existing) if !existing.starts_with(format!("//! {GENERATED} ").as_bytes()) => {
+            return Err(EngineError::new(
+                ErrorCode::InvalidRequest,
+                format!("{} was not generated by interoptopus-rustdoc-gen; move it or choose another `rust_output` folder", path.display()),
+            ));
+        }
+        _ => {}
+    }
+    let io = |e: std::io::Error| EngineError::new(ErrorCode::Io, format!("cannot write {}: {e}", path.display()));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(io)?;
+    }
+    let temporary = path.with_extension("rs.tmp");
+    fs::write(&temporary, text).map_err(io)?;
+    fs::rename(&temporary, path).map_err(io)?;
+    Ok(true)
 }
 
 /// Parses rustdoc JSON after checking that its format version is the one this engine reads.
@@ -281,10 +570,43 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_commands_report_structured_error() {
+    fn generate_rejects_malformed_request() {
         let response = run(Command::Generate, "{}");
         assert!(!response.is_success());
-        assert_eq!(response.error.map(|error| error.code), Some(ErrorCode::NotImplemented));
+        assert_eq!(response.error.map(|error| error.code), Some(ErrorCode::InvalidRequest));
+    }
+
+    #[test]
+    fn output_folders_must_stay_inside_the_worktree() {
+        let worktree = Path::new("worktree");
+        assert_eq!(contained(worktree, Path::new("facade/src/generated")).unwrap(), worktree.join("facade/src/generated"));
+        for escaping in ["../outside", "facade/../../outside", "", ".", "/absolute"] {
+            assert_eq!(contained(worktree, Path::new(escaping)).unwrap_err().code, ErrorCode::InvalidRequest, "{escaping}");
+        }
+    }
+
+    #[test]
+    fn generation_replaces_only_files_it_generated() {
+        let dir = tempfile::tempdir().expect("temporary directory can be created");
+        let module = dir.path().join("mod.rs");
+        let generated = format!("//! {GENERATED} 0.0.0 from `demo`. Do not edit.\n");
+        assert!(write_if_changed(&module, &generated).expect("a new file is written"));
+        assert!(!write_if_changed(&module, &generated).expect("an unchanged file is left alone"));
+        assert!(write_if_changed(&module, &format!("{generated}// more\n")).expect("a generated file is replaced"));
+        fs::write(&module, "pub mod hand_written;\n").expect("a hand-written file can be written");
+        assert_eq!(write_if_changed(&module, &generated).unwrap_err().code, ErrorCode::InvalidRequest, "a hand-written file is left alone");
+        assert_eq!(contained(dir.path(), Path::new("facade/src")).expect("a folder inside resolves"), dir.path().join("facade/src"));
+    }
+
+    #[test]
+    fn provenance_follows_the_rustdoc_json_and_the_configuration() {
+        let configuration = Configuration::default();
+        let first = Provenance::of(&["{}"], &configuration).unwrap();
+        assert_eq!(first, Provenance::of(&["{}"], &configuration).unwrap());
+        assert_ne!(first.rustdoc_json, Provenance::of(&["{ }"], &configuration).unwrap().rustdoc_json);
+        assert_ne!(first.rustdoc_json, Provenance::of(&["{}", "dependency"], &configuration).unwrap().rustdoc_json);
+        let moved = Configuration { runtime_module: Some("crate::other".to_owned()), ..Configuration::default() };
+        assert_ne!(first.configuration, Provenance::of(&["{}"], &moved).unwrap().configuration);
     }
 
     #[test]
@@ -297,6 +619,17 @@ mod tests {
     fn analyze_reports_missing_file_as_io_error() {
         let response = run(Command::Analyze, r#"{"rustdoc_json": "this/file/does/not/exist.json"}"#);
         assert_eq!(response.error.map(|error| error.code), Some(ErrorCode::Io));
+    }
+
+    #[test]
+    fn provenance_leaves_out_where_dependencies_were_built() {
+        let documented = |crate_name: &str, rmeta: &str| {
+            let rmeta = serde_json::to_string(rmeta).unwrap();
+            format!(r#"{{"root":0,"external_crates":{{"1":{{"name":"{crate_name}","html_root_url":null,"path":{rmeta}}}}},"format_version":60}}"#)
+        };
+        let here = json_digest(&documented("dep", r"C:\cache\target-1\debug\deps\libdep-1.rmeta")).unwrap();
+        assert_eq!(here, json_digest(&documented("dep", r"D:\other\target-2\debug\deps\libdep-2.rmeta")).unwrap(), "another checkout's build output");
+        assert_ne!(here, json_digest(&documented("other", r"C:\cache\target-1\debug\deps\libdep-1.rmeta")).unwrap(), "the crates themselves count");
     }
 
     #[test]
@@ -336,18 +669,27 @@ mod tests {
         })
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
-        fs::write(&manifest_path, r#"{"configuration": {"type_map": {"demo::Repo": "repository"}, "exclude_paths": ["demo::schema"]}}"#)
+        fs::write(&manifest_path, r#"{"configuration": {"type_map": {"demo::Repo": "handle"}, "exclude_paths": ["demo::schema"]}}"#)
             .expect("the manifest can be written");
-        let request = AnalyzeRequest { rustdoc_json: extracted.crates[0].json.clone(), manifest: Some(manifest_path.clone()) };
+        let request =
+            AnalyzeRequest { rustdoc_json: extracted.crates[0].json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new() };
 
         let first = analyze(&request).expect("the surface is analyzed");
         assert!(first.manifest_updated);
-        assert_eq!((first.public_methods, first.public_free_functions), (5, 1));
+        assert_eq!((first.public_methods, first.public_free_functions), (35, 2));
         let manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let state = |path: &str| manifest.items.iter().find(|item| item.path == path).map(|item| (item.class, item.status));
         assert_eq!(state("demo::Repo::name"), Some((Class::Automatic, Status::Ready)));
         assert_eq!(state("demo::open"), Some((Class::Automatic, Status::Ready)), "public type-map names reach canonical paths");
-        assert_eq!(state("demo::Repo::rename"), Some((Class::Decision, Status::Unresolved)));
+        assert_eq!(state("demo::version"), Some((Class::Automatic, Status::Ready)), "a function re-exported from a private module");
+        let mirrored = ["demo::Repo::mode", "demo::Repo::set_mode", "demo::Repo::last_event", "demo::Repo::stats", "demo::Repo::set_stats", "demo::Repo::label"];
+        for mirrored in mirrored {
+            assert_eq!(state(mirrored), Some((Class::Automatic, Status::Ready)), "{mirrored} crosses through mirrors");
+        }
+        assert_eq!(state("demo::Repo::history"), Some((Class::Automatic, Status::Ready)), "a Vec crosses as its items");
+        assert_eq!(state("demo::Repo::branches"), Some((Class::Decision, Status::Unresolved)), "an iterator waits for a `collect` decision");
+        assert_eq!(state("demo::Repo::rename"), Some((Class::Automatic, Status::Ready)), "the holder keeps what `&mut self` changes");
+        assert_eq!(state("demo::Repo::reload"), Some((Class::Automatic, Status::Ready)), "returning itself, it returns nothing");
         assert_eq!(state("demo::Repo::find"), Some((Class::Decision, Status::Unresolved)));
         assert_eq!(state("demo::Item::id"), Some((Class::Decision, Status::Unresolved)));
         assert_eq!(state("demo::Repo::old"), Some((Class::Excluded, Status::Excluded)));
@@ -371,9 +713,113 @@ mod inner {
             let _ = name.as_ref();
         }
 
+        pub fn reload(&mut self) -> std::io::Result<&mut Self> {
+            Ok(self)
+        }
+
         pub fn find(&self, id: u32) -> Option<crate::Item> {
             let _ = id;
             None
+        }
+
+        pub fn mode(&self) -> crate::mode::Mode {
+            crate::mode::Mode::Read
+        }
+
+        pub fn set_mode(&self, mode: crate::mode::Mode) {
+            let _ = mode;
+        }
+
+        pub fn last_event(&self) -> Option<crate::Event> {
+            None
+        }
+
+        pub fn stats(&self) -> crate::stats::Stats {
+            crate::stats::Stats { count: 0, name: String::new(), mode: crate::mode::Mode::Read, note: None, fallback: None }
+        }
+
+        pub fn set_stats(&self, stats: crate::stats::Stats) {
+            let _ = stats;
+        }
+
+        pub fn label(&self) -> crate::Label<'_> {
+            crate::Label { text: "", data: &[] }
+        }
+
+        pub fn display_name(&self) -> crate::Name {
+            crate::Name(String::new())
+        }
+
+        pub fn set_display_name(&self, name: crate::Name) {
+            let _ = name;
+        }
+
+        pub fn reopen(&self) -> std::io::Result<Repo> {
+            Ok(Repo)
+        }
+
+        pub fn config(&self) -> crate::Config<'_> {
+            crate::Config { repo: self }
+        }
+
+        pub fn count_names(&self, names: impl IntoIterator<Item = impl AsRef<str>>) -> usize {
+            names.into_iter().count()
+        }
+
+        pub fn upstream(&self) -> Option<std::io::Result<String>> {
+            None
+        }
+
+        pub fn retarget(&self, target: crate::Target) {
+            let _ = target;
+        }
+
+        pub fn branches(&self) -> impl Iterator<Item = String> {
+            std::iter::once(String::from("main"))
+        }
+
+        pub fn history(&self) -> Vec<crate::stats::Stats> {
+            Vec::new()
+        }
+
+        pub fn entry(&self) -> crate::Entry<'_> {
+            crate::Entry { name: String::new(), bits: crate::Bits(0o100644), repo: self }
+        }
+
+        pub fn mode_bits(&self) -> crate::Bits {
+            crate::Bits(0o40000)
+        }
+
+        pub fn count_bits(&self, bits: &[crate::Bits]) -> usize {
+            bits.len()
+        }
+
+        pub fn count_paths(&self, paths: &[&std::path::Path]) -> usize {
+            paths.len()
+        }
+
+        pub fn count_patterns(&self, patterns: impl IntoIterator<Item = impl Into<Vec<u8>>>) -> usize {
+            patterns.into_iter().count()
+        }
+
+        pub fn apply(&self, edits: impl IntoIterator<Item = crate::stats::Stats>) -> usize {
+            edits.into_iter().count()
+        }
+
+        pub fn listing(&self) -> crate::Listing {
+            crate::Listing { entries: Vec::new(), names: Vec::new() }
+        }
+
+        pub fn pair(&self) -> (String, u32) {
+            (String::new(), 0)
+        }
+
+        pub fn pairs(&self) -> Option<Vec<(String, crate::mode::Mode)>> {
+            None
+        }
+
+        pub fn config_name(&self) -> String {
+            String::new()
         }
 
         #[deprecated]
@@ -382,6 +828,108 @@ mod inner {
 }
 
 pub use inner::Repo;
+
+pub mod mode {
+    #[repr(u8)]
+    pub enum Mode {
+        Read,
+        Write = 5,
+        Admin(),
+    }
+}
+
+#[non_exhaustive]
+pub enum Event {
+    Opened(u32),
+    Renamed { from: String, to: String },
+    Closed,
+}
+
+pub mod stats {
+    pub type Count = u32;
+
+    pub struct Stats {
+        pub count: Count,
+        pub name: String,
+        pub mode: crate::mode::Mode,
+        pub note: Option<String>,
+        pub fallback: Option<crate::mode::Mode>,
+    }
+}
+
+pub struct Label<'a> {
+    pub text: &'a str,
+    pub data: &'a [u8],
+}
+
+pub struct Bits(pub u32);
+
+pub struct Entry<'a> {
+    pub name: String,
+    pub bits: Bits,
+    pub repo: &'a Repo,
+}
+
+pub struct Listing {
+    pub entries: Vec<stats::Stats>,
+    pub names: Vec<String>,
+}
+
+pub struct Name(String);
+
+impl std::str::FromStr for Name {
+    type Err = std::convert::Infallible;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Ok(Self(text.to_owned()))
+    }
+}
+
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub enum Target {
+    Named(Name),
+    Detached { depth: u32 },
+    Any,
+}
+
+pub struct Config<'a> {
+    repo: &'a Repo,
+}
+
+impl Config<'_> {
+    pub fn depth(&self) -> u32 {
+        let _ = self.repo;
+        1
+    }
+
+    pub fn reopen(&self) -> std::io::Result<Repo> {
+        let _ = self.repo;
+        Ok(Repo)
+    }
+
+    pub fn refresh(&mut self) -> u32 {
+        let _ = self.repo;
+        2
+    }
+
+    pub fn name(&self) -> String {
+        let _ = self.repo;
+        String::new()
+    }
+}
+
+mod util {
+    pub fn version() -> u32 {
+        1
+    }
+}
+
+pub use util::version;
 
 pub struct Item;
 
@@ -404,6 +952,256 @@ pub mod schema {
 pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
     let _ = path.as_ref();
     Ok(Repo)
+}
+"#;
+
+    #[test]
+    #[ignore = "runs cargo doc with the pinned nightly toolchain and builds the generated facade"]
+    fn generate_emits_a_facade_that_builds_and_registers() {
+        let dir = tempfile::tempdir().expect("temporary directory can be created");
+        let root = dir.path();
+        let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../core");
+        let csharp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../backend_csharp");
+        let facade_manifest = format!(
+            "[package]\nname = \"facade\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndemo = {{ path = \"../demo\" }}\ninteroptopus = {{ package = \"interoptopus_mps\", path = {:?} }}\n\n[dev-dependencies]\ninteroptopus_csharp = {{ package = \"interoptopus_csharp_mps\", path = {:?} }}\n",
+            core.display().to_string(),
+            csharp.display().to_string()
+        );
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"demo\", \"facade\"]\nresolver = \"3\"\n".to_owned()),
+            ("demo/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned()),
+            ("demo/src/lib.rs", DEMO.to_owned()),
+            ("facade/Cargo.toml", facade_manifest),
+            ("facade/src/lib.rs", FACADE_LIB.to_owned()),
+            ("facade/src/runtime.rs", FACADE_RUNTIME.to_owned()),
+        ];
+        for (relative, content) in files {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().expect("files have a parent")).expect("directories can be created");
+            fs::write(path, content).expect("files can be written");
+        }
+        let cargo = |args: &[&str]| {
+            std::process::Command::new("cargo")
+                .arg("+nightly-2026-07-18")
+                .args(args)
+                .arg("--manifest-path")
+                .arg(root.join("Cargo.toml"))
+                .status()
+                .expect("cargo runs")
+                .success()
+        };
+        assert!(cargo(&["generate-lockfile", "--offline"]));
+        let extracted = extract(&ExtractRequest {
+            workspace_manifest: root.join("Cargo.toml"),
+            root_crate: "demo".to_owned(),
+            crate_prefix: "demo".to_owned(),
+            features: Vec::new(),
+            toolchain: "nightly-2026-07-18".to_owned(),
+            cache_dir: root.join("cache"),
+        })
+        .expect("the workspace is documented");
+        let manifest_path = root.join("manifest.json");
+        let configuration =
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}}, "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
+        fs::write(&manifest_path, configuration).expect("the manifest can be written");
+        let rustdoc_json = extracted.crates[0].json.clone();
+        let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new() };
+        analyze(&analysis).expect("the surface is analyzed");
+        let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        let refresh = manifest.items.iter().find(|item| item.path == "demo::Config::refresh").expect("the `&mut self` member is listed");
+        assert_eq!(refresh.reasons, ["mut_handle: &mut self on a keyed handle loses its changes"], "undecided, it loses its changes");
+        let clash = manifest.items.iter().find(|item| item.path == "demo::Config::name").expect("the clashing member is listed");
+        assert_eq!(
+            clash.reasons,
+            ["name_clash: its member name `config_name` is taken by `demo::Repo::config_name`"],
+            "a keyless member named like a method of the handle"
+        );
+        let decision = Decision { path: refresh.path.clone(), signature_hash: refresh.signature_hash.clone(), kind: DecisionKind::Rebuilt, details: BTreeMap::new() };
+        manifest.decisions.push(decision);
+        let branches = manifest.items.iter().find(|item| item.path == "demo::Repo::branches").expect("the iterator is listed");
+        assert_eq!(branches.reasons, ["iterator: impl core::iter::traits::iterator::Iterator<Item = alloc::string::String>"], "undecided, an iterator waits");
+        let decision = Decision { path: branches.path.clone(), signature_hash: branches.signature_hash.clone(), kind: DecisionKind::Collect, details: BTreeMap::new() };
+        manifest.decisions.push(decision);
+        manifest.write(&manifest_path).expect("the manifest can be written");
+        analyze(&analysis).expect("the decision is analyzed");
+        let request = GenerateRequest {
+            rustdoc_json,
+            manifest: manifest_path.clone(),
+            worktree: root.to_path_buf(),
+            partial: true,
+            dependency_json: Vec::new(),
+        };
+        let complete = GenerateRequest { partial: false, ..request.clone() };
+        assert_eq!(generate(&complete).unwrap_err().code, ErrorCode::NotReady, "four items await decisions");
+
+        let generated = generate(&request).expect("the facade is generated");
+        assert!(generated.written);
+        assert_eq!(
+            (generated.emitted, generated.pending),
+            (32, 4),
+            "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
+        );
+        let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        assert!(source.contains("pub enum ModeMode {") && source.contains("pub enum Event {"), "mirrors of a fieldless and a data enum: {source}");
+        assert!(source.contains("pub struct StatsStats {") && source.contains("fn from_stats_stats("), "a record both ways: {source}");
+        assert!(source.contains("pub struct Label {") && !source.contains("fn from_label("), "a borrowed view as a result only: {source}");
+        assert!(source.contains("name.as_str().parse().map_err(runtime::error)?"), "a type mapped to string parses: {source}");
+        assert!(source.contains("    pub fn reopen(repo: &Self) -> ffi::Result<Self, runtime::Error> {\n"), "a method returning the handle takes it as `&Self`: {source}");
+        assert!(source.contains("    pub fn config_reopen(repo: &Self) -> ffi::Result<Self, runtime::Error> {\n        finish(|| {\n            let repo = &repo.inner.repo();\n            let config = repo.config();\n            Ok(Self { inner: runtime::Repo::from(config.reopen().map_err(runtime::error)?) })\n"), "a keyless member returning the handle takes it as `&Self`: {source}");
+        assert!(source.contains("Ok(ffi::Option::from(self.inner.repo().upstream().transpose().map_err(runtime::error)?.map(|value| ffi::String::from_string(value.to_string()))))"), "an option of a result crosses as a result of an option: {source}");
+        assert!(source.contains("Ok(self.inner.repo().retarget(from_target(&target)?))"), "an enum parameter with data is built back from its mirror: {source}");
+        assert!(source.contains("    pub fn config_refresh(&self) -> ffi::Result<u32, runtime::Error> {\n        finish(|| {\n            let repo = &self.inner.repo();\n            let mut config = repo.config();\n            Ok(config.refresh())\n"), "a rebuilt decision runs `&mut self` on the rebuilt value: {source}");
+        assert!(source.contains("        Target::Named(field0) => demo::Target::Named(field0.as_str().parse().map_err(runtime::error)?),\n"), "a payload that parses: {source}");
+        assert!(source.contains("    pub fn config_depth(&self) -> ffi::Result<u32, runtime::Error> {\n        finish(|| {\n            let repo = &self.inner.repo();\n            let config = repo.config();\n            Ok(config.depth())\n"), "a keyless method rebuilds from the handle alone: {source}");
+        assert!(source.contains("names.as_slice().iter().map(|value| value.as_str()).collect::<Vec<_>>()"), "an iterable crosses as a slice: {source}");
+        assert!(source.contains("Ok(demo::version())"), "a function re-exported from a private module: {source}");
+        assert!(source.contains("Ok(ffi::Vec::from_vec(self.inner.repo().branches().map(|item| ffi::String::from_string(item.to_string())).collect()))"), "a collected iterator: {source}");
+        assert!(source.contains("Ok(ffi::Vec::from_vec(self.inner.repo().history().into_iter().map(|item| Ok::<_, runtime::Error>(to_stats_stats(&item)?)).collect::<Result<Vec<_>, _>>()?))"), "a Vec of records: {source}");
+        assert!(source.contains("        .register(builtins_vec!(StatsStats))\n"), "and the helpers of its element type: {source}");
+        assert!(source.contains("pub struct Entry {\n    pub name: ffi::String,\n    pub bits: u32,\n}\n"), "a result leaves out the reference back to the handle: {source}");
+        assert!(source.contains("Ok(runtime::bits_out(&self.inner.repo().mode_bits()))"), "a custom number: {source}");
+        assert!(source.contains("&paths.iter().map(std::path::PathBuf::as_path).collect::<Vec<_>>()"), "a slice of borrowed paths: {source}");
+        assert!(source.contains("patterns.as_slice().iter().map(|value| value.as_slice().to_vec()).collect::<Vec<_>>()"), "an iterable of byte strings: {source}");
+        assert!(source.contains("edits.as_slice().iter().map(from_stats_stats).collect::<Vec<_>>()"), "an iterable of records: {source}");
+        assert!(source.contains("pub struct Listing {\n    pub entries: ffi::Vec<StatsStats>,\n    pub names: ffi::Vec<ffi::String>,\n}\n"), "`Vec` fields: {source}");
+        assert!(source.contains("pub struct PairsTuple {\n    pub item0: ffi::String,\n    pub item1: ModeMode,\n}\n"), "a tuple record: {source}");
+        assert!(source.contains("        .register(builtins_vec!(PairsTuple))\n"), "and the helpers of its `Vec`: {source}");
+        assert!(
+            source.contains("    pub fn rename(&mut self, name: ffi::String) -> ffi::Result<(), runtime::Error> {\n        finish(|| Ok(self.inner.update(|repo| Ok(repo.rename(name.as_str())))?))\n"),
+            "a `&mut self` member runs in the holder's `update`: {source}"
+        );
+        assert!(source.contains("finish(|| Ok(self.inner.update(|repo| Ok({ repo.reload().map_err(runtime::error)?; }))?))"), "returning itself, it returns nothing: {source}");
+        assert!(!generate(&request).expect("the facade is generated again").written, "regenerating changes nothing");
+        assert!(cargo(&["test", "--offline", "-p", "facade"]), "the generated facade builds and registers with an inventory");
+        let clippy = std::process::Command::new("cargo")
+            .args(["+nightly-2026-07-18", "clippy", "--offline", "-p", "facade", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .args(["--", "-D", "warnings"])
+            .status()
+            .expect("cargo runs");
+        assert!(clippy.success(), "the generated facade passes clippy");
+
+        let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        let generated = std::mem::take(&mut manifest.decisions);
+        manifest.decisions = manifest
+            .items
+            .iter()
+            .filter(|item| item.status == Status::Unresolved)
+            .map(|item| Decision { path: item.path.clone(), signature_hash: item.signature_hash.clone(), kind: DecisionKind::Exclude, details: BTreeMap::new() })
+            .collect();
+        manifest.decisions[0].kind = DecisionKind::Handle;
+        manifest.decisions.extend(generated);
+        manifest.write(&manifest_path).expect("the manifest can be written");
+        assert!(!analyze(&analysis).expect("the decisions are analyzed").summary.ready, "a handle decision is not generated yet");
+        assert_eq!(generate(&complete).unwrap_err().code, ErrorCode::NotReady, "the handle decision is pending");
+        let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        manifest.decisions[0].kind = DecisionKind::Manual;
+        manifest.write(&manifest_path).expect("the manifest can be written");
+        assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
+        let decided = generate(&complete).expect("a ready manifest generates without partial");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (32, 0, false), "the decided items stay out of the facade");
+
+        let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
+        manifest.decisions.push(gone);
+        manifest.write(&manifest_path).expect("the manifest can be written");
+        assert!(!analyze(&analysis).expect("the orphan is analyzed").summary.ready, "a decision naming no item");
+        assert_eq!(generate(&complete).unwrap_err().code, ErrorCode::NotReady, "generation follows the readiness analysis reports");
+        let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        manifest.decisions.pop();
+        manifest.write(&manifest_path).expect("the manifest can be written");
+        analyze(&analysis).expect("the surface is analyzed again");
+
+        let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        manifest.items[0].status = Status::Excluded;
+        manifest.write(&manifest_path).expect("the manifest can be written");
+        assert_eq!(generate(&request).unwrap_err().code, ErrorCode::StaleManifest, "items must match a fresh analysis");
+
+        analyze(&analysis).expect("the surface is analyzed again");
+        let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        manifest.configuration.runtime_module = Some("crate::elsewhere".to_owned());
+        manifest.write(&manifest_path).expect("the manifest can be written");
+        assert_eq!(generate(&request).unwrap_err().code, ErrorCode::StaleManifest, "a changed configuration needs a new analysis");
+    }
+
+    const FACADE_LIB: &str = r#"
+pub mod generated;
+pub mod runtime;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn inventory_validates() {
+        let mut inventory = interoptopus::inventory::RustInventory::new();
+        crate::generated::register(&mut inventory);
+        let _ = inventory.validate();
+    }
+
+    #[test]
+    fn csharp_bindings_generate() -> Result<(), Box<dyn std::error::Error>> {
+        use interoptopus::{builtins_string, builtins_vec, ffi};
+        // The backend refuses an `ffi::Vec` whose helpers are not registered: the generated
+        // `register` adds those of mirrors, and a target those of std element types.
+        let inventory = interoptopus::inventory::RustInventory::new()
+            .register(builtins_string!())
+            .register(builtins_vec!(u8))
+            .register(builtins_vec!(ffi::String))
+            .register(builtins_vec!(ffi::Vec<u8>))
+            .register(|inventory| {
+                crate::generated::register(inventory);
+            })
+            .validate();
+        interoptopus_csharp::RustLibrary::builder(inventory)
+            .dll_name("facade")
+            .dispatch(interoptopus_csharp::dispatch::Dispatch::single_file("Facade"))
+            .build()
+            .process()?;
+        Ok(())
+    }
+}
+"#;
+
+    const FACADE_RUNTIME: &str = r#"
+use interoptopus::ffi;
+
+#[ffi]
+#[derive(Debug, PartialOrd, PartialEq, Copy, Clone)]
+pub enum Error {
+    Fail,
+}
+
+pub fn error<E: std::fmt::Display>(_: E) -> Error {
+    Error::Fail
+}
+
+pub struct Repo(demo::Repo);
+
+impl From<demo::Repo> for Repo {
+    fn from(repo: demo::Repo) -> Self {
+        Self(repo)
+    }
+}
+
+impl Repo {
+    pub fn repo(&self) -> &demo::Repo {
+        &self.0
+    }
+
+    pub fn update<T>(&mut self, body: impl FnOnce(&mut demo::Repo) -> Result<T, Error>) -> Result<T, Error> {
+        body(&mut self.0)
+    }
+}
+
+pub fn path(bytes: &ffi::Slice<u8>) -> Result<std::path::PathBuf, Error> {
+    std::str::from_utf8(bytes.as_slice()).map(std::path::PathBuf::from).map_err(error)
+}
+
+pub fn bits(value: &u32) -> Result<demo::Bits, Error> {
+    Ok(demo::Bits(*value))
+}
+
+pub fn bits_out(bits: &demo::Bits) -> u32 {
+    bits.0
 }
 "#;
 
