@@ -275,7 +275,7 @@ fn cache_key(request: &ExtractRequest, selection: &Selection) -> Result<String, 
             for file in source_files(&krate.dir)? {
                 let relative = file.strip_prefix(&krate.dir).unwrap_or(&file);
                 hash.field(relative.to_string_lossy().as_bytes());
-                hash.field(&read(&file)?);
+                hash.field(&source_bytes(&file)?);
             }
         }
     }
@@ -406,6 +406,19 @@ fn read(path: &Path) -> Result<Vec<u8>, EngineError> {
     fs::read(path).map_err(|error| io_error(path, &error))
 }
 
+/// What a crate file contributes to the cache key: its content, or the target of a link that
+/// cannot be read as a file, such as a link to a folder or one the platform cannot follow (a
+/// Windows link with `/` separators).
+fn source_bytes(path: &Path) -> Result<Vec<u8>, EngineError> {
+    fs::read(path).or_else(|error| match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => fs::read_link(path)
+            .ok()
+            .map(|target| target.to_string_lossy().replace('\\', "/").into_bytes())
+            .ok_or_else(|| io_error(path, &error)),
+        _ => Err(io_error(path, &error)),
+    })
+}
+
 fn io_error(path: &Path, error: &io::Error) -> EngineError {
     EngineError::new(ErrorCode::Io, format!("{}: {error}", path.display()))
 }
@@ -520,6 +533,51 @@ mod tests {
         fs::create_dir_all(root.join(".cargo")).unwrap();
         fs::write(root.join(".cargo/config.toml"), "[build]\ntarget = \"x86_64-unknown-linux-gnu\"\n").unwrap();
         assert_ne!(fourth, key(&["a", "b"], &selection), "the Cargo configuration");
+    }
+
+    fn symlink(target: &str, path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, path)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, path);
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    #[test]
+    fn links_that_cannot_be_read_count_by_their_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Cargo.lock"), "lock").unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::create_dir_all(root.join("demo/src")).unwrap();
+        fs::write(root.join("demo/src/lib.rs"), "pub fn first() {}").unwrap();
+        let license = root.join("demo/LICENSE");
+        // A dangling link, which no platform can follow; without the privilege to create links
+        // (Windows outside Developer Mode) there is nothing to check.
+        if symlink("../missing/LICENSE", &license).is_err() {
+            return;
+        }
+        let demo = SelectedCrate {
+            name: "demo".to_owned(),
+            version: "0.1.0".to_owned(),
+            lib_name: "demo".to_owned(),
+            dir: root.join("demo"),
+            features: Vec::new(),
+        };
+        let selection = Selection { documented: vec![demo], paths: Vec::new() };
+        let key = || cache_key(&demo_request(root, &[]), &selection).unwrap();
+        let first = key();
+        fs::remove_file(&license).unwrap();
+        symlink("../other/LICENSE", &license).unwrap();
+        assert_ne!(first, key(), "the link's target counts");
     }
 
     #[test]

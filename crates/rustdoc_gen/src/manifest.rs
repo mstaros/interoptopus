@@ -179,24 +179,25 @@ pub struct Item {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provenance {
-    /// Hash of the rustdoc JSON text.
+    /// Hash of the rustdoc JSON, the root crate's and its dependencies', without the paths of
+    /// the dependencies' build output.
     pub rustdoc_json: String,
     /// Hash of the configuration.
     pub configuration: String,
 }
 
 impl Provenance {
-    /// The provenance of analyzing the rustdoc JSON texts `sources` (the root crate's first)
-    /// under `configuration`.
+    /// The provenance of analyzing rustdoc JSON whose digests are `sources` (the root crate's
+    /// first) under `configuration`.
     ///
     /// # Errors
     ///
     /// Fails only if the configuration cannot be serialized.
-    pub fn of(sources: &[&str], configuration: &Configuration) -> Result<Self, EngineError> {
+    pub fn of<S: AsRef<str>>(sources: &[S], configuration: &Configuration) -> Result<Self, EngineError> {
         let settings = serde_json::to_string(configuration).map_err(|error| EngineError::new(ErrorCode::Internal, error.to_string()))?;
         let mut source = Fnv::new();
         for json in sources {
-            source.field(json.as_bytes());
+            source.field(json.as_ref().as_bytes());
         }
         let mut options = Fnv::new();
         options.field(settings.as_bytes());

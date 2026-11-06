@@ -291,7 +291,7 @@ pub fn analyze(request: &AnalyzeRequest) -> Result<AnalyzeResult, EngineError> {
             manifest.handle_candidates = proposals.handles;
             manifest.items = items;
             manifest.summary = summary.clone();
-            manifest.provenance = Some(Provenance::of(&sources(&json, &digests), &configuration)?);
+            manifest.provenance = Some(Provenance::of(&sources(&json, &digests)?, &configuration)?);
             manifest.write(path)?
         }
         _ => false,
@@ -329,7 +329,7 @@ pub fn generate(request: &GenerateRequest) -> Result<GenerateResult, EngineError
         .ok_or_else(|| EngineError::new(ErrorCode::InvalidRequest, "the manifest configuration names no `rust_output` folder"))?;
     let rust_module = contained(&request.worktree, rust_output)?.join("mod.rs");
     let (implementations, digests) = dependencies(&krate, &request.dependency_json)?;
-    if manifest.provenance.as_ref() != Some(&Provenance::of(&sources(&json, &digests), configuration)?) {
+    if manifest.provenance.as_ref() != Some(&Provenance::of(&sources(&json, &digests)?, configuration)?) {
         return Err(EngineError::new(
             ErrorCode::StaleManifest,
             "the manifest was analyzed from other rustdoc JSON or another configuration; run analyze first",
@@ -478,17 +478,31 @@ fn dependencies(krate: &Crate, dependency_json: &[PathBuf]) -> Result<(classify:
     for path in dependency_json {
         let text = fs::read_to_string(path).map_err(|e| EngineError::new(ErrorCode::Io, format!("cannot read {}: {e}", path.display())))?;
         implementations.add(&load_crate(&text)?);
-        let mut digest = hash::Fnv::new();
-        digest.field(text.as_bytes());
-        digests.push(digest.hex());
+        digests.push(json_digest(&text)?);
     }
     implementations.finish();
     Ok((implementations, digests))
 }
 
-/// The provenance sources: the root crate's JSON, then each dependency's digest.
-fn sources<'a>(json: &'a str, digests: &'a [String]) -> Vec<&'a str> {
-    std::iter::once(json).chain(digests.iter().map(String::as_str)).collect()
+/// The provenance sources: the digests of the root crate's JSON and of each dependency's.
+fn sources(json: &str, digests: &[String]) -> Result<Vec<String>, EngineError> {
+    Ok(std::iter::once(json_digest(json)?).chain(digests.iter().cloned()).collect())
+}
+
+/// A digest of rustdoc JSON without the paths of the dependencies' build output, which rustdoc
+/// records under `external_crates` and which differ between checkouts and caches.
+fn json_digest(json: &str) -> Result<String, EngineError> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| EngineError::new(ErrorCode::InvalidRequest, format!("not rustdoc JSON: {e}")))?;
+    if let Some(crates) = value.get_mut("external_crates").and_then(serde_json::Value::as_object_mut) {
+        for external in crates.values_mut().filter_map(serde_json::Value::as_object_mut) {
+            external.remove("path");
+        }
+    }
+    let text = serde_json::to_vec(&value).map_err(|e| EngineError::new(ErrorCode::Internal, e.to_string()))?;
+    let mut digest = hash::Fnv::new();
+    digest.field(&text);
+    Ok(digest.hex())
 }
 
 /// Replaces `path` with `text` through a temporary file, unless it already holds exactly that; a
@@ -605,6 +619,17 @@ mod tests {
     fn analyze_reports_missing_file_as_io_error() {
         let response = run(Command::Analyze, r#"{"rustdoc_json": "this/file/does/not/exist.json"}"#);
         assert_eq!(response.error.map(|error| error.code), Some(ErrorCode::Io));
+    }
+
+    #[test]
+    fn provenance_leaves_out_where_dependencies_were_built() {
+        let documented = |crate_name: &str, rmeta: &str| {
+            let rmeta = serde_json::to_string(rmeta).unwrap();
+            format!(r#"{{"root":0,"external_crates":{{"1":{{"name":"{crate_name}","html_root_url":null,"path":{rmeta}}}}},"format_version":60}}"#)
+        };
+        let here = json_digest(&documented("dep", r"C:\cache\target-1\debug\deps\libdep-1.rmeta")).unwrap();
+        assert_eq!(here, json_digest(&documented("dep", r"D:\other\target-2\debug\deps\libdep-2.rmeta")).unwrap(), "another checkout's build output");
+        assert_ne!(here, json_digest(&documented("other", r"C:\cache\target-1\debug\deps\libdep-1.rmeta")).unwrap(), "the crates themselves count");
     }
 
     #[test]
