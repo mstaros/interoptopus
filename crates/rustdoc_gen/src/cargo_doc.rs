@@ -70,7 +70,13 @@ pub fn extract(request: &ExtractRequest) -> Result<ExtractResult, EngineError> {
         return Ok(ExtractResult { cache_hit: true, ..cached });
     }
     let doc_dir = cargo_doc(request, &selection.documented)?;
-    publish_entry(&entry, &cache_key, &doc_dir, &selection.documented, &request.root_crate)
+    let result = publish_entry(&entry, &cache_key, &doc_dir, &selection.documented, &request.root_crate)?;
+    // The entry now holds every file later steps read. The per-checkout target directory would
+    // otherwise outlive its checkout, which is usually a temporary worktree.
+    if let Some(target) = doc_dir.parent() {
+        let _ = fs::remove_dir_all(target);
+    }
+    Ok(result)
 }
 
 /// A package selected for documentation, or a path dependency whose sources feed the cache key.
@@ -613,6 +619,12 @@ mod tests {
         let names: Vec<&str> = first.crates.iter().map(|krate| krate.name.as_str()).collect();
         assert_eq!(names, ["demo", "demo-core"]);
         assert!(first.crates.iter().all(|krate| krate.json.is_file()));
+        let targets: Vec<String> = fs::read_dir(&request.cache_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("target-"))
+            .collect();
+        assert!(targets.is_empty(), "build folders left behind: {targets:?}");
 
         let second = extract(&request).unwrap();
         assert!(second.cache_hit);
