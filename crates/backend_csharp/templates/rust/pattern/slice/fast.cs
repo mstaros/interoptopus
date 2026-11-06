@@ -4,6 +4,8 @@ public partial class {{ name }}
     IntPtr _data;
     ulong _len;
     {{ element_type }}[] _managed;
+    // The caller's wrapper a call derived this view from; it stays alive as long as the view does.
+    internal object? __keepAlive;
 }
 
 
@@ -146,6 +148,7 @@ public partial class {{ name }} : IEnumerable<{{ element_type }}>, IDisposable
         if (_handle.IsAllocated) _handle.Free();
         _data = IntPtr.Zero;
         _len = 0;
+        __keepAlive = null;
         GC.SuppressFinalize(this);
     }
 

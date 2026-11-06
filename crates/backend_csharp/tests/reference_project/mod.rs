@@ -96,12 +96,14 @@ fn interop() -> Result<(), Box<dyn std::error::Error>> {
     assert!(interop.contains("return pattern_string_13(in _0, callback_wrapped);"));
     assert!(interop.contains("public static partial ulong __test_live_bytes();"));
     assert!(interop.contains("public static partial ulong __test_live_allocations();"));
-    // A slice passed by `ref` and left unchanged by the callee must come back as the caller's
-    // own wrapper; a fresh one would leave the owning original to its finalizer.
-    assert!(
-        [&interop, &common].iter().any(|source| source
-            .contains("if (_managed is not null && _managed._data == _unmanaged._data && _managed._len == _unmanaged._len) return _managed;"))
-    );
+    // A slice passed by `ref` comes back as the caller's own wrapper when the callee left it
+    // unchanged, and otherwise as a view that keeps the caller's wrapper alive.
+    for expected in [
+        "if (_managed._data == _unmanaged._data && _managed._len == _unmanaged._len) return _managed;",
+        "view.__keepAlive = _managed;",
+    ] {
+        assert!([&interop, &common].iter().any(|source| source.contains(expected)), "generated slice marshaller lacks `{expected}`");
+    }
 
     let slice_from = common
         .split_once("public static unsafe SliceOptionUtf8String From(OptionUtf8String[] managed)")

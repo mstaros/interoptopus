@@ -4,6 +4,8 @@ public partial class {{ name }}
     ulong _len;
     bool _ownsData;
     global::System.Collections.Generic.List<Action> _owners;
+    // The caller's wrapper a call derived this view from; it stays alive as long as the view does.
+    internal object? __keepAlive;
 }
 
 /// A read-only view into a contiguous region of <c>{{ element_type }}</c> elements,
@@ -127,6 +129,7 @@ public partial class {{ name }} : IDisposable
             for (var i = _owners.Count - 1; i >= 0; --i) _owners[i]();
             _owners.Clear();
         }
+        __keepAlive = null;
         GC.SuppressFinalize(this);
     }
 

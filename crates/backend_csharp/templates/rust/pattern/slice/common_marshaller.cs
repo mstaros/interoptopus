@@ -48,9 +48,13 @@ public partial class {{ name }}
         public {{ name }} ToManaged()
         {
             // An unchanged `ref` round-trip keeps the caller's wrapper, so a slice it owns or pins
-            // stays owned or pinned; a descriptor the callee replaced becomes a borrowed view.
-            if (_managed is not null && _managed._data == _unmanaged._data && _managed._len == _unmanaged._len) return _managed;
-            return _unmanaged.ToManaged();
+            // stays owned or pinned. A descriptor the callee replaced becomes a borrowed view that
+            // keeps the caller's wrapper alive, since it may point into the caller's own buffer.
+            if (_managed is null) return _unmanaged.ToManaged();
+            if (_managed._data == _unmanaged._data && _managed._len == _unmanaged._len) return _managed;
+            var view = _unmanaged.ToManaged();
+            view.__keepAlive = _managed;
+            return view;
         }
 
         {{ _fns_decorators_all | indent(width = 8) }}

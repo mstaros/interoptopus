@@ -94,6 +94,30 @@ public class TestPatternSlices
     }
 
     [Fact]
+    public void a_narrowed_ref_slice_keeps_the_callers_array_pinned()
+    {
+        var (view, caller) = NarrowFreshSlice();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        // The callee narrowed the slice in place, so the view points into the caller's pinned
+        // array; the caller's wrapper, which holds the pin, must stay alive with the view.
+        Assert.True(caller.IsAlive);
+        Assert.Equal(new byte[] { 2, 3 }, view.ReadOnlySpan.ToArray());
+        view.Dispose();
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static (SliceMutByte View, WeakReference Caller) NarrowFreshSlice()
+    {
+        var slice = new byte[] { 1, 2, 3 }.SliceMut();
+        var caller = new WeakReference(slice);
+        Interop.pattern_ffi_slice_narrow(ref slice);
+        return (slice, caller);
+    }
+
+    [Fact]
     public void pattern_ffi_slice_6()
     {
         var data = new byte[] { 1, 2, 3 }.SliceMut();

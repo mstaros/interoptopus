@@ -135,3 +135,12 @@ pub fn pattern_ffi_slice_of_unit_enum(slice: Slice<EnumDocumented>) -> u32 {
 pub fn pattern_ffi_slice_of_option_string(slice: Slice<ffi::Option<ffi::String>>) -> u32 {
     slice.as_slice().iter().filter(|x| x.is_some()).count() as u32
 }
+
+/// Narrows the caller's slice in place to everything after its first element, so the caller
+/// gets back a view into its own buffer.
+#[ffi]
+pub fn pattern_ffi_slice_narrow(slice: &mut SliceMut<u8>) {
+    if let Some((_, rest)) = slice.as_slice_mut().split_first_mut() {
+        *slice = SliceMut::from_slice(rest);
+    }
+}

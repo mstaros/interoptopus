@@ -224,6 +224,7 @@ pub fn inventory() -> RustInventory {
         .register(function!(patterns::slice::pattern_ffi_slice_of_option_string))
         .register(function!(patterns::slice::pattern_ffi_slice_delegate))
         .register(function!(patterns::slice::pattern_ffi_slice_delegate_huge))
+        .register(function!(patterns::slice::pattern_ffi_slice_narrow))
         .register(function!(patterns::option::pattern_ffi_option_1))
         .register(function!(patterns::option::pattern_ffi_option_2))
         .register(function!(patterns::option::pattern_ffi_option_3))
