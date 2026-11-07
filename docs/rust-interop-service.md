@@ -15,6 +15,8 @@ its own repository.
 ## Not in v1
 
 - Generating callbacks, progress, cancellation or IO APIs. These stay hand-written.
+- Generating handles for objects that keep state between calls, such as walks, sessions,
+  editors and transactions. Targets write Rust adapters for them (see Decisions (2026-11-07)).
 - Generated tests. The engine's end-to-end test builds a demo facade, runs clippy on it and runs
   interoptopus' C# backend over it; a target's own tests call its generated members, also
   through its C# bindings.
@@ -343,6 +345,9 @@ Every call rebuilds the object, so bulk reads, such as a 10,000-item listing rea
 each (50,000 lookups), should use a per-item `record` override that returns the fields
 together.
 
+A type whose state must live between calls, such as a walk, an editor or a transaction, is not a
+handle: a target covers it with a Rust adapter (see Decisions (2026-11-07)).
+
 ## Mirrors
 
 Public enums and records cross as `#[ffi]` mirrors without type-map entries. A record is a
@@ -406,6 +411,25 @@ Confirmed after the design review: handle answers per type with per-item overrid
 cross the boundary as keys (see Handles); structured decision payloads, checked by building
 the generated facade (see Manifest and E4); no target knowledge in the engine and scanned
 type-map proposals ranked by impact (see Type map).
+
+## Decisions (2026-11-07)
+
+Objects that keep state between calls stay out of the engine. Measured on gix with engine 0.20.5,
+316 of 379 unresolved items involve types that are neither handles nor records, such as walks,
+status runs, fetch preparation and tree editors, and 246 are blocked by nothing else: a handle
+rebuilt from its key on every call cannot keep their state. A third handle kind that owns the
+object between calls (an id per object in a table of the runtime holder, consuming methods
+invalidating ids) was designed and checked on paper against rusqlite, whose connection cannot be
+copied and whose rows borrow their statement exclusively; that added runtime borrow tracking and
+one lock per borrowed value. It was shelved: every such type needs the target author's choices
+anyway (snapshot or live, a page or a stream, what consuming a builder means, thread safety
+rustdoc cannot show), which the kind turned into manifest promises backed by `unsafe` in the
+runtime. A target writes Rust adapters for these workflows instead, as hand-written `#[ffi]`
+code, such as gix-ffi's `ByteReader` and `ReferenceLockLease` services or a function returning a
+page of results, where the compiler checks those choices. The items an adapter covers are decided
+`exclude`, naming the adapter in the reason, so the unresolved queue shows only what is left. Two
+generic items came out of the review: generic-parameter substitution (E9) and compile-time probes
+(E10).
 
 ## Todo
 
