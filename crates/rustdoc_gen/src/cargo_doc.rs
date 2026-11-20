@@ -93,18 +93,23 @@ pub struct ProbePackage {
     pub features: Vec<String>,
 }
 
-/// Resolve the package that the documented workspace selected for the root crate.
-/// This uses the same Cargo metadata and feature rules as extraction.
-pub fn probe_package(request: &ExtractRequest) -> Result<ProbePackage, EngineError> {
+/// The packages that extraction selected for this workspace, with their resolved features.
+/// Probes of conversions may involve types from the documented root's dependencies.
+pub fn probe_packages(request: &ExtractRequest) -> Result<Vec<ProbePackage>, EngineError> {
     let metadata = cargo_metadata(request)?;
     let selection = select_crates(&metadata, &request.root_crate, &request.crate_prefix)?;
     check_features(request, &selection)?;
-    let root = selection
+    Ok(selection
         .documented
         .into_iter()
-        .find(|package| package.name == request.root_crate)
-        .ok_or_else(|| EngineError::new(ErrorCode::InvalidRequest, "probe root is not in the documented packages"))?;
-    Ok(ProbePackage { name: root.name, lib_name: root.lib_name, version: root.version, dir: root.dir, features: root.features })
+        .map(|package| ProbePackage {
+            name: package.name,
+            lib_name: package.lib_name,
+            version: package.version,
+            dir: package.dir,
+            features: package.features,
+        })
+        .collect())
 }
 /// A package selected for documentation, or a path dependency whose sources feed the cache key.
 #[derive(Clone, Debug, PartialEq, Eq)]

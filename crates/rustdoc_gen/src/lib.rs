@@ -164,7 +164,7 @@ pub struct AnalyzeRequest {
     /// The dependency crates' rustdoc JSON files, read for their trait implementations.
     #[serde(default)]
     pub dependency_json: Vec<PathBuf>,
-    /// Optional compiler checks for owned type-mapping proposals. This uses the same
+    /// Optional compiler checks for owned, string and bytes mapping proposals. This uses the same
     /// extraction context (workspace, features, toolchain) and does not alter it.
     #[serde(default)]
     pub probe: Option<ExtractRequest>,
@@ -298,7 +298,13 @@ pub fn analyze(request: &AnalyzeRequest) -> Result<AnalyzeResult, EngineError> {
         {
             return Err(EngineError::new(ErrorCode::InvalidRequest, "probe root, toolchain, and features must match the manifest configuration"));
         }
-        probe::validate(&mut proposals.entries, probe_request, documented, krate.crate_version.as_deref())?;
+        let mut public_aliases = HashMap::new();
+        merge_public_aliases(&mut public_aliases, &krate);
+        for path in &request.dependency_json {
+            let text = fs::read_to_string(path).map_err(|error| EngineError::new(ErrorCode::Io, format!("cannot read {}: {error}", path.display())))?;
+            merge_public_aliases(&mut public_aliases, &load_crate(&text)?);
+        }
+        probe::validate(&mut proposals.entries, probe_request, documented, krate.crate_version.as_deref(), &public_aliases)?;
     }
     let manifest_updated = match (manifest.as_mut(), request.manifest.as_deref()) {
         (Some(manifest), Some(path)) => {
@@ -321,6 +327,17 @@ pub fn analyze(request: &AnalyzeRequest) -> Result<AnalyzeResult, EngineError> {
         summary,
         manifest_updated,
     })
+}
+
+/// Prefer an accessible, shortest public Rust path over a rustdoc-canonical path
+/// that may name a private module. This is derived from rustdoc for every crate.
+fn merge_public_aliases(aliases: &mut HashMap<String, String>, krate: &Crate) {
+    for (public, canonical) in surface::public_to_canonical(krate) {
+        let existing = aliases.entry(canonical).or_insert_with(|| public.clone());
+        if (public.len(), public.as_str()) < (existing.len(), existing.as_str()) {
+            *existing = public;
+        }
+    }
 }
 
 /// Emits the Rust facade for the manifest's ready automatic items and its items decided `rebuilt`
