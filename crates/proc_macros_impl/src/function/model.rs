@@ -84,7 +84,7 @@ impl FunctionModel {
         // A move is explicit and only legal on an exclusive service reference.
         // The backend verifies that the pointee is a registered service.
         for name in &args.consume {
-            let Some(param) = inputs.iter().find(|p| p.name.to_string() == *name) else {
+            let Some(param) = inputs.iter().find(|p| p.name == name.as_str()) else {
                 return Err(syn::Error::new_spanned(&input.sig.ident, format!("consume names unknown parameter {name}")));
             };
             if !matches!(&param.ty, Type::Reference(reference) if reference.mutability.is_some()) {

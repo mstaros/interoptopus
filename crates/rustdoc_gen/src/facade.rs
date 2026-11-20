@@ -519,10 +519,10 @@ impl Emitter<'_> {
     /// Consuming builders returning Self update its owned value in place, without consuming
     /// the pointer that the managed interop layer still owns.
     fn owned_member(&self, function: &Function, path: &str) -> Result<Planned, String> {
-        if function.receiver == Receiver::Value {
-            if let Some(fallible) = function.output.as_ref().and_then(|output| self.handle_result(function, output)) {
-                return self.owned_into_handle(function, path, fallible);
-            }
+        if function.receiver == Receiver::Value
+            && let Some(fallible) = function.output.as_ref().and_then(|output| self.handle_result(function, output))
+        {
+            return self.owned_into_handle(function, path, fallible);
         }
         let service_name = self.owned_name(path)?;
         let rust_type = rust_path(path);
@@ -1747,6 +1747,7 @@ fn mirror_field(name: &str) -> String {
 }
 
 /// A wrapper's source: its doc comment, signature and body.
+#[allow(clippy::too_many_arguments)]
 fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns: &str, consuming: &[String], setup: &[String], value: &str) -> String {
     let indent = if place == Place::Free { "" } else { "    " };
     let mut source = String::new();

@@ -1,4 +1,4 @@
-pub(crate) mod args;
+pub mod args;
 mod emit;
 mod model;
 
