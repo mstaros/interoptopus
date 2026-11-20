@@ -94,7 +94,7 @@ impl Pass {
                 } else {
                     arg.ty
                 };
-                overload_args.push(Argument { name: arg.name.clone(), ty: new_ty });
+                overload_args.push(Argument { name: arg.name.clone(), ty: new_ty, consuming: arg.consuming });
             }
 
             let overload_signature = Signature { arguments: overload_args, rval: original_fn.signature.rval };

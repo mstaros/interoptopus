@@ -139,7 +139,7 @@ impl Pass {
 
                 // Append a synthetic CancellationToken argument
                 let mut async_args = overload_args;
-                async_args.push(Argument { name: "_ct".to_string(), ty: crate::lang::types::csharp::CANCELLATION_TOKEN });
+                async_args.push(Argument { name: "_ct".to_string(), ty: crate::lang::types::csharp::CANCELLATION_TOKEN, consuming: false });
                 let mut async_transforms = arg_transforms;
                 async_transforms.push(ArgTransform::CancellationToken);
 
@@ -231,16 +231,16 @@ fn build_arg_transforms(
 
     for arg in args {
         if let Some(OverloadFamily::Delegate(family)) = is_delegate_class(arg.ty, types).then(|| type_overloads.get(arg.ty)).flatten() {
-            overload_args.push(Argument { name: arg.name.clone(), ty: family.signature });
+            overload_args.push(Argument { name: arg.name.clone(), ty: family.signature, consuming: arg.consuming });
             transforms.push(ArgTransform::WrapDelegate);
         } else if let Some(OverloadFamily::Pointer(family)) = is_eligible_intptr(arg.ty, types).then(|| type_overloads.get(arg.ty)).flatten() {
-            overload_args.push(Argument { name: arg.name.clone(), ty: family.by_ref });
+            overload_args.push(Argument { name: arg.name.clone(), ty: family.by_ref, consuming: arg.consuming });
             transforms.push(ArgTransform::Ref);
         } else if let Some(service_ty) = service_intptr_target(arg.ty, types) {
-            overload_args.push(Argument { name: arg.name.clone(), ty: service_ty });
+            overload_args.push(Argument { name: arg.name.clone(), ty: service_ty, consuming: arg.consuming });
             transforms.push(ArgTransform::Service);
         } else {
-            overload_args.push(Argument { name: arg.name.clone(), ty: arg.ty });
+            overload_args.push(Argument { name: arg.name.clone(), ty: arg.ty, consuming: arg.consuming });
             transforms.push(ArgTransform::PassThrough);
         }
     }

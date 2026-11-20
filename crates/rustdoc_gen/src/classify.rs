@@ -977,6 +977,16 @@ impl<'a> Classifier<'a> {
         }
     }
 
+    /// Whether a consuming method returns any type mapped to the primary handle.
+    fn returns_handle(&self, ty: &Type) -> bool {
+        let Type::ResolvedPath(path) = ty else { return false };
+        let canonical = self.renderer.path(path);
+        if canonical == "core::result::Result" {
+            return type_args(path).first().is_some_and(|inner| self.returns_handle(inner));
+        }
+        self.types.get(&canonical) == Some(&Mapping::Handle)
+    }
+
     fn owner_mapping(&self, function: &Function) -> Option<Mapping> {
         [&function.owner, &function.owner_public].into_iter().flatten().find_map(|path| self.types.get(path).cloned())
     }
@@ -990,7 +1000,7 @@ impl<'a> Classifier<'a> {
             }
             (Receiver::Shared | Receiver::Exclusive, Some(Mapping::Owned)) => Ok(()),
             (Receiver::Value, Some(Mapping::Owned)) if function.output.as_ref().is_some_and(|output| {
-                function.owner.as_deref().is_some_and(|owner| self.returns_type(output, owner))
+                function.owner.as_deref().is_some_and(|owner| self.returns_type(output, owner)) || self.returns_handle(output)
             }) => Ok(()),
             (Receiver::Value | Receiver::Other(_), Some(Mapping::Owned)) => {
                 Err(Reason::new(Category::Receiver, "owned service methods consuming self must return Self"))
@@ -1051,10 +1061,11 @@ impl<'a> Classifier<'a> {
             ("core::result::Result", _) => Err(Reason::new(Category::Unsupported, "Result in a parameter")),
             ("alloc::borrow::Cow", [inner]) => self.borrowed(inner, function, position),
             _ => match self.types.get(&canonical) {
-                Some(Mapping::Handle | Mapping::Owned) if position == Position::Input => {
+                Some(Mapping::Handle) if position == Position::Input => {
                     Err(Reason::new(Category::Receiver, format!("takes the runtime handle `{canonical}` by value")))
                 }
-                Some(Mapping::Owned) => Err(self.unmapped(&canonical, &self.renderer.ty(&Type::ResolvedPath(path.clone())))),
+                Some(Mapping::Owned) if position == Position::Input => Ok(()),
+                Some(Mapping::Owned) if position == Position::Output => Ok(()),
                 Some(_) => Ok(()),
                 None => self
                     .mirrored(&canonical, function, position)

@@ -227,6 +227,8 @@ enum Conv {
     Custom { function: String, borrowed: bool },
     /// A borrowed opaque owned service passed by reference, without transferring ownership.
     OwnedBorrow,
+    /// Explicit transfer of an owned Rust value while keeping the FFI service pointer valid.
+    OwnedMove,
     /// An optional value.
     Option(Box<Self>),
     /// A keyed handle rebuilt from its key: `key` converts the FFI key (`None` for a keyless
@@ -472,10 +474,56 @@ impl Emitter<'_> {
         }
     }
 
+    /// A directly returned owned type (possibly inside Result) becomes a service constructor.
+    fn owned_result(&self, ty: &Type) -> Option<(String, String, bool)> {
+        let Type::ResolvedPath(path) = ty else { return None };
+        let canonical = self.context.renderer.path(path);
+        if canonical == "core::result::Result" {
+            let args = type_args(path);
+            let [ok, _] = args.as_slice() else { return None };
+            let (name, rust_type, _) = self.owned_result(ok)?;
+            return Some((name, rust_type, true));
+        }
+        if self.mapping(&canonical) != Some(Mapping::Owned) { return None; }
+        Some((self.owned_name(&canonical).ok()?, rust_path(&canonical), false))
+    }
+
+    /// Moves a source owned service into a constructor of the primary handle service.
+    /// The moved wrapper remains valid for destruction but has no inner Rust value.
+    fn owned_into_handle(&self, function: &Function, path: &str, fallible: bool) -> Result<Planned, String> {
+        let source_name = self.owned_name(path)?;
+        let owner_name = if function.params.iter().any(|(n, _)| n == "owner_") { "owner__" } else { "owner_" };
+        let mut declarations = vec![format!("{owner_name}: &mut {source_name}")];
+        let mut consuming = vec![owner_name.to_owned()];
+        let mut setup = Vec::new();
+        let mut arguments = Vec::new();
+        for (index, (name, ty)) in function.params.iter().enumerate() {
+            let name = parameter_name(name, index);
+            let input = self.input(function, ty).map_err(|why| format!("parameter {name}: {why}"))?;
+            if is_keyed(&input.conv) { return Err("a consumed service cannot reconstruct keyed arguments".to_owned()); }
+            if matches!(&input.conv, Conv::OwnedMove) { consuming.push(name.clone()); }
+            declarations.push(format!("{name}: {}", input.ffi));
+            arguments.push(argument(&name, &input.conv, owner_name, &mut setup));
+        }
+        let call = format!("{owner_name}.inner.take().expect(\"owned Rust object already consumed\").{}({})", raw(&function.name), arguments.join(", "));
+        let value = if fallible { format!("{call}.map_err(runtime::error)?") } else { call };
+        let holder = format!("Self {{ inner: runtime::{}::from({value}) }}", self.service);
+        let name = escaped(&format!("{}_{}", snake(&source_name), function.name));
+        let source = wrapper(Place::Service, &function.path, &name, &declarations, "Self", &consuming, &setup, &holder);
+        let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
+        let mut owned_inputs = self.used_owned.take();
+        owned_inputs.insert(source_name, rust_path(path));
+        Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs, name, rank: 0, path: function.path.clone(), source, mirrors, vectors, tuples })))
+    }
     /// An explicitly selected owned Rust type becomes a separate opaque service.
     /// Consuming builders returning Self update its owned value in place, without consuming
     /// the pointer that the managed interop layer still owns.
     fn owned_member(&self, function: &Function, path: &str) -> Result<Planned, String> {
+        if function.receiver == Receiver::Value {
+            if let Some(fallible) = function.output.as_ref().and_then(|output| self.handle_result(function, output)) {
+                return self.owned_into_handle(function, path, fallible);
+            }
+        }
         let service_name = self.owned_name(path)?;
         let rust_type = rust_path(path);
         let returns_self = function.output.as_ref().is_some_and(|output| match output {
@@ -497,6 +545,7 @@ impl Emitter<'_> {
             Receiver::Other(_) => return Err("an owned service has a wrapped receiver".to_owned()),
         };
         let mut declarations = Vec::new();
+        let mut consuming = Vec::new();
         let mut setup = Vec::new();
         let mut arguments = Vec::new();
         for (index, (name, ty)) in function.params.iter().enumerate() {
@@ -504,6 +553,9 @@ impl Emitter<'_> {
             let input = self.input(function, ty).map_err(|why| format!("parameter {name}: {why}"))?;
             if is_keyed(&input.conv) {
                 return Err(format!("parameter {name} is a keyed value, which the owned service cannot rebuild"));
+            }
+            if matches!(&input.conv, Conv::OwnedMove) {
+                consuming.push(name.clone());
             }
             declarations.push(format!("{name}: {}", input.ffi));
             arguments.push(argument(&name, &input.conv, "self", &mut setup));
@@ -532,7 +584,7 @@ impl Emitter<'_> {
             parameters.insert(0, receiver.to_owned());
         }
         let name = escaped(&function.name);
-        let source = wrapper(Place::Owned, &function.path, &name, &parameters, &returns, &setup, &value);
+        let source = wrapper(Place::Owned, &function.path, &name, &parameters, &returns, &consuming, &setup, &value);
         let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
         Ok(Planned::Member(Box::new(Member {
             place: Place::Owned,
@@ -564,6 +616,9 @@ impl Emitter<'_> {
             (Some(_), None) => 2,
         };
         let constructor = function.output.as_ref().and_then(|output| self.handle_result(function, output));
+        let owned_constructor = (function.receiver == Receiver::None)
+            .then(|| function.output.as_ref().and_then(|output| self.owned_result(output)))
+            .flatten();
         // `&mut self` on the service's own type runs in the runtime's `update`, which keeps the change.
         let persistent = rank == 1 && function.receiver == Receiver::Exclusive;
         // `&mut self` on a keyed type reaches the emitter only when decided `rebuilt`.
@@ -583,6 +638,7 @@ impl Emitter<'_> {
         // `&Self` parameter in constructors.
         let service = if constructor.is_some() { handle_parameter.as_str() } else { "self" };
         let mut declarations = Vec::new();
+        let mut consuming = Vec::new();
         let mut setup = Vec::new();
         let mut arguments = Vec::new();
         let mut takes_keyed = false;
@@ -590,6 +646,9 @@ impl Emitter<'_> {
             let name = parameter_name(name, index);
             let input = self.input(function, ty).map_err(|why| format!("parameter `{name}`: {why}"))?;
             takes_keyed |= is_keyed(&input.conv);
+            if matches!(&input.conv, Conv::OwnedMove) {
+                consuming.push(name.clone());
+            }
             declarations.push(format!("{name}: {}", input.ffi));
             arguments.push(argument(&name, &input.conv, service, &mut setup));
         }
@@ -637,6 +696,10 @@ impl Emitter<'_> {
             let value = if fallible { format!("{call}.map_err(runtime::error)?") } else { call };
             let holder = format!("Self {{ inner: runtime::{}::from({value}) }}", self.service);
             (Place::Service, escaped(&member_name), "", "Self".to_owned(), holder)
+        } else if let Some((_, _, fallible)) = &owned_constructor {
+            let value = if *fallible { format!("{call}.map_err(runtime::error)?") } else { call };
+            let holder = format!("Self {{ inner: Some({value}) }}");
+            (Place::Owned, escaped(&free_name(&function.path)), "", "Self".to_owned(), holder)
         } else {
             let unit = Type::Tuple(Vec::new());
             let base = if method { member_name.clone() } else { free_name(&function.path) };
@@ -655,9 +718,9 @@ impl Emitter<'_> {
         if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let source = wrapper(place, &function.path, &name, &parameters, &returns, &setup, &value);
+        let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value);
         let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
-        Ok(Planned::Member(Box::new(Member { place, owned_type: None, owned_inputs: self.used_owned.take(), name, rank, path: function.path.clone(), source, mirrors, vectors, tuples })))
+        Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), name, rank, path: function.path.clone(), source, mirrors, vectors, tuples })))
     }
 
     fn input(&self, function: &Function, ty: &Type) -> Result<Input, String> {
@@ -838,12 +901,16 @@ impl Emitter<'_> {
             Some(Mapping::Path) => Input::new("ffi::Slice<u8>", Conv::Path { borrowed }),
             Some(Mapping::Custom(custom)) => Input::new(carrier_in(custom.ffi), Conv::Custom { function: custom.into_rust, borrowed }),
             Some(Mapping::Keyed(keyed)) => return self.keyed_input(&keyed, borrowed).map(Some),
-            Some(Mapping::Owned) if borrowed => {
+            Some(Mapping::Owned) => {
                 let name = self.owned_name(canonical)?;
                 self.used_owned.borrow_mut().insert(name.clone(), rust_path(canonical));
-                Input::new(&format!("&{name}"), Conv::OwnedBorrow)
+                if borrowed {
+                    Input::new(&format!("&{name}"), Conv::OwnedBorrow)
+                } else {
+                    Input::new(&format!("&mut {name}"), Conv::OwnedMove)
+                }
             }
-            Some(Mapping::Handle | Mapping::Owned) | None => return Ok(None),
+            Some(Mapping::Handle) | None => return Ok(None),
         }))
     }
 
@@ -1616,7 +1683,7 @@ impl Emitter<'_> {
             let _ = writeln!(out, "/// An owned opaque Rust value of type `{rust_type}`.");
             let _ = writeln!(out, "#[ffi(service)]");
             let _ = writeln!(out, "pub struct {name} {{ inner: Option<{rust_type}> }}");
-            let _ = writeln!(out, "#[ffi]");
+            let _ = writeln!(out, "#[ffi(unique)]");
             let _ = writeln!(out, "impl {name} {{");
             for member in methods {
                 out.push_str(&member.source);
@@ -1680,12 +1747,17 @@ fn mirror_field(name: &str) -> String {
 }
 
 /// A wrapper's source: its doc comment, signature and body.
-fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns: &str, setup: &[String], value: &str) -> String {
+fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns: &str, consuming: &[String], setup: &[String], value: &str) -> String {
     let indent = if place == Place::Free { "" } else { "    " };
     let mut source = String::new();
     let _ = writeln!(source, "{indent}/// Wraps `{}`.", item_path(path));
-    if place == Place::Free {
-        let _ = writeln!(source, "#[ffi]");
+    if consuming.is_empty() {
+        if place == Place::Free {
+            let _ = writeln!(source, "#[ffi]");
+        }
+    } else {
+        let args = consuming.iter().map(|name| format!("consume = \"{name}\"")).collect::<Vec<_>>().join(", ");
+        let _ = writeln!(source, "{indent}#[ffi({args})]");
     }
     let _ = writeln!(source, "{indent}pub fn {name}({}) -> ffi::Result<{returns}, runtime::Error> {{", parameters.join(", "));
     if setup.is_empty() {
@@ -1720,6 +1792,7 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
         Conv::Path { borrowed } => format!("{}runtime::path(&{name})?", if *borrowed { "&" } else { "" }),
         Conv::Custom { function, borrowed } => format!("{}runtime::{function}(&{name})?", if *borrowed { "&" } else { "" }),
         Conv::OwnedBorrow => format!("{name}.inner.as_ref().expect(\"owned Rust object already consumed\")"),
+        Conv::OwnedMove => format!("{name}.inner.take().expect(\"owned Rust object already consumed\")"),
         Conv::Keyed { keyed, key, accessor, borrowed, mutable } => {
             let key = key.as_ref().map(|key| argument(name, key, service, setup));
             // A reference to the holder's temporary, kept alive for the body; `{handle}` names it.
@@ -1768,7 +1841,7 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
                 Conv::Custom { function, borrowed } => (format!("runtime::{function}(value)"), true, if *borrowed { ".as_deref()" } else { "" }),
                 Conv::Mirror { function, fallible, .. } => (format!("{function}(value)"), *fallible, ""),
                 Conv::Option(_) => unreachable!("nested options are rejected when lowering"),
-                Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } => {
+                Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::OwnedMove | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } => {
                     unreachable!("only simple optional parameters pass lowering")
                 }
             };
@@ -2108,7 +2181,7 @@ mod tests {
         let by_value = function(
             "demo::takes_value", None, Receiver::None, vec![("options", ty(1))], None,
         );
-        assert_eq!(classifier.classify(&by_value).class, Class::Decision, "a by-value owned service still requires a transfer policy");
+        assert_eq!(classifier.classify(&by_value).class, Class::Automatic, "a by-value owned service crosses with explicit move metadata");
         let returning_borrow = function("demo::returns_borrow", None, Receiver::None, Vec::new(), Some(borrowed_options));
         assert_eq!(classifier.classify(&returning_borrow).class, Class::Decision, "a borrowed result must not escape without its owner");
 
@@ -2122,6 +2195,9 @@ mod tests {
         assert!(source.contains("pub struct Options { inner: Option<demo::Options> }"), "{source}");
         assert_eq!(source.matches(".register(service!(Options))").count(), 1, "the owned service is registered once");
 
+        let consumed = emit(&[&by_value], &context).unwrap().source;
+        assert!(consumed.contains("#[ffi(consume = \"options\")]"), "{consumed}");
+        assert!(consumed.contains("pub fn demo_takes_value(options: &mut Options)"), "{consumed}");
         let only_reference = emit(&[&inspect], &context).unwrap().source;
         assert!(only_reference.contains("pub struct Options { inner: Option<demo::Options> }"), "{only_reference}");
         assert!(only_reference.contains(".register(service!(Options))"), "{only_reference}");

@@ -106,6 +106,9 @@ fn render(
 ) -> Result<String, crate::Error> {
     let name = &original_fn.name;
     let is_async = matches!(transforms.rval, RvalTransform::AsyncTask(_));
+    if is_async && original_fn.signature.arguments.iter().any(|arg| arg.consuming) {
+        return Err(crate::Error::from(format!("Cannot consume a managed service in async API {name}")));
+    }
 
     // For async: original args exclude the callback (last); for body: all args.
     // These are the args that map 1:1 to native call forwarding.
@@ -179,8 +182,16 @@ fn render(
                 indented.push_str(line);
                 indented.push('\n');
             }
+            let cleanup = if original_args[index].consuming {
+                if exclusive != "true" {
+                    return Err(crate::Error::from(format!("Consumed service `{}` must be passed as an exclusive pointer", arg.name)));
+                }
+                format!("try {{ {name}.Dispose(); }} finally {{ {name}.__ReleaseCall(true); }}", name = arg.name)
+            } else {
+                format!("{name}.__ReleaseCall({exclusive});", name = arg.name)
+            };
             call_body = format!(
-                "var {context_name} = {name}.__AcquireCall({exclusive});\ntry\n{{\n{indented}}}\nfinally\n{{\n    {name}.__ReleaseCall({exclusive});\n}}\n",
+                "var {context_name} = {name}.__AcquireCall({exclusive});\ntry\n{{\n{indented}}}\nfinally\n{{\n    {cleanup}\n}}\n",
                 name = arg.name,
             );
         }

@@ -8,6 +8,8 @@ use crate::lang::meta::{Emission, Visibility};
 pub struct Argument {
     pub name: String,
     pub ty: TypeId,
+    /// Explicit ownership transfer of a registered service parameter.
+    pub consuming: bool,
 }
 
 #[derive(Clone, Debug, Ord, PartialOrd, Eq, PartialEq, Hash)]

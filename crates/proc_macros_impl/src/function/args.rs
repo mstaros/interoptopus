@@ -5,6 +5,8 @@ pub struct FfiFunctionArgs {
     pub debug: bool,
     pub export: Option<ExportKind>,
     pub module: Option<ModuleKind>,
+    /// Explicit names of mutable service parameters whose owned values are consumed.
+    pub consume: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,12 @@ impl Parse for FfiFunctionArgs {
         for arg in parsed {
             match arg {
                 FfiFunctionArg::Debug => args.debug = true,
+                FfiFunctionArg::Consume(name, ident) => {
+                    if args.consume.contains(&name) {
+                        return Err(syn::Error::new_spanned(ident, "consume can name each parameter only once"));
+                    }
+                    args.consume.push(name);
+                }
                 FfiFunctionArg::Export(kind, ident) => {
                     if export_ident.is_some() {
                         return Err(syn::Error::new_spanned(ident, "export can only be specified once"));
@@ -61,6 +69,7 @@ enum FfiFunctionArg {
     Debug,
     Export(ExportKind, Ident),
     Module(ModuleKind, Ident),
+    Consume(String, Ident),
 }
 
 impl Parse for FfiFunctionArg {
@@ -69,6 +78,11 @@ impl Parse for FfiFunctionArg {
 
         match ident.to_string().as_str() {
             "debug" => Ok(Self::Debug),
+            "consume" => {
+                input.parse::<Token![=]>()?;
+                let value: syn::LitStr = input.parse()?;
+                Ok(Self::Consume(value.value(), ident))
+            }
             "export" => {
                 input.parse::<Token![=]>()?;
                 let expr: Expr = input.parse()?;

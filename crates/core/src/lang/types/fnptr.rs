@@ -102,7 +102,8 @@ macro_rules! impl_fnptr {
                     $(
                         args.push(Argument {
                             name: format!("x{}", counter),
-                            ty: $t::id()
+                            ty: $t::id(),
+                            consuming: false
                         });
                         counter += 1;
                     )+
@@ -131,7 +132,8 @@ macro_rules! impl_fnptr {
                     $(
                         args.push(Argument {
                             name: format!("x{}", counter),
-                            ty: $t::id()
+                            ty: $t::id(),
+                            consuming: false
                         });
                         counter += 1;
                     )+

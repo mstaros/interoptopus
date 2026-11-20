@@ -68,7 +68,7 @@ pub fn ffi(attr: TokenStream, input: TokenStream) -> syn::Result<TokenStream> {
 fn remove_skip_attributes(input_impl: &mut ItemImpl) {
     for item in &mut input_impl.items {
         if let syn::ImplItem::Fn(method) = item {
-            method.attrs.retain(|attr| !is_ffi_skip_attribute(attr));
+            method.attrs.retain(|attr| !is_ffi_skip_attribute(attr) && !attr.path().is_ident("ffi"));
         }
     }
 }

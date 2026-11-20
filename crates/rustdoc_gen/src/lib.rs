@@ -988,11 +988,27 @@ pub mod builder {
         pub fn same_as(&self, other: &Self) -> bool {
             self.value == other.value
         }
+
+        pub fn into_repo(self) -> std::io::Result<crate::Repo> {
+            if self.value {
+                Ok(crate::Repo)
+            } else {
+                Err(std::io::Error::other("not enabled"))
+            }
+        }
     }
 }
 
 pub fn options_enabled(options: &builder::Options) -> bool {
     options.value()
+}
+
+pub fn make_options() -> builder::Options {
+    builder::Options::new()
+}
+
+pub fn consume_options(options: builder::Options) -> std::io::Result<Repo> {
+    options.into_repo()
 }
 "#;
     #[test]
@@ -1003,7 +1019,7 @@ pub fn options_enabled(options: &builder::Options) -> bool {
         let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../core");
         let csharp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../backend_csharp");
         let facade_manifest = format!(
-            "[package]\nname = \"facade\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndemo = {{ path = \"../demo\" }}\ninteroptopus = {{ package = \"interoptopus_mps\", path = {:?} }}\n\n[dev-dependencies]\ninteroptopus_csharp = {{ package = \"interoptopus_csharp_mps\", path = {:?} }}\n",
+            "[package]\nname = \"facade\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndemo = {{ path = \"../demo\" }}\ninteroptopus = {{ package = \"interoptopus_mps\", path = {:?} }}\n\n[dev-dependencies]\ninteroptopus_csharp = {{ package = \"interoptopus_csharp_mps\", path = {:?} }}\ntempfile = \"3\"\n",
             core.display().to_string(),
             csharp.display().to_string()
         );
@@ -1078,7 +1094,7 @@ pub fn options_enabled(options: &builder::Options) -> bool {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (39, 4),
+            (42, 4),
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1088,6 +1104,11 @@ pub fn options_enabled(options: &builder::Options) -> bool {
         assert!(source.contains("pub fn demo_options_enabled(options: &BuilderOptions)"), "a free function borrows the generated service: {source}");
         assert!(source.contains("pub fn same_as(&self, other: &BuilderOptions)"), "an owned service borrows a peer: {source}");
         assert!(source.contains("pub fn enable(&mut self) -> ffi::Result<(), runtime::Error>"), "a mut Self chain keeps changes: {source}");
+        assert!(source.contains("pub fn consume_options(options: &mut BuilderOptions)"), "move into target service constructor: {source}");
+        assert!(source.contains("pub fn builder_options_into_repo(owner_: &mut BuilderOptions)"), "consuming source method returns handle service: {source}");
+        assert!(source.contains("pub fn demo_make_options() -> ffi::Result<Self"), "owned result is its own service constructor: {source}");
+        assert!(source.contains("#[ffi(consume = \"options\")]"), "explicit move metadata: {source}");
+        assert!(source.contains("#[ffi(unique)]"), "owned services use unique storage: {source}");
         assert!(source.contains("pub enum ModeMode {") && source.contains("pub enum Event {"), "mirrors of a fieldless and a data enum: {source}");
         assert!(source.contains("pub struct StatsStats {") && source.contains("fn from_stats_stats("), "a record both ways: {source}");
         assert!(source.contains("pub struct Label {") && !source.contains("fn from_label("), "a borrowed view as a result only: {source}");
@@ -1145,7 +1166,7 @@ pub fn options_enabled(options: &builder::Options) -> bool {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (39, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (42, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1197,6 +1218,12 @@ mod tests {
         let ffi::Ok(true) = first.same_as(&second) else { panic!("state after reset"); };
         let ffi::Ok(()) = first.enable() else { panic!("fluent mutable method"); };
         let ffi::Ok(true) = demo_options_enabled(&first) else { panic!("fluent mut Self retained state"); };
+        let ffi::Ok(_repo) = crate::generated::Repo::consume_options(&mut first) else { panic!("consuming free call"); };
+        let ffi::Ok(mut second) = BuilderOptions::demo_make_options() else { panic!("returned owned factory"); };
+        let ffi::Err(_) = crate::generated::Repo::builder_options_into_repo(&mut second) else { panic!("consuming method returns error"); };
+        let ffi::Ok(mut third) = BuilderOptions::new_() else { panic!("third constructor"); };
+        let ffi::Ok(()) = third.toggle(true) else { panic!("third builder"); };
+        let ffi::Ok(_repo) = crate::generated::Repo::builder_options_into_repo(&mut third) else { panic!("consuming source method"); };
     }
 
     #[test]
@@ -1213,11 +1240,23 @@ mod tests {
                 crate::generated::register(inventory);
             })
             .validate();
-        interoptopus_csharp::RustLibrary::builder(inventory)
+        let generated = interoptopus_csharp::RustLibrary::builder(inventory)
             .dll_name("facade")
             .dispatch(interoptopus_csharp::dispatch::Dispatch::single_file("Facade"))
             .build()
             .process()?;
+        let temp = tempfile::tempdir()?;
+        generated.write_buffers_to(temp.path())?;
+        let source = std::fs::read_dir(temp.path())?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "cs"))
+            .map(|entry| std::fs::read_to_string(entry.path()))
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n");
+        assert!(source.contains("options.Dispose();"), "C# must invalidate a consumed options parameter");
+        assert!(source.contains("owner_.Dispose();"), "C# must invalidate a consumed method receiver");
+        assert!(source.contains("options.__ReleaseCall(true);"), "C# must release a consumed exclusive service reference");
+        assert!(source.contains("owner_.__ReleaseCall(true);"), "C# must release a consumed method receiver");
         Ok(())
     }
 }

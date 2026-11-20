@@ -8,12 +8,38 @@ impl ServiceModel {
     pub fn validate(&self, input: &ItemImpl) -> syn::Result<()> {
         self.validate_async_constraints(input)?;
         self.validate_forbidden_names()?;
+        self.validate_consumption()?;
+        Ok(())
+    }
+
+    /// A consumed parameter is an exclusive service reference, never a future's borrow.
+    fn validate_consumption(&self) -> syn::Result<()> {
+        for method in self.constructors.iter().chain(&self.methods) {
+            let mut seen = std::collections::BTreeSet::new();
+            for name in &method.consume {
+                if !seen.insert(name) {
+                    return Err(syn::Error::new(method.span, "consume names a parameter more than once"));
+                }
+                if method.is_async {
+                    return Err(syn::Error::new(method.span, "async consumption is unsupported"));
+                }
+                let Some(parameter) = method.inputs.iter().find(|p| p.name == name.as_str()) else {
+                    return Err(syn::Error::new(method.span, format!("consume names unknown parameter {name}")));
+                };
+                if !matches!(&parameter.ty, syn::Type::Reference(reference) if reference.mutability.is_some()) {
+                    return Err(syn::Error::new_spanned(&parameter.ty, "consume requires a mutable service reference"));
+                }
+            }
+        }
         Ok(())
     }
 
     /// Validate async service constraints
     fn validate_async_constraints(&self, input: &ItemImpl) -> syn::Result<()> {
         let has_async_self_method = self.methods.iter().any(|method| matches!(method.receiver_kind, ReceiverKind::AsyncThis));
+        if self.args.unique && has_async_self_method {
+            return Err(syn::Error::new_spanned(input, "unique services cannot own async self methods"));
+        }
         if has_async_self_method {
             for method in &self.methods {
                 if matches!(method.receiver_kind, ReceiverKind::Mutable) {

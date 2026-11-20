@@ -61,7 +61,7 @@ impl Pass {
                     break;
                 };
 
-                cs_arguments.push(Argument { name: rust_arg.name.clone(), ty: cs_arg_type });
+                cs_arguments.push(Argument { name: rust_arg.name.clone(), ty: cs_arg_type, consuming: rust_arg.consuming });
             }
 
             if !all_args_available {

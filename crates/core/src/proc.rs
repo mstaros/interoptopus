@@ -97,6 +97,7 @@
 ///
 /// | Attribute | Description |
 /// |-----------|-------------|
+/// | `consume = "arg"` | Explicitly consumes a mutable service parameter. The C# binding disposes and invalidates that owner after an attempted call, including error and panic outcomes. | 
 /// | `export = "name"` | Override the symbol name used in the generated `.dll` / `.so`. |
 /// | `export = unique` | Generate a unique export name to avoid symbol clashes. |
 /// | `module = "name"` / `module = common` | Assign to a named or common module. |
@@ -193,8 +194,10 @@
 ///
 /// | Attribute | Description |
 /// |-----------|-------------|
+/// | `unique` | Keep the service in unique `Box` ownership even without exported `&mut self` methods. | 
 /// | `prefix = "name"` | Override the `snake_case` prefix used for generated FFI function names. |
-/// | `export = unique` | Generate unique export names for all emitted methods to avoid symbol clashes. |
+/// | `export = unique` | Generate unique export names for all emitted methods to avoid symbol clashes. | 
+/// | `#[ffi(consume = "arg")]` on a method | Mark a mutable service argument as consumed. Async methods cannot consume service arguments. |
 /// | `debug` | Print the generated code to stderr during compilation. |
 ///
 /// # Skipping Fields

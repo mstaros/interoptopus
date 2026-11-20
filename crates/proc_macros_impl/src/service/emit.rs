@@ -32,12 +32,14 @@ impl ServiceModel {
 
     /// Returns the `#[::interoptopus::ffi]` or `#[::interoptopus::ffi(export = "...")]`
     /// attribute for a generated FFI function, depending on the service's `export` setting.
-    fn emit_ffi_attr(&self, function_name: &syn::Ident) -> TokenStream {
+    fn emit_ffi_attr(&self, function_name: &syn::Ident, consume: &[String]) -> TokenStream {
         let fn_name_str = function_name.to_string();
-        if let Some(export_name) = self.generate_export_name(&fn_name_str) {
-            quote! { #[::interoptopus::ffi(export = #export_name)] }
-        } else {
-            quote! { #[::interoptopus::ffi] }
+        let moved: Vec<_> = consume.iter().map(|name| quote! { consume = #name }).collect();
+        match (self.generate_export_name(&fn_name_str), moved.is_empty()) {
+            (Some(export_name), true) => quote! { #[::interoptopus::ffi(export = #export_name)] },
+            (Some(export_name), false) => quote! { #[::interoptopus::ffi(export = #export_name, #(#moved),*)] },
+            (None, true) => quote! { #[::interoptopus::ffi] },
+            (None, false) => quote! { #[::interoptopus::ffi(#(#moved),*)] },
         }
     }
 
@@ -234,7 +236,7 @@ impl ServiceModel {
 
         let into_raw_call = self.emit_into_raw_call(quote! { service_instance }, ctor.name.span());
 
-        let ffi_attr = self.emit_ffi_attr(&function_name);
+        let ffi_attr = self.emit_ffi_attr(&function_name, &ctor.consume);
 
         // Bare ctors (`fn new() -> Self`) emit a simpler body without Result wrapping.
         if self.is_bare_self_ctor(ctor) {
@@ -287,7 +289,7 @@ impl ServiceModel {
             unreachable!("emit_async_constructor_function called with non-AsyncCtor receiver")
         };
 
-        let ffi_attr = self.emit_ffi_attr(&function_name);
+        let ffi_attr = self.emit_ffi_attr(&function_name, &ctor.consume);
         let unsafe_token = quote_spanned! { Span::call_site() => unsafe };
         let into_raw_call = self.emit_into_raw_call(quote! { _service_instance }, ctor.name.span());
 
@@ -457,7 +459,7 @@ impl ServiceModel {
         let service_type = &self.service_type;
         let generics = &self.generics;
 
-        let ffi_attr = self.emit_ffi_attr(&function_name);
+        let ffi_attr = self.emit_ffi_attr(&function_name, &[]);
 
         let reclaim_instance = match self.ownership {
             ServiceOwnership::Unique => quote_spanned! { self.service_name.span() =>
@@ -525,7 +527,7 @@ impl ServiceModel {
         let return_type = self.emit_return_type_processed(&method.output, &enhanced_generics);
         let where_clause = &enhanced_generics.where_clause;
 
-        let ffi_attr = self.emit_ffi_attr(function_name);
+        let ffi_attr = self.emit_ffi_attr(function_name, &method.consume);
 
         quote_spanned! { method.name.span() =>
             #docs
@@ -550,7 +552,7 @@ impl ServiceModel {
         let return_type = self.emit_return_type_processed(&method.output, &enhanced_generics);
         let where_clause = &enhanced_generics.where_clause;
 
-        let ffi_attr = self.emit_ffi_attr(function_name);
+        let ffi_attr = self.emit_ffi_attr(function_name, &method.consume);
 
         quote_spanned! { method.name.span() =>
             #docs
@@ -597,7 +599,7 @@ impl ServiceModel {
             }
         };
 
-        let ffi_attr = self.emit_ffi_attr(function_name);
+        let ffi_attr = self.emit_ffi_attr(function_name, &method.consume);
 
         // Use Span::call_site() for the `unsafe` keywords so the IDE doesn't
         // highlight the user's method name with an unsafe warning. Everything else

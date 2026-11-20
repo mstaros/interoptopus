@@ -81,6 +81,17 @@ impl FunctionModel {
             }
         }
 
+        // A move is explicit and only legal on an exclusive service reference.
+        // The backend verifies that the pointee is a registered service.
+        for name in &args.consume {
+            let Some(param) = inputs.iter().find(|p| p.name.to_string() == *name) else {
+                return Err(syn::Error::new_spanned(&input.sig.ident, format!("consume names unknown parameter {name}")));
+            };
+            if !matches!(&param.ty, Type::Reference(reference) if reference.mutability.is_some()) {
+                return Err(syn::Error::new_spanned(&param.ty, format!("consuming {name} requires a mutable service reference")));
+            }
+        }
+
         let signature = FunctionSignature { inputs, output: input.sig.output.clone(), generics: input.sig.generics.clone() };
 
         // Check for generics constraints - we only support lifetime generics, not type generics

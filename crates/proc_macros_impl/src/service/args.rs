@@ -10,6 +10,8 @@ pub struct FfiServiceArgs {
     pub debug: bool,
     pub prefix: Option<String>,
     pub export: Option<ServiceExportKind>,
+    /// Force unique service storage even when no exported method uses &mut self.
+    pub unique: bool,
 }
 
 impl Parse for FfiServiceArgs {
@@ -25,6 +27,7 @@ impl Parse for FfiServiceArgs {
         for arg in parsed {
             match arg {
                 FfiServiceArg::Debug => args.debug = true,
+                FfiServiceArg::Unique => args.unique = true,
                 FfiServiceArg::Prefix(prefix) => args.prefix = Some(prefix),
                 FfiServiceArg::Export(kind) => args.export = Some(kind),
             }
@@ -37,6 +40,7 @@ impl Parse for FfiServiceArgs {
 #[derive(Debug, Clone)]
 enum FfiServiceArg {
     Debug,
+    Unique,
     Prefix(String),
     Export(ServiceExportKind),
 }
@@ -47,6 +51,7 @@ impl Parse for FfiServiceArg {
 
         match ident.to_string().as_str() {
             "debug" => Ok(Self::Debug),
+            "unique" => Ok(Self::Unique),
             "prefix" => {
                 input.parse::<Token![=]>()?;
                 let expr: syn::Expr = input.parse()?;

@@ -4,7 +4,7 @@
 //! infer the owner, allocator, or lifetime of an arbitrary pointer returned by an API.
 
 use crate::lang::TypeId;
-use crate::lang::types::kind::{TypeKind, TypePattern};
+use crate::lang::types::kind::{IntPtrHint, PointerKind, TypeKind, TypePattern};
 use crate::output::FileType;
 use crate::pass::{OutputResult, model, output};
 use std::collections::HashSet;
@@ -24,6 +24,20 @@ pub fn validate(
         for (&id, function) in fns.originals() {
             if !master.fn_belongs_to(id, file) { continue; }
             let owner = services.iter().find_map(|(_, service)| service.sources.ctors.contains(&id).then_some(service.ty));
+            // Consumption metadata only applies to an exclusive pointer to a registered service.
+            for argument in &function.signature.arguments {
+                if !argument.consuming { continue; }
+                let valid = match types.get(argument.ty).map(|ty| &ty.kind) {
+                    Some(TypeKind::Pointer(pointer))
+                        if matches!(pointer.kind, PointerKind::IntPtr(IntPtrHint::ReadWrite)) => {
+                        types.get(pointer.target).is_some_and(|ty| matches!(ty.kind, TypeKind::Service))
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(crate::Error::from(format!("Cannot consume {} in {}: requires an exclusive registered service reference", argument.name, function.name)));
+                }
+            }
             if Some(id) != wire_create {
                 check(function.signature.rval, types, &function.name, "return", owner, &mut HashSet::new())?;
             }

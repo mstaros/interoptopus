@@ -232,8 +232,16 @@ of the call, without cloning or transferring ownership; the C# backend guards se
 arguments against disposal and overlapping exclusive access. Free functions, runtime
 service methods and other owned-service methods can all borrow an owned service.
 The referenced service declaration is generated even when it has no other members.
-Owned by-value parameters and borrowed owned results remain decisions: neither can
-be converted by silently copying or extending lifetimes. An `&mut self` method
+Owned by-value parameters are lowered as explicit consuming service arguments only
+when the generator emits `#[ffi(consume = "argument")]`. The native call moves the
+value from the `Option<T>` holder; the C# backend takes an exclusive SafeHandle
+call borrow, then disposes and invalidates that service even if the operation
+returns an error or panic. Destruction remains safe because the wrapper itself
+is still owned by the SafeHandle. An owned result from a free function generates
+a target-service constructor; a consuming owned method returning the primary
+handle produces a constructor on that handle. These operations never clone the
+Rust value. Normal `&mut T` parameters are not consumed, and borrowed owned
+results still remain decisions rather than escaping with invalid lifetimes. An `&mut self` method
 returning `&mut Self` on an owned service becomes a mutable void method; changes persist
 while the fluent reference is discarded.
 `analyze` can propose `owned` for non-lifetime-bearing types with an associated

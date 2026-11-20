@@ -1,4 +1,5 @@
 use crate::docs::extract_docs;
+use crate::function::args::FfiFunctionArgs;
 use crate::service::args::{FfiServiceArgs, ServiceExportKind};
 use crate::skip::has_ffi_skip_attribute;
 use proc_macro2::Span;
@@ -31,6 +32,8 @@ pub struct ServiceMethod {
     pub span: Span,
     pub skip: bool,
     pub generics: Generics,
+    /// Parameters whose owned native values are explicitly consumed.
+    pub consume: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -84,6 +87,14 @@ impl ServiceModel {
                 }
 
                 let docs = extract_docs(&method.attrs);
+                let mut consume = Vec::new();
+                for attr in method.attrs.iter().filter(|attr| attr.path().is_ident("ffi")) {
+                    let parsed: FfiFunctionArgs = attr.parse_args()?;
+                    if parsed.export.is_some() || parsed.module.is_some() || parsed.debug {
+                        return Err(syn::Error::new_spanned(attr, "only consume metadata is supported on ffi service methods"));
+                    }
+                    consume.extend(parsed.consume);
+                }
                 let method_name = method.sig.ident.clone();
                 let is_async = method.sig.asyncness.is_some();
                 let vis = method.vis.clone();
@@ -138,6 +149,7 @@ impl ServiceModel {
                     span,
                     skip: false,
                     generics: method.sig.generics.clone(),
+                    consume,
                 };
 
                 // Validate async methods
@@ -176,7 +188,7 @@ impl ServiceModel {
             }
         }
 
-        let ownership = if methods.iter().any(|method| matches!(method.receiver_kind, ReceiverKind::Mutable)) {
+        let ownership = if args.unique || methods.iter().any(|method| matches!(method.receiver_kind, ReceiverKind::Mutable)) {
             ServiceOwnership::Unique
         } else {
             ServiceOwnership::Shared

@@ -33,11 +33,23 @@ pub struct Argument {
     pub name: String,
     /// The parameter's type.
     pub ty: TypeId,
+    /// True when the foreign service argument is intentionally consumed by this call.
+    /// Such a parameter must be a mutable reference to a registered service.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub consuming: bool,
 }
 
 impl Argument {
     pub fn new(name: impl AsRef<str>, ty: TypeId) -> Self {
-        Self { name: name.as_ref().to_string(), ty }
+        Self { name: name.as_ref().to_string(), ty, consuming: false }
+    }
+
+    /// Marks this service parameter as consumed by an FFI call. The generated bindings
+    /// invalidate the managed owner after invocation, even when the native call fails.
+    #[must_use]
+    pub fn consuming(mut self) -> Self {
+        self.consuming = true;
+        self
     }
 }
 

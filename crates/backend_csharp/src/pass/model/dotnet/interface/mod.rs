@@ -99,7 +99,7 @@ pub(super) fn resolve_method_info(args: &[Argument], rval: TypeId, types: &Types
     // Append a CancellationToken parameter for async methods so that output
     // passes render it naturally via `format_args()` without special-casing.
     if is_async {
-        arguments.push(Argument { name: "ct".to_string(), ty: crate::lang::types::csharp::CANCELLATION_TOKEN });
+        arguments.push(Argument { name: "ct".to_string(), ty: crate::lang::types::csharp::CANCELLATION_TOKEN, consuming: false });
     }
 
     (Signature { arguments, rval: effective_rval }, resolved_rval_id, is_async, result_kind)
