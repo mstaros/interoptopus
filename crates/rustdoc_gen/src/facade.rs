@@ -524,6 +524,7 @@ impl Emitter<'_> {
             tuples,
         })))
     }
+    #[allow(clippy::too_many_lines)]
     fn member(&self, function: &Function) -> Result<Planned, String> {
         let function = &self.context.classifier.transparent(function);
         self.reset();
@@ -1499,6 +1500,7 @@ impl Emitter<'_> {
     }
 
     /// The whole module.
+    #[allow(clippy::too_many_lines)]
     fn module(&self, members: &[&Member]) -> Result<String, (String, String)> {
         let service: Vec<&&Member> = members.iter().filter(|member| member.place == Place::Service).collect();
         let mut owned: BTreeMap<String, (String, Vec<&&Member>)> = BTreeMap::new();
