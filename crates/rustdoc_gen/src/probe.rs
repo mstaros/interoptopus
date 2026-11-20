@@ -3,6 +3,7 @@
 //! crate and selected dependencies. They never accept a mapping automatically.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write;
 use std::fs;
 use std::path::Component;
 use std::process::{Command, Output};
@@ -18,6 +19,7 @@ const MAX_PROBES: usize = 12;
 const PROBE_NAME: &str = "interoptopus_rustdoc_probe";
 
 /// Compiles selected proposal constraints under Cargo's resolved package features.
+#[allow(clippy::too_many_lines)]
 /// Unavailable paths, unsupported conversion recipes, and infrastructure failures
 /// produce inconclusive results rather than false trait-rejection claims.
 pub fn validate(
@@ -152,7 +154,7 @@ fn probe_manifest(root: &ProbePackage, dependencies: &[&ProbePackage]) -> String
         dependency_spec(root),
     );
     for package in dependencies {
-        out.push_str(&format!("{} = {}\n", package.lib_name, dependency_spec(package)));
+        let _ = writeln!(out, "{} = {}", package.lib_name, dependency_spec(package));
     }
     out
 }
@@ -177,13 +179,13 @@ fn constraints(proposal: &Proposal, ty: &str) -> Result<String, &'static str> {
                 if !proposal.evidence.iter().any(|evidence| evidence == "Display") {
                     return Err("string output has no documented Display conversion");
                 }
-                source.push_str(&format!("fn check_out(value: &{ty}) {{ let _: String = format!(\"{{value}}\"); }}\n"));
+                let _ = writeln!(source, "fn check_out(value: &{ty}) {{ let _: String = format!(\"{{value}}\"); }}");
             }
             if proposal.directions.iter().any(|direction| direction == "in") {
                 if proposal.evidence.iter().any(|evidence| evidence == "FromStr") {
-                    source.push_str(&format!("fn check_in(value: &str) {{ let _: {ty} = <{ty} as std::str::FromStr>::from_str(value).ok().unwrap(); }}\n"));
+                    let _ = writeln!(source, "fn check_in(value: &str) {{ let _: {ty} = <{ty} as std::str::FromStr>::from_str(value).ok().unwrap(); }}");
                 } else if proposal.evidence.iter().any(|evidence| evidence == "TryFrom<&str>") {
-                    source.push_str(&format!("fn check_in(value: &str) {{ let _: {ty} = <{ty} as std::convert::TryFrom<&str>>::try_from(value).ok().unwrap(); }}\n"));
+                    let _ = writeln!(source, "fn check_in(value: &str) {{ let _: {ty} = <{ty} as std::convert::TryFrom<&str>>::try_from(value).ok().unwrap(); }}");
                 } else {
                     return Err("string input has no documented parser recipe");
                 }
@@ -195,9 +197,9 @@ fn constraints(proposal: &Proposal, ty: &str) -> Result<String, &'static str> {
             let mut source = String::new();
             if proposal.directions.iter().any(|direction| direction == "in") {
                 if proposal.evidence.iter().any(|evidence| evidence == "From<&[u8]>") {
-                    source.push_str(&format!("fn check_in(value: &[u8]) {{ let _: {ty} = <{ty} as std::convert::From<&[u8]>>::from(value); }}\n"));
+                    let _ = writeln!(source, "fn check_in(value: &[u8]) {{ let _: {ty} = <{ty} as std::convert::From<&[u8]>>::from(value); }}");
                 } else if proposal.evidence.iter().any(|evidence| evidence == "From<Vec<u8>>") {
-                    source.push_str(&format!("fn check_in(value: &[u8]) {{ let _: {ty} = <{ty} as std::convert::From<Vec<u8>>>::from(value.to_vec()); }}\n"));
+                    let _ = writeln!(source, "fn check_in(value: &[u8]) {{ let _: {ty} = <{ty} as std::convert::From<Vec<u8>>>::from(value.to_vec()); }}");
                 } else {
                     return Err("byte input has no documented conversion recipe");
                 }
@@ -208,9 +210,9 @@ fn constraints(proposal: &Proposal, ty: &str) -> Result<String, &'static str> {
                     if target != "Deref<Target = [u8]>" && target != "Deref<Target = alloc::vec::Vec<u8>>" {
                         return Err("byte output dereferences to a type needing a separate conversion proof");
                     }
-                    source.push_str(&format!("fn check_out(value: &{ty}) {{ let _: &[u8] = std::ops::Deref::deref(value); }}\n"));
+                    let _ = writeln!(source, "fn check_out(value: &{ty}) {{ let _: &[u8] = std::ops::Deref::deref(value); }}");
                 } else if proposal.evidence.iter().any(|evidence| evidence == "AsRef<[u8]>") {
-                    source.push_str(&format!("fn check_out(value: &{ty}) {{ let _: &[u8] = std::convert::AsRef::<[u8]>::as_ref(value); }}\n"));
+                    let _ = writeln!(source, "fn check_out(value: &{ty}) {{ let _: &[u8] = std::convert::AsRef::<[u8]>::as_ref(value); }}");
                 } else {
                     return Err("byte output has no documented view conversion recipe");
                 }
