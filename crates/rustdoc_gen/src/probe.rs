@@ -18,7 +18,7 @@ const PROBE_NAME: &str = "interoptopus_rustdoc_probe";
 
 /// Validates the owned-service candidates without changing the target workspace.
 /// Cargo dependencies and their resolved feature set come from extraction metadata.
-pub(crate) fn validate(proposals: &mut [Proposal], request: &ExtractRequest, documented_lib: &str, documented_version: Option<&str>) -> Result<(), EngineError> {
+pub fn validate(proposals: &mut [Proposal], request: &ExtractRequest, documented_lib: &str, documented_version: Option<&str>) -> Result<(), EngineError> {
     if !proposals.iter().any(|proposal| proposal.mapping == "owned") { return Ok(()); }
     if !request.workspace_manifest.is_absolute() || !request.cache_dir.is_absolute() {
         return Err(EngineError::new(ErrorCode::InvalidRequest, "probe workspace_manifest and cache_dir must be absolute paths"));
@@ -37,7 +37,7 @@ pub(crate) fn validate(proposals: &mut [Proposal], request: &ExtractRequest, doc
         return Err(EngineError::new(ErrorCode::InvalidRequest, "probe cache_dir must remain outside the target workspace"));
     }
     if let Err(error) = fs::create_dir_all(&request.cache_dir) {
-        inconclusive(proposals, format!("cannot create probe cache: {error}"));
+        inconclusive(proposals, &format!("cannot create probe cache: {error}"));
         return Ok(());
     }
     let cache = fs::canonicalize(&request.cache_dir).map_err(|err| EngineError::new(ErrorCode::Io, format!("probe cache: {err}")))?;
@@ -47,18 +47,18 @@ pub(crate) fn validate(proposals: &mut [Proposal], request: &ExtractRequest, doc
     let package = match cargo_doc::probe_package(request) {
         Ok(package) => package,
         Err(error) => {
-            inconclusive(proposals, format!("cargo metadata unavailable ({:?})", error.code));
+            inconclusive(proposals, &format!("cargo metadata unavailable ({:?})", error.code));
             return Ok(());
         }
     };
     if package.lib_name != documented_lib || documented_version.is_some_and(|version| version != package.version) {
-        inconclusive(proposals, "probe root library or version differs from the documented crate".to_owned());
+        inconclusive(proposals, "probe root library or version differs from the documented crate");
         return Ok(());
     }
     let temp = match tempfile::Builder::new().prefix("rustdoc-probe-").tempdir_in(&cache) {
         Ok(dir) => dir,
         Err(error) => {
-            inconclusive(proposals, format!("cannot stage probe: {error}"));
+            inconclusive(proposals, &format!("cannot stage probe: {error}"));
             return Ok(());
         }
     };
@@ -142,9 +142,9 @@ fn compiler_failure(output: &Output) -> Option<ProbeResult> {
         })
 }
 
-fn inconclusive(proposals: &mut [Proposal], message: String) {
+fn inconclusive(proposals: &mut [Proposal], message: &str) {
     for proposal in proposals.iter_mut().filter(|proposal| proposal.mapping == "owned") {
-        proposal.probe = Some(ProbeResult::Inconclusive { message: message.clone() });
+        proposal.probe = Some(ProbeResult::Inconclusive { message: message.to_owned() });
     }
 }
 

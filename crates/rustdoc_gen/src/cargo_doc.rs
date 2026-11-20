@@ -85,7 +85,7 @@ pub fn extract(request: &ExtractRequest) -> Result<ExtractResult, EngineError> {
 /// The exact root package and resolved feature set used by the extraction workspace.
 /// A proposal probe uses this rather than guessing Cargo features from rustdoc.
 #[derive(Debug)]
-pub(crate) struct ProbePackage {
+pub struct ProbePackage {
     pub name: String,
     pub lib_name: String,
     pub version: String,
@@ -95,7 +95,7 @@ pub(crate) struct ProbePackage {
 
 /// Resolve the package that the documented workspace selected for the root crate.
 /// This uses the same Cargo metadata and feature rules as extraction.
-pub(crate) fn probe_package(request: &ExtractRequest) -> Result<ProbePackage, EngineError> {
+pub fn probe_package(request: &ExtractRequest) -> Result<ProbePackage, EngineError> {
     let metadata = cargo_metadata(request)?;
     let selection = select_crates(&metadata, &request.root_crate, &request.crate_prefix)?;
     check_features(request, &selection)?;
