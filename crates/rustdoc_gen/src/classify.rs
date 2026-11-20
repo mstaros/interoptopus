@@ -28,6 +28,8 @@ pub enum Mapping {
     Path,
     /// The runtime handle, held by the hand-written runtime.
     Handle,
+    /// A persistent owned Rust value exposed as an independent opaque FFI service.
+    Owned,
     /// A type the runtime converts with the two functions the mapping names.
     Custom(Custom),
     /// A type that crosses as its key and is rebuilt from a handle on every call.
@@ -39,7 +41,7 @@ impl Mapping {
     /// as a handle.
     #[must_use]
     pub const fn is_data(&self) -> bool {
-        !matches!(self, Self::Handle | Self::Keyed(_))
+        !matches!(self, Self::Handle | Self::Owned | Self::Keyed(_))
     }
 }
 
@@ -808,6 +810,9 @@ impl<'a> Classifier<'a> {
     /// The first malformed entry, with the reason.
     pub fn validate(&self) -> Result<(), String> {
         for (path, mapping) in &self.types {
+            if mapping == &Mapping::Owned && self.implementations.has_lifetime(path) {
+                return Err(format!("type map entry {path}: owned services cannot borrow an external lifetime"));
+            }
             let Mapping::Keyed(keyed) = mapping else { continue };
             let keyless = keyed.key.is_none();
             let problem = if keyless && (!keyed.rebuild.contains(HANDLE_PLACEHOLDER) || keyed.rebuild.contains(KEY_PLACEHOLDER)) {
@@ -983,6 +988,13 @@ impl<'a> Classifier<'a> {
             (Receiver::Value | Receiver::Other(_), Some(Mapping::Handle)) => {
                 Err(Reason::new(Category::Receiver, "takes the runtime handle by value or wrapped"))
             }
+            (Receiver::Shared | Receiver::Exclusive, Some(Mapping::Owned)) => Ok(()),
+            (Receiver::Value, Some(Mapping::Owned)) if function.output.as_ref().is_some_and(|output| {
+                function.owner.as_deref().is_some_and(|owner| self.returns_type(output, owner))
+            }) => Ok(()),
+            (Receiver::Value | Receiver::Other(_), Some(Mapping::Owned)) => {
+                Err(Reason::new(Category::Receiver, "owned service methods consuming self must return Self"))
+            }
             (Receiver::Shared | Receiver::Value, Some(Mapping::Keyed(_))) => Ok(()),
             (Receiver::Exclusive, Some(Mapping::Keyed(_))) => {
                 Err(Reason::new(Category::MutHandle, "&mut self on a keyed handle loses its changes"))
@@ -1039,9 +1051,10 @@ impl<'a> Classifier<'a> {
             ("core::result::Result", _) => Err(Reason::new(Category::Unsupported, "Result in a parameter")),
             ("alloc::borrow::Cow", [inner]) => self.borrowed(inner, function, position),
             _ => match self.types.get(&canonical) {
-                Some(Mapping::Handle) if position == Position::Input => {
+                Some(Mapping::Handle | Mapping::Owned) if position == Position::Input => {
                     Err(Reason::new(Category::Receiver, format!("takes the runtime handle `{canonical}` by value")))
                 }
+                Some(Mapping::Owned) => Err(self.unmapped(&canonical, &self.renderer.ty(&Type::ResolvedPath(path.clone())))),
                 Some(_) => Ok(()),
                 None => self
                     .mirrored(&canonical, function, position)
@@ -1059,7 +1072,7 @@ impl<'a> Classifier<'a> {
             // A slice parameter crosses as a slice of its items.
             Type::Slice(element) if position == Position::Input => self.value(element, function, position),
             Type::ResolvedPath(path) if self.types.contains_key(&self.renderer.path(path)) => match self.types.get(&self.renderer.path(path)) {
-                Some(Mapping::Handle) if position == Position::Input => {
+                Some(Mapping::Handle | Mapping::Owned) if position == Position::Input => {
                     Err(Reason::new(Category::Receiver, "takes the runtime handle as a parameter"))
                 }
                 _ => Ok(()),
@@ -1803,6 +1816,14 @@ mod tests {
         assert_eq!(on_commit(Receiver::Shared, Some(Type::Generic("Self".to_owned()))), None);
     }
 
+    #[test]
+    fn owned_services_reject_external_lifetimes() {
+        let renderer = renderer();
+        let implementations = Implementations::default().with_facts([], &["demo::Commit"]);
+        let types = BTreeMap::from([("demo::Commit".to_owned(), Mapping::Owned)]);
+        let error = Classifier::new(&renderer, &types, &[], &implementations).validate().unwrap_err();
+        assert!(error.contains("cannot borrow an external lifetime"), "{error}");
+    }
     #[test]
     fn parameters_borrowing_the_handle_wait_for_the_emitter() {
         let repo = shared(resolved(14, Vec::new()));

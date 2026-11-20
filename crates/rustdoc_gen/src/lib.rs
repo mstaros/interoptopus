@@ -955,6 +955,33 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
 }
 "#;
 
+    const OWNED_DEMO: &str = r#"
+pub mod builder {
+    #[derive(Default)]
+    pub struct Options {
+        value: bool,
+    }
+
+    impl Options {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn toggle(mut self, value: bool) -> Self {
+            self.value = value;
+            self
+        }
+
+        pub fn value(&self) -> bool {
+            self.value
+        }
+
+        pub fn reset(&mut self) {
+            self.value = false;
+        }
+    }
+}
+"#;
     #[test]
     #[ignore = "runs cargo doc with the pinned nightly toolchain and builds the generated facade"]
     fn generate_emits_a_facade_that_builds_and_registers() {
@@ -970,7 +997,7 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
         let files = [
             ("Cargo.toml", "[workspace]\nmembers = [\"demo\", \"facade\"]\nresolver = \"3\"\n".to_owned()),
             ("demo/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned()),
-            ("demo/src/lib.rs", DEMO.to_owned()),
+            ("demo/src/lib.rs", format!("{DEMO}\n{OWNED_DEMO}")),
             ("facade/Cargo.toml", facade_manifest),
             ("facade/src/lib.rs", FACADE_LIB.to_owned()),
             ("facade/src/runtime.rs", FACADE_RUNTIME.to_owned()),
@@ -1002,7 +1029,7 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}}, "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::builder::Options": "owned"}, "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new() };
@@ -1038,10 +1065,13 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (32, 4),
+            (36, 4),
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        assert!(source.contains("pub struct BuilderOptions { inner: Option<demo::builder::Options> }"), "an owned value has a persistent service: {source}");
+        assert!(source.contains("self.inner = Some(previous.toggle(value_))"), "a consuming builder updates the owned value: {source}");
+        assert!(source.contains(".register(service!(BuilderOptions))"), "the additional service is registered: {source}");
         assert!(source.contains("pub enum ModeMode {") && source.contains("pub enum Event {"), "mirrors of a fieldless and a data enum: {source}");
         assert!(source.contains("pub struct StatsStats {") && source.contains("fn from_stats_stats("), "a record both ways: {source}");
         assert!(source.contains("pub struct Label {") && !source.contains("fn from_label("), "a borrowed view as a result only: {source}");
@@ -1099,7 +1129,7 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (32, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (36, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };

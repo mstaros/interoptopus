@@ -74,6 +74,13 @@ pub fn propose(functions: &[Function], pending: &HashSet<&str>, context: &Contex
             proposals.entries.push(measure(Mapping::Bytes, directions, evidence));
         }
         if receiver {
+            if !context.implementations.has_lifetime(ty) && has_owned_constructor(ty, functions, context.renderer) {
+                proposals.entries.push(measure(
+                    Mapping::Owned,
+                    Vec::new(),
+                    vec!["associated constructor returns Self".to_owned(), "opaque service retains its Rust value; Send + Sync require build validation".to_owned()],
+                ));
+            }
             proposals.handles.push(measure(keyed_probe(ty, context), Vec::new(), handle_evidence(ty, functions, context)));
         }
     }
@@ -86,6 +93,19 @@ pub fn propose(functions: &[Function], pending: &HashSet<&str>, context: &Contex
     proposals
 }
 
+/// A directly constructible owned type can be proposed without a reconstruction key.
+/// Presence of the constructor is not proof of Send + Sync: only compilation establishes that.
+fn has_owned_constructor(ty: &str, functions: &[Function], renderer: &Renderer) -> bool {
+    functions.iter().any(|function| {
+        function.owner.as_deref() == Some(ty)
+            && function.receiver == Receiver::None
+            && function.output.as_ref().is_some_and(|output| match output {
+                Type::Generic(name) => name == "Self",
+                Type::ResolvedPath(path) => renderer.path(path) == ty,
+                _ => false,
+            })
+    })
+}
 /// The proposal for `ty`, measured by re-classifying the items it blocks with `mapping` applied.
 fn ranked(
     blocked: &[(&Function, Vec<Reason>)],
@@ -101,6 +121,7 @@ fn ranked(
         Mapping::Bytes => "bytes",
         Mapping::Path => "path",
         Mapping::Handle => "handle",
+        Mapping::Owned => "owned",
         Mapping::Custom(_) => "custom",
         Mapping::Keyed(_) => "keyed",
     };
@@ -282,6 +303,25 @@ mod tests {
         assert_eq!(commit.evidence, ["&self methods: 1", "returned by: 1", "borrows a lifetime: needs a key", "Send + Sync"]);
     }
 
+    #[test]
+    fn owned_service_is_proposed_for_a_persistent_builder() {
+        let renderer = Renderer::from_paths([(1, "demo::Options")]);
+        let implementations = Implementations::default();
+        let type_map = BTreeMap::new();
+        let classifier = Classifier::new(&renderer, &type_map, &[], &implementations);
+        let functions = vec![
+            function("demo::Options::new", Some("demo::Options"), Receiver::None, Vec::new(), Some(Type::Generic("Self".to_owned()))),
+            function("demo::Options::enabled", Some("demo::Options"), Receiver::Value, vec![("enabled", Type::Primitive("bool".to_owned()))], Some(Type::Generic("Self".to_owned()))),
+            function("demo::Options::is_enabled", Some("demo::Options"), Receiver::Shared, Vec::new(), Some(Type::Primitive("bool".to_owned()))),
+        ];
+        let public = HashMap::new();
+        let pending: HashSet<&str> = functions.iter().map(|function| function.path.as_str()).collect();
+        let context = Context { renderer: &renderer, classifier: &classifier, implementations: &implementations, public: &public };
+        let proposals = propose(&functions, &pending, &context);
+        let owned = proposals.entries.iter().find(|item| item.mapping == "owned").expect("a constructible persistent service");
+        assert_eq!(owned.ty, "demo::Options");
+        assert_eq!((owned.unblocks, owned.reduces), (3, 3));
+    }
     #[test]
     fn bytes_come_from_conversions_and_deref_targets() {
         let renderer = renderer();

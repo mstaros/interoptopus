@@ -164,6 +164,8 @@ pub struct Facade {
 enum Place {
     /// A constructor or method of the service.
     Service,
+    /// An independent owned opaque object.
+    Owned,
     /// A free function.
     Free,
 }
@@ -171,6 +173,8 @@ enum Place {
 /// One generated member before name clashes are resolved.
 struct Member {
     place: Place,
+    /// The generated service name and its owned Rust type, for owned members.
+    owned_type: Option<(String, String)>,
     name: String,
     /// Lower wins a name clash.
     rank: u8,
@@ -296,7 +300,7 @@ fn settle(emitter: &Emitter<'_>, functions: &[&Function]) -> Result<Settled, (St
     for function in functions {
         match emitter.member(function).map_err(|why| (function.path.clone(), why))? {
             Planned::Member(member) => {
-                let key = (member.place, member.name.clone());
+                let key = (member.place, member.owned_type.as_ref().map_or_else(|| member.name.clone(), |(name, _)| format!("{name}::{}", member.name)));
                 let (winner, loser) = match settled.kept.remove(&key) {
                     None => {
                         settled.kept.insert(key, *member);
@@ -451,9 +455,81 @@ impl Emitter<'_> {
         }
     }
 
+    /// An explicitly selected owned Rust type becomes a separate opaque service.
+    /// Consuming builders returning Self update its owned value in place, without consuming
+    /// the pointer that the managed interop layer still owns.
+    fn owned_member(&self, function: &Function, path: &str) -> Result<Planned, String> {
+        let service_name: String = path.split("::").skip(1).map(pascal).collect();
+        if service_name.is_empty() || service_name == self.service {
+            return Err(format!("owned service for {path} has no distinct name"));
+        }
+        let rust_type = rust_path(path);
+        let returns_self = function.output.as_ref().is_some_and(|output| match output {
+            Type::Generic(name) => name == "Self",
+            Type::ResolvedPath(resolved) => self.context.renderer.path(resolved) == path,
+            _ => false,
+        });
+        let (receiver, constructor, builder) = match &function.receiver {
+            Receiver::None if returns_self => ("", true, false),
+            Receiver::Shared => ("&self", false, false),
+            Receiver::Exclusive => ("&mut self", false, false),
+            Receiver::Value if returns_self => ("&mut self", false, true),
+            Receiver::Value => return Err("an owned service cannot consume its value without returning Self".to_owned()),
+            Receiver::None => return Err("not an owned-service constructor".to_owned()),
+            Receiver::Other(_) => return Err("an owned service has a wrapped receiver".to_owned()),
+        };
+        let mut declarations = Vec::new();
+        let mut setup = Vec::new();
+        let mut arguments = Vec::new();
+        for (index, (name, ty)) in function.params.iter().enumerate() {
+            let name = parameter_name(name, index);
+            let input = self.input(function, ty).map_err(|why| format!("parameter {name}: {why}"))?;
+            if is_keyed(&input.conv) {
+                return Err(format!("parameter {name} is a keyed value, which the owned service cannot rebuild"));
+            }
+            declarations.push(format!("{name}: {}", input.ffi));
+            arguments.push(argument(&name, &input.conv, "self", &mut setup));
+        }
+        let method = raw(&function.name);
+        let call = format!("{}({})", method, arguments.join(", "));
+        let (returns, value) = if constructor {
+            ("Self".to_owned(), format!("Self {{ inner: Some({rust_type}::{call}) }}"))
+        } else if builder {
+            ("()".to_owned(), format!(
+                "{{ let previous = self.inner.take().expect(\"owned Rust object already consumed\"); self.inner = Some(previous.{call}); }}"
+            ))
+        } else {
+            let borrow = if receiver == "&mut self" { "as_mut" } else { "as_ref" };
+            let call = format!("self.inner.{borrow}().expect(\"owned Rust object already consumed\").{call}");
+            let unit = Type::Tuple(Vec::new());
+            *self.current.borrow_mut() = (function.name.clone(), item_path(&function.path).to_owned());
+            self.output(function, function.output.as_ref().unwrap_or(&unit), &call)?
+        };
+        let mut parameters = declarations;
+        if !receiver.is_empty() {
+            parameters.insert(0, receiver.to_owned());
+        }
+        let name = escaped(&function.name);
+        let source = wrapper(Place::Owned, &function.path, &name, &parameters, &returns, &setup, &value);
+        let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
+        Ok(Planned::Member(Box::new(Member {
+            place: Place::Owned,
+            owned_type: Some((service_name, rust_type)),
+            name,
+            rank: 0,
+            path: function.path.clone(),
+            source,
+            mirrors,
+            vectors,
+            tuples,
+        })))
+    }
     fn member(&self, function: &Function) -> Result<Planned, String> {
         let function = &self.context.classifier.transparent(function);
         self.reset();
+        if let Some(path) = [&function.owner, &function.owner_public].into_iter().flatten().find(|path| self.mapping(path) == Some(Mapping::Owned)) {
+            return self.owned_member(function, path);
+        }
         let owner = self.handle_owner(function);
         // Associated functions of a keyed type have no key to rebuild from; they are free functions.
         let keyed_owner = self.keyed_owner(function).filter(|_| function.receiver != Receiver::None);
@@ -557,7 +633,7 @@ impl Emitter<'_> {
         }
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &setup, &value);
         let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
-        Ok(Planned::Member(Box::new(Member { place, name, rank, path: function.path.clone(), source, mirrors, vectors, tuples })))
+        Ok(Planned::Member(Box::new(Member { place, owned_type: None, name, rank, path: function.path.clone(), source, mirrors, vectors, tuples })))
     }
 
     fn input(&self, function: &Function, ty: &Type) -> Result<Input, String> {
@@ -645,7 +721,7 @@ impl Emitter<'_> {
             Mapping::Bytes => Ok(Input::new("ffi::Slice<u8>", if borrowed { Conv::Bytes } else { Conv::BytesOwned })),
             Mapping::Path => Ok(Input::new("ffi::Slice<u8>", Conv::Path { borrowed: false })),
             Mapping::Custom(custom) => Ok(Input::new(carrier_in(custom.ffi), Conv::Custom { function: custom.into_rust, borrowed: false })),
-            Mapping::Handle | Mapping::Keyed(_) => Err(unsupported()),
+            Mapping::Handle | Mapping::Owned | Mapping::Keyed(_) => Err(unsupported()),
         }
     }
 
@@ -738,7 +814,7 @@ impl Emitter<'_> {
             Some(Mapping::Path) => Input::new("ffi::Slice<u8>", Conv::Path { borrowed }),
             Some(Mapping::Custom(custom)) => Input::new(carrier_in(custom.ffi), Conv::Custom { function: custom.into_rust, borrowed }),
             Some(Mapping::Keyed(keyed)) => return self.keyed_input(&keyed, borrowed).map(Some),
-            Some(Mapping::Handle) | None => return Ok(None),
+            Some(Mapping::Handle | Mapping::Owned) | None => return Ok(None),
         }))
     }
 
@@ -771,7 +847,7 @@ impl Emitter<'_> {
                 Some(key_of) => self.key_output(&keyed, &key_of.replace(VALUE_PLACEHOLDER, &format!("({value})"))),
                 None => Err(format!("`{}` is keyless, so there is no key to return", keyed.name)),
             },
-            Some(Mapping::Handle) => Err(self.rendered(ty)),
+            Some(Mapping::Handle | Mapping::Owned) => Err(self.rendered(ty)),
             None => self.mirror_output(canonical, value).unwrap_or_else(|| Err(self.rendered(ty))),
         }
     }
@@ -1425,6 +1501,12 @@ impl Emitter<'_> {
     /// The whole module.
     fn module(&self, members: &[&Member]) -> Result<String, (String, String)> {
         let service: Vec<&&Member> = members.iter().filter(|member| member.place == Place::Service).collect();
+        let mut owned: BTreeMap<String, (String, Vec<&&Member>)> = BTreeMap::new();
+        for member in members {
+            if let Some((name, rust_type)) = &member.owned_type {
+                owned.entry(name.clone()).or_insert_with(|| (rust_type.clone(), Vec::new())).1.push(member);
+            }
+        }
         let free: Vec<&&Member> = members.iter().filter(|member| member.place == Place::Free).collect();
         let mut out = String::new();
         let _ = writeln!(out, "//! {}", self.context.provenance);
@@ -1456,7 +1538,7 @@ impl Emitter<'_> {
         if !free.is_empty() {
             imports.push("function");
         }
-        if !service.is_empty() {
+        if !service.is_empty() || !owned.is_empty() {
             imports.push("service");
         }
         let _ = writeln!(out, "use interoptopus::{{{}}};", imports.join(", "));
@@ -1496,6 +1578,18 @@ impl Emitter<'_> {
             }
             let _ = writeln!(out, "}}");
         }
+        for (name, (rust_type, methods)) in &owned {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "/// An owned opaque Rust value of type `{rust_type}`.");
+            let _ = writeln!(out, "#[ffi(service)]");
+            let _ = writeln!(out, "pub struct {name} {{ inner: Option<{rust_type}> }}");
+            let _ = writeln!(out, "#[ffi]");
+            let _ = writeln!(out, "impl {name} {{");
+            for member in methods {
+                out.push_str(&member.source);
+            }
+            let _ = writeln!(out, "}}");
+        }
         for member in &free {
             let _ = writeln!(out);
             out.push_str(&member.source);
@@ -1509,6 +1603,9 @@ impl Emitter<'_> {
         }
         if !service.is_empty() {
             let _ = writeln!(out, "        .register(service!({}))", self.service);
+        }
+        for name in owned.keys() {
+            let _ = writeln!(out, "        .register(service!({name}))");
         }
         for member in &free {
             let _ = writeln!(out, "        .register(function!({}))", member.name);
@@ -1551,7 +1648,7 @@ fn mirror_field(name: &str) -> String {
 
 /// A wrapper's source: its doc comment, signature and body.
 fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns: &str, setup: &[String], value: &str) -> String {
-    let indent = if place == Place::Service { "    " } else { "" };
+    let indent = if place == Place::Free { "" } else { "    " };
     let mut source = String::new();
     let _ = writeln!(source, "{indent}/// Wraps `{}`.", item_path(path));
     if place == Place::Free {
@@ -1939,6 +2036,48 @@ mod tests {
         emit(&functions, &context).expect("the functions lower")
     }
 
+    #[test]
+    fn owned_builder_is_a_persistent_opaque_service() {
+        let renderer = Renderer::from_paths([(1, "demo::open::Options")]);
+        let types = BTreeMap::from([("demo::open::Options".to_owned(), Mapping::Owned)]);
+        let implementations = Implementations::default();
+        let classifier = Classifier::new(&renderer, &types, &[], &implementations);
+        let isolated = function(
+            "demo::open::Options::isolated", Some("demo::open::Options"),
+            Receiver::None, Vec::new(), Some(Type::Generic("Self".to_owned())),
+        );
+        let toggle = function(
+            "demo::open::Options::bail_if_untrusted", Some("demo::open::Options"),
+            Receiver::Value, vec![("toggle", Type::Primitive("bool".to_owned()))], Some(Type::Generic("Self".to_owned())),
+        );
+        let slots = function(
+            "demo::open::Options::slots", Some("demo::open::Options"),
+            Receiver::Shared, Vec::new(), Some(Type::Primitive("u32".to_owned())),
+        );
+        let reset = function(
+            "demo::open::Options::reset", Some("demo::open::Options"),
+            Receiver::Exclusive, Vec::new(), None,
+        );
+        let consume = function(
+            "demo::open::Options::open", Some("demo::open::Options"),
+            Receiver::Value, Vec::new(), Some(Type::Primitive("u32".to_owned())),
+        );
+        for item in [&isolated, &toggle, &slots, &reset] {
+            assert_eq!(classifier.classify(item).class, Class::Automatic, "{}", item.path);
+        }
+        assert_eq!(classifier.classify(&consume).class, Class::Decision, "consuming the object for another return type is not safe");
+        let ctx = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let source = emit(&[&isolated, &toggle, &slots, &reset], &ctx).unwrap().source;
+        assert!(source.contains("pub struct OpenOptions { inner: Option<demo::open::Options> }"), "{source}");
+        assert!(source.contains("pub fn isolated() -> ffi::Result<Self, runtime::Error>"), "{source}");
+        assert!(source.contains("Self { inner: Some(demo::open::Options::isolated()) }"), "{source}");
+        assert!(source.contains("pub fn bail_if_untrusted(&mut self, toggle: bool) -> ffi::Result<(), runtime::Error>"), "{source}");
+        assert!(source.contains("self.inner = Some(previous.bail_if_untrusted(toggle))"), "{source}");
+        assert!(source.contains("pub fn slots(&self) -> ffi::Result<u32, runtime::Error>"), "{source}");
+        assert!(source.contains("pub fn reset(&mut self) -> ffi::Result<(), runtime::Error>"), "{source}");
+        assert!(source.contains(".register(service!(OpenOptions))"), "{source}");
+        assert_eq!(serde_json::from_str::<Mapping>(r#""owned""#).unwrap(), Mapping::Owned);
+    }
     #[test]
     fn enums_cross_as_mirrors() {
         let mode = function("demo::Repo::mode", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(ty(16)));

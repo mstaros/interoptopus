@@ -206,7 +206,7 @@ One JSON file per target repository.
 The engine knows only std: primitives map directly; `&str`/`String` -> `string`;
 `Path`/`PathBuf` -> `path`; `[u8]`/`Vec<u8>` -> `bytes`; `Option`, `Vec` and `Result` -> their
 interoptopus equivalents; errors go through the runtime's error mapper. Everything else comes
-from the manifest as `string`, `bytes`, `path`, `handle` or `custom`; a custom mapping names its
+from the manifest as `string`, `bytes`, `path`, `handle`, `owned` or `custom`; a custom mapping names its
 FFI type (text, bytes or a `u32`) and two runtime conversion functions. A generic bound `AsRef<T>`, `Into<T>`,
 `Borrow<T>` or `TryInto<T>` is satisfied when `T` is mapped, and a custom trait bound when
 rustdoc shows a mapped type implementing it; `TryInto<&T>` takes `&str` when rustdoc shows `&T`
@@ -217,12 +217,24 @@ of them offers or, for `Clone`, `Copy`, `Send` and `Sync`, that its std carrier 
 holds, and E4's build decides. `analyze` therefore also reads the dependency crates' rustdoc
 JSON, which `extract` already produces.
 
+An explicit `owned` mapping exposes a non-generic Rust value as a separate Interoptopus
+opaque service. Associated functions returning `Self` become constructors; `&self` and
+`&mut self` retain the same value across calls. Infallible consuming builders returning
+`Self` update the service in place, without consuming the pointer still held by C#.
+Other consuming methods, references to that service as parameters, and cross-service
+returns are not handled yet. If an underlying builder panics after taking its value,
+the service remains valid for disposal but its inner value is unavailable for later calls.
+The generated service must satisfy Interoptopus' `Send + Sync` contract.
+`analyze` can propose `owned` for non-lifetime-bearing types with an associated
+constructor returning `Self`, but does not accept the proposal automatically:
+compilation must confirm its thread-safety and representability.
+
 Type aliases are transparent: the engine reads the aliases the documented crates declare,
 generic ones with their arguments or defaults substituted, and knows std's `io::Result<T>`; it
 classifies and lowers the type an alias stands for, in signatures and in mirror fields. A
 type-map entry naming an alias has no effect; name the type it stands for.
 
-`analyze` proposes entries for the types that block pending items: string-like types
+`analyze` proposes entries for the types that block pending items: owned builder types, string-like types
 (`Display` plus `FromStr` or `TryFrom<&str>`) and byte-like types (`From<&[u8]>` or
 `From<Vec<u8>>` in; `AsRef<[u8]>` or a `Deref` to bytes out), each with its evidence and
 directions. Owners blocked as receivers are listed apart as handle candidates, with their
