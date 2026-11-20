@@ -177,6 +177,8 @@ struct Member {
     owned_type: Option<(String, String)>,
     /// Other owned services whose values this member borrows as parameters.
     owned_inputs: BTreeMap<String, String>,
+    /// This member borrows the primary runtime service as a factory source.
+    requires_handle: bool,
     name: String,
     /// Lower wins a name clash.
     rank: u8,
@@ -513,7 +515,41 @@ impl Emitter<'_> {
         let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
         let mut owned_inputs = self.used_owned.take();
         owned_inputs.insert(source_name, rust_path(path));
-        Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs, name, rank: 0, path: function.path.clone(), source, mirrors, vectors, tuples })))
+        Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs, requires_handle: false, name, rank: 0, path: function.path.clone(), source, mirrors, vectors, tuples })))
+    }
+    /// A shared method on a mapped service may manufacture a separate owned object.
+    /// The source service is only borrowed while constructing the detached result.
+    #[allow(clippy::too_many_lines)]
+    fn owned_factory_from_handle(
+        &self, function: &Function, owner: &str, name: String, rust_type: String, fallible: bool,
+    ) -> Result<Planned, String> {
+        let source_name = if function.params.iter().any(|(param, _)| param == "source_") { "source__" } else { "source_" };
+        let mut declarations = vec![format!("{source_name}: &{}", self.service)];
+        let mut setup = Vec::new();
+        let mut consuming = Vec::new();
+        let mut arguments = Vec::new();
+        for (index, (param, ty)) in function.params.iter().enumerate() {
+            let param = parameter_name(param, index);
+            let input = self.input(function, ty).map_err(|why| format!("parameter {param}: {why}"))?;
+            if is_keyed(&input.conv) {
+                return Err(format!("parameter {param} requires keyed reconstruction in a factory"));
+            }
+            if matches!(&input.conv, Conv::OwnedMove) { consuming.push(param.clone()); }
+            declarations.push(format!("{param}: {}", input.ffi));
+            arguments.push(argument(&param, &input.conv, source_name, &mut setup));
+        }
+        let accessor = snake(last_segment(owner));
+        let call = format!("{source_name}.inner.{accessor}().{}({})", raw(&function.name), arguments.join(", "));
+        let value = if fallible { format!("{call}.map_err(runtime::error)?") } else { call };
+        let output = format!("Self {{ inner: Some({value}) }}");
+        let method_name = escaped(&format!("{}_{}", snake(last_segment(owner)), function.name));
+        let source = wrapper(Place::Owned, &function.path, &method_name, &declarations, "Self", &consuming, &setup, &output);
+        let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
+        Ok(Planned::Member(Box::new(Member {
+            place: Place::Owned, owned_type: Some((name, rust_type)), owned_inputs: self.used_owned.take(),
+            requires_handle: true, name: method_name, rank: 0, path: function.path.clone(),
+            source, mirrors, vectors, tuples,
+        })))
     }
     /// An explicitly selected owned Rust type becomes a separate opaque service.
     /// Consuming builders returning Self update its owned value in place, without consuming
@@ -590,6 +626,7 @@ impl Emitter<'_> {
             place: Place::Owned,
             owned_type: Some((service_name, rust_type)),
             owned_inputs: self.used_owned.take(),
+            requires_handle: false,
             name,
             rank: 0,
             path: function.path.clone(),
@@ -607,6 +644,12 @@ impl Emitter<'_> {
             return self.owned_member(function, path);
         }
         let owner = self.handle_owner(function);
+        if function.receiver == Receiver::Shared
+            && let Some(owner) = owner
+            && let Some((name, rust_type, fallible)) = function.output.as_ref().and_then(|output| self.owned_result(output))
+        {
+            return self.owned_factory_from_handle(function, owner, name, rust_type, fallible);
+        }
         // Associated functions of a keyed type have no key to rebuild from; they are free functions.
         let keyed_owner = self.keyed_owner(function).filter(|_| function.receiver != Receiver::None);
         let rank = match (owner, &keyed_owner) {
@@ -720,7 +763,7 @@ impl Emitter<'_> {
         }
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value);
         let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
-        Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), name, rank, path: function.path.clone(), source, mirrors, vectors, tuples })))
+        Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle: false, name, rank, path: function.path.clone(), source, mirrors, vectors, tuples })))
     }
 
     fn input(&self, function: &Function, ty: &Type) -> Result<Input, String> {
@@ -1598,6 +1641,7 @@ impl Emitter<'_> {
     #[allow(clippy::too_many_lines)]
     fn module(&self, members: &[&Member]) -> Result<String, (String, String)> {
         let service: Vec<&&Member> = members.iter().filter(|member| member.place == Place::Service).collect();
+        let needs_handle = !service.is_empty() || members.iter().any(|member| member.requires_handle);
         let mut owned: BTreeMap<String, (String, Vec<&&Member>)> = BTreeMap::new();
         for member in members {
             for (name, rust_type) in &member.owned_inputs {
@@ -1660,7 +1704,7 @@ impl Emitter<'_> {
         for (_, definition) in &tuples {
             out.push_str(definition);
         }
-        if !service.is_empty() {
+        if needs_handle {
             let _ = writeln!(out);
             let _ = writeln!(out, "/// The runtime handle.");
             let _ = writeln!(out, "#[ffi(service)]");
@@ -1701,7 +1745,7 @@ impl Emitter<'_> {
         for element in &vectors {
             let _ = writeln!(out, "        .register(builtins_vec!({element}))");
         }
-        if !service.is_empty() {
+        if needs_handle {
             let _ = writeln!(out, "        .register(service!({}))", self.service);
         }
         for name in owned.keys() {
@@ -2144,6 +2188,25 @@ mod tests {
         emit(&functions, &context).expect("the functions lower")
     }
 
+    #[test]
+    fn factory_only_selection_registers_its_source_and_owned_service() {
+        let renderer = Renderer::from_paths([(1, "demo::Repo"), (2, "demo::produced::Settings")]);
+        let mappings = BTreeMap::from([
+            ("demo::Repo".to_owned(), Mapping::Handle),
+            ("demo::produced::Settings".to_owned(), Mapping::Owned),
+        ]);
+        let implementations = Implementations::default();
+        let classifier = Classifier::new(&renderer, &mappings, &[], &implementations);
+        let factory = function("demo::Repo::settings", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(resolved(2, Vec::new())));
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        assert_eq!(classifier.classify(&factory).class, Class::Automatic);
+        let source = emit(&[&factory], &context).unwrap().source;
+        assert!(source.contains("pub struct Repo {"), "{source}");
+        assert!(source.contains("pub struct ProducedSettings { inner: Option<demo::produced::Settings> }"), "{source}");
+        assert!(source.contains("pub fn repo_settings(source_: &Repo) -> ffi::Result<Self, runtime::Error>"), "{source}");
+        assert!(source.contains(".register(service!(Repo))"), "{source}");
+        assert!(source.contains(".register(service!(ProducedSettings))"), "{source}");
+    }
     #[test]
     fn borrowed_owned_values_cross_as_typed_service_parameters() {
         let renderer = Renderer::from_paths([(1, "demo::Options"), (2, "demo::Repo")]);

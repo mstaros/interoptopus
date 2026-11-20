@@ -74,12 +74,17 @@ pub fn propose(functions: &[Function], pending: &HashSet<&str>, context: &Contex
             proposals.entries.push(measure(Mapping::Bytes, directions, evidence));
         }
         if receiver {
-            if !context.implementations.has_lifetime(ty) && has_owned_constructor(ty, functions, context.renderer) {
-                proposals.entries.push(measure(
-                    Mapping::Owned,
-                    Vec::new(),
-                    vec!["associated constructor returns Self".to_owned(), "opaque service retains its Rust value; Send + Sync require build validation".to_owned()],
-                ));
+            if !context.implementations.has_lifetime(ty) {
+                let factories = owned_factories(ty, functions, context);
+                if !factories.is_empty() {
+                    let evidence = factories
+                        .into_iter()
+                        .take(5)
+                        .map(|path| format!("factory: {path}"))
+                        .chain(std::iter::once("opaque service retains its Rust value; Send + Sync require build validation".to_owned()))
+                        .collect();
+                    proposals.entries.push(measure(Mapping::Owned, Vec::new(), evidence));
+                }
             }
             proposals.handles.push(measure(keyed_probe(ty, context), Vec::new(), handle_evidence(ty, functions, context)));
         }
@@ -93,18 +98,39 @@ pub fn propose(functions: &[Function], pending: &HashSet<&str>, context: &Contex
     proposals
 }
 
-/// A directly constructible owned type can be proposed without a reconstruction key.
-/// Presence of the constructor is not proof of Send + Sync: only compilation establishes that.
-fn has_owned_constructor(ty: &str, functions: &[Function], renderer: &Renderer) -> bool {
-    functions.iter().any(|function| {
-        function.owner.as_deref() == Some(ty)
-            && function.receiver == Receiver::None
-            && function.output.as_ref().is_some_and(|output| match output {
-                Type::Generic(name) => name == "Self",
-                Type::ResolvedPath(path) => renderer.path(path) == ty,
-                _ => false,
-            })
-    })
+/// Public functions that can create a detached, owned value without inventing a
+/// reconstruction expression. A mapped service's shared receiver is safe: it supplies
+/// a borrow for the factory call, while the return value owns its state independently.
+/// These are candidates, not proofs of Send + Sync or valid generic substitutions.
+fn owned_factories(ty: &str, functions: &[Function], context: &Context<'_>) -> Vec<String> {
+    let renderer = context.renderer;
+    let mut factories: Vec<String> = functions
+        .iter()
+        .filter(|function| !function.is_async && !function.is_unsafe)
+        .filter(|function| match function.receiver {
+            Receiver::None => function.owner.as_deref().is_none_or(|owner| {
+                owner == ty || context.classifier.mapping(owner) != Some(Mapping::Owned)
+            }),
+            Receiver::Shared => function.owner.as_deref().is_some_and(|owner| context.classifier.mapping(owner) == Some(Mapping::Handle)),
+            _ => false,
+        })
+        .filter(|function| function.output.as_ref().is_some_and(|output| match output {
+            Type::Generic(name) if name == "Self" => function.owner.as_deref() == Some(ty),
+            _ => returns_owned(output, ty, renderer),
+        }))
+        .map(|function| function.path.clone())
+        .collect();
+    factories.sort();
+    factories.dedup();
+    factories
+}
+
+/// Only a direct owned result, or Result<T, E> thereof, can be a service factory.
+/// Option<T>, borrowed T and other wrappers do not imply a constructible service.
+fn returns_owned(output: &Type, ty: &str, renderer: &Renderer) -> bool {
+    let Type::ResolvedPath(path) = output else { return false };
+    let canonical = renderer.path(path);
+    canonical == ty || (canonical == "core::result::Result" && type_args(path).first().is_some_and(|inner| returns_owned(inner, ty, renderer)))
 }
 /// The proposal for `ty`, measured by re-classifying the items it blocks with `mapping` applied.
 fn ranked(
@@ -321,6 +347,35 @@ mod tests {
         let owned = proposals.entries.iter().find(|item| item.mapping == "owned").expect("a constructible persistent service");
         assert_eq!(owned.ty, "demo::Options");
         assert_eq!((owned.unblocks, owned.reduces), (3, 3));
+    }
+    #[test]
+    fn owned_service_is_proposed_from_another_services_factory() {
+        let renderer = Renderer::from_paths([
+            (1, "demo::Repo"), (2, "demo::produced::Settings"),
+            (3, "core::result::Result"), (4, "demo::Error"),
+        ]);
+        let type_map = BTreeMap::from([("demo::Repo".to_owned(), Mapping::Handle)]);
+        let implementations = Implementations::default();
+        let classifier = Classifier::new(&renderer, &type_map, &[], &implementations);
+        let output = resolved(3, vec![
+            rustdoc_types::GenericArg::Type(resolved(2, Vec::new())),
+            rustdoc_types::GenericArg::Type(resolved(4, Vec::new())),
+        ]);
+        let functions = vec![
+            function("demo::Repo::make_settings", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(output)),
+            function("demo::produced::Settings::enable", Some("demo::produced::Settings"), Receiver::Value,
+                vec![("enable", Type::Primitive("bool".to_owned()))], Some(Type::Generic("Self".to_owned()))),
+            function("demo::produced::Settings::active", Some("demo::produced::Settings"), Receiver::Shared,
+                Vec::new(), Some(Type::Primitive("bool".to_owned()))),
+        ];
+        let public = HashMap::new();
+        let pending: HashSet<&str> = functions.iter().map(|function| function.path.as_str()).collect();
+        let context = Context { renderer: &renderer, classifier: &classifier, implementations: &implementations, public: &public };
+        let proposals = propose(&functions, &pending, &context);
+        let candidate = proposals.entries.iter().find(|candidate| candidate.ty == "demo::produced::Settings" && candidate.mapping == "owned")
+            .expect("a shared method of a mapped service constructs the owned type");
+        assert_eq!((candidate.unblocks, candidate.reduces), (3, 3));
+        assert!(candidate.evidence.iter().any(|evidence| evidence == "factory: demo::Repo::make_settings"));
     }
     #[test]
     fn bytes_come_from_conversions_and_deref_targets() {

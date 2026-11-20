@@ -1010,6 +1010,24 @@ pub fn make_options() -> builder::Options {
 pub fn consume_options(options: builder::Options) -> std::io::Result<Repo> {
     options.into_repo()
 }
+
+pub mod produced {
+    /// A persistent object without any public associated constructor or Default impl.
+    pub struct Settings { active: bool }
+
+    impl Settings {
+        pub(crate) fn from_repo() -> Self { Self { active: false } }
+
+        pub fn enable(mut self, active: bool) -> Self { self.active = active; self }
+        pub fn active(&self) -> bool { self.active }
+    }
+}
+
+impl Repo {
+    pub fn settings(&self) -> std::io::Result<produced::Settings> {
+        Ok(produced::Settings::from_repo())
+    }
+}
 "#;
     #[test]
     #[ignore = "runs cargo doc with the pinned nightly toolchain and builds the generated facade"]
@@ -1058,7 +1076,7 @@ pub fn consume_options(options: builder::Options) -> std::io::Result<Repo> {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::builder::Options": "owned"}, "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::builder::Options": "owned", "demo::produced::Settings": "owned"}, "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new() };
@@ -1094,11 +1112,15 @@ pub fn consume_options(options: builder::Options) -> std::io::Result<Repo> {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (42, 4),
+            (45, 4),
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
         assert!(source.contains("pub struct BuilderOptions { inner: Option<demo::builder::Options> }"), "an owned value has a persistent service: {source}");
+        assert!(source.contains("pub struct ProducedSettings { inner: Option<demo::produced::Settings> }"), "owned type with no public constructor: {source}");
+        assert!(source.contains("pub fn repo_settings(source_: &Repo) -> ffi::Result<Self, runtime::Error>"), "a factory borrows the parent runtime service: {source}");
+        assert!(source.contains("source_.inner.repo().settings().map_err(runtime::error)?"), "factory returns the detached Rust object: {source}");
+        assert!(source.contains(".register(service!(ProducedSettings))"), "owned factory output service is registered: {source}");
         assert!(source.contains("self.inner = Some(previous.toggle(value_))"), "a consuming builder updates the owned value: {source}");
         assert!(source.contains(".register(service!(BuilderOptions))"), "the additional service is registered: {source}");
         assert!(source.contains("pub fn demo_options_enabled(options: &BuilderOptions)"), "a free function borrows the generated service: {source}");
@@ -1166,7 +1188,7 @@ pub fn consume_options(options: builder::Options) -> std::io::Result<Repo> {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (42, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (45, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1226,6 +1248,16 @@ mod tests {
         let ffi::Ok(_repo) = crate::generated::Repo::builder_options_into_repo(&mut third) else { panic!("consuming source method"); };
     }
 
+    #[test]
+    fn owned_factory_from_another_service_keeps_its_state() {
+        use crate::generated::{ProducedSettings, Repo};
+        use interoptopus::ffi;
+        let ffi::Ok(repo) = Repo::open(ffi::Slice::from_slice(b".")) else { panic!("repo constructor"); };
+        let ffi::Ok(mut options) = ProducedSettings::repo_settings(&repo) else { panic!("owned result from a service"); };
+        let ffi::Ok(false) = options.active() else { panic!("factory starts inactive"); };
+        let ffi::Ok(()) = options.enable(true) else { panic!("builder changes persisted state"); };
+        let ffi::Ok(true) = options.active() else { panic!("state survived the factory borrow"); };
+    }
     #[test]
     fn csharp_bindings_generate() -> Result<(), Box<dyn std::error::Error>> {
         use interoptopus::{builtins_string, builtins_vec, ffi};

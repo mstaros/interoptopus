@@ -245,15 +245,24 @@ results still remain decisions rather than escaping with invalid lifetimes. An `
 returning `&mut Self` on an owned service becomes a mutable void method; changes persist
 while the fluent reference is discarded.
 `analyze` can propose `owned` for non-lifetime-bearing types with an associated
-constructor returning `Self`, but does not accept the proposal automatically:
-compilation must confirm its thread-safety and representability.
+constructor returning `Self`, a free or associated function returning the type,
+or a shared method of an already mapped runtime service returning an owned `T` or
+`Result<T, E>`. The emitter makes such shared methods static constructors on
+the returned owned service, taking a typed `&RuntimeService` parameter while the
+source is borrowed for the call. The target type needs no public constructor or
+`Default` implementation; this behavior comes from its Rust return type, not a
+library-specific name. Proposal evidence lists the discovered factory paths.
+`Option<T>`, borrowed results, unknown service receivers, and exclusive source
+methods are not treated as owned factories. Proposals remain opt-in:
+compilation must confirm `Send + Sync`, conversion availability, and that the
+source and produced values can be represented.
 
 Type aliases are transparent: the engine reads the aliases the documented crates declare,
 generic ones with their arguments or defaults substituted, and knows std's `io::Result<T>`; it
 classifies and lowers the type an alias stands for, in signatures and in mirror fields. A
 type-map entry naming an alias has no effect; name the type it stands for.
 
-`analyze` proposes entries for the types that block pending items: owned builder types, string-like types
+`analyze` proposes entries for the types that block pending items: owned builder or factory-produced types, string-like types
 (`Display` plus `FromStr` or `TryFrom<&str>`) and byte-like types (`From<&[u8]>` or
 `From<Vec<u8>>` in; `AsRef<[u8]>` or a `Deref` to bytes out), each with its evidence and
 directions. Owners blocked as receivers are listed apart as handle candidates, with their
