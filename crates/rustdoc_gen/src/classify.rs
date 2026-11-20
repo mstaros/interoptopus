@@ -1060,6 +1060,8 @@ impl<'a> Classifier<'a> {
             ("core::result::Result", [ok, _]) if position == Position::Output => self.value(ok, function, position),
             ("core::result::Result", _) => Err(Reason::new(Category::Unsupported, "Result in a parameter")),
             ("alloc::borrow::Cow", [inner]) => self.borrowed(inner, function, position),
+            // Preserve native OsStr encoding exactly. No reconstruction from foreign bytes is inferred.
+            ("std::ffi::os_str::OsString", []) if position == Position::Output && !self.types.contains_key(&canonical) => Ok(()),
             _ => match self.types.get(&canonical) {
                 Some(Mapping::Handle) if position == Position::Input => {
                     Err(Reason::new(Category::Receiver, format!("takes the runtime handle `{canonical}` by value")))
@@ -1082,6 +1084,7 @@ impl<'a> Classifier<'a> {
             Type::Slice(element) if is_byte(element) => Ok(()),
             // A slice parameter crosses as a slice of its items.
             Type::Slice(element) if position == Position::Input => self.value(element, function, position),
+            Type::ResolvedPath(path) if position == Position::Output && self.renderer.path(path) == "std::ffi::os_str::OsString" && !self.types.contains_key(&self.renderer.path(path)) => Ok(()),
             Type::ResolvedPath(path) if self.types.contains_key(&self.renderer.path(path)) => match self.types.get(&self.renderer.path(path)) {
                 Some(Mapping::Handle) if position == Position::Input => {
                     Err(Reason::new(Category::Receiver, "takes the runtime handle as a parameter"))

@@ -217,6 +217,19 @@ of them offers or, for `Clone`, `Copy`, `Send` and `Sync`, that its std carrier 
 holds, and E4's build decides. `analyze` therefore also reads the dependency crates' rustdoc
 JSON, which `extract` already produces.
 
+
+
+`std::ffi::OsString` output values (including `Option<OsString>`, borrowed
+`&OsString` results and fields of generated records) cross as `ffi::Vec<u8>`
+containing `OsStr::as_encoded_bytes()`. The conversion preserves Rust’s opaque,
+platform-specific encoded representation without a lossy text conversion.
+**These bytes are not necessarily UTF-8 or the operating system’s native wire
+encoding**, and are not a portable interchange format. An explicit type-map
+entry overrides this built-in output-only rule. The generator does not infer
+the reverse conversion for an `OsString` input, since safely reconstructing one
+requires a platform-specific decoding policy. Iterators yielding `OsString`
+continue to require a `collect` decision.
+
 An explicit `owned` mapping exposes a non-generic Rust value as a separate Interoptopus
 opaque service. Associated functions returning `Self` become constructors; `&self` and
 `&mut self` retain the same value across calls. Infallible consuming builders returning

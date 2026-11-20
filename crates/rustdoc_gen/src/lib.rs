@@ -1043,6 +1043,33 @@ pub fn consume_options(options: builder::Options) -> std::io::Result<Repo> {
     options.into_repo()
 }
 
+pub struct NativeRecord {
+    pub program: std::ffi::OsString,
+    pub fallback: Option<std::ffi::OsString>,
+}
+
+pub fn native_name() -> std::ffi::OsString {
+    std::ffi::OsString::from("tool")
+}
+
+pub fn maybe_native_name() -> Option<std::ffi::OsString> {
+    Some(std::ffi::OsString::from("fallback"))
+}
+
+pub fn native_name_ref() -> &'static std::ffi::OsString {
+    static NAME: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| std::ffi::OsString::from("static"))
+}
+
+pub fn native_record() -> NativeRecord {
+    NativeRecord {
+        program: std::ffi::OsString::from("program"),
+        fallback: Some(std::ffi::OsString::from("alternative")),
+    }
+}
+
+pub fn require_native_name(_: std::ffi::OsString) {}
+
 pub mod produced {
     /// A persistent object without any public associated constructor or Default impl.
     pub struct Settings { active: bool }
@@ -1114,6 +1141,8 @@ impl Repo {
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        let input = manifest.items.iter().find(|item| item.path == "demo::require_native_name").expect("input is listed");
+        assert_eq!(input.status, Status::Unresolved, "opaque OS bytes are output-only");
         let refresh = manifest.items.iter().find(|item| item.path == "demo::Config::refresh").expect("the `&mut self` member is listed");
         assert_eq!(refresh.reasons, ["mut_handle: &mut self on a keyed handle loses its changes"], "undecided, it loses its changes");
         let clash = manifest.items.iter().find(|item| item.path == "demo::Config::name").expect("the clashing member is listed");
@@ -1138,17 +1167,21 @@ impl Repo {
             dependency_json: Vec::new(),
         };
         let complete = GenerateRequest { partial: false, ..request.clone() };
-        assert_eq!(generate(&complete).unwrap_err().code, ErrorCode::NotReady, "four items await decisions");
+        assert_eq!(generate(&complete).unwrap_err().code, ErrorCode::NotReady, "five items await decisions");
 
         let generated = generate(&request).expect("the facade is generated");
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (45, 4),
+            (49, 5),
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
         assert!(source.contains("pub struct BuilderOptions { inner: Option<demo::builder::Options> }"), "an owned value has a persistent service: {source}");
+        assert!(source.contains("pub fn demo_native_name() -> ffi::Result<ffi::Vec<u8>, runtime::Error>"), "native bytes directly: {source}");
+        assert!(source.contains("pub fn demo_native_name_ref() -> ffi::Result<ffi::Vec<u8>, runtime::Error>"), "borrowed native bytes: {source}");
+        assert!(source.contains("pub struct NativeRecord {") && source.contains("pub program: ffi::Vec<u8>"), "native bytes nested in a record: {source}");
+        assert!(source.contains("as_encoded_bytes().to_vec()"), "OS-native encoding, without UTF-8 assumption: {source}");
         assert!(source.contains("pub struct ProducedSettings { inner: Option<demo::produced::Settings> }"), "owned type with no public constructor: {source}");
         assert!(source.contains("pub fn repo_settings(source_: &Repo) -> ffi::Result<Self, runtime::Error>"), "a factory borrows the parent runtime service: {source}");
         assert!(source.contains("source_.inner.repo().settings().map_err(runtime::error)?"), "factory returns the detached Rust object: {source}");
@@ -1220,7 +1253,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (45, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (49, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1289,6 +1322,22 @@ mod tests {
         let ffi::Ok(false) = options.active() else { panic!("factory starts inactive"); };
         let ffi::Ok(()) = options.enable(true) else { panic!("builder changes persisted state"); };
         let ffi::Ok(true) = options.active() else { panic!("state survived the factory borrow"); };
+    }
+    #[test]
+    fn native_os_strings_preserve_encoded_bytes() {
+        use crate::generated::{demo_maybe_native_name, demo_native_name, demo_native_name_ref, demo_native_record};
+        use interoptopus::ffi;
+        let ffi::Ok(name) = demo_native_name() else { panic!("native name"); };
+        assert_eq!(name.into_vec(), std::ffi::OsString::from("tool").as_encoded_bytes());
+        let ffi::Ok(maybe) = demo_maybe_native_name() else { panic!("optional native name"); };
+        let ffi::Option::Some(fallback) = maybe else { panic!("optional name missing"); };
+        assert_eq!(fallback.into_vec(), std::ffi::OsString::from("fallback").as_encoded_bytes());
+        let ffi::Ok(reference) = demo_native_name_ref() else { panic!("borrowed native name"); };
+        assert_eq!(reference.into_vec(), std::ffi::OsString::from("static").as_encoded_bytes());
+        let ffi::Ok(record) = demo_native_record() else { panic!("native record"); };
+        assert_eq!(record.program.into_vec(), std::ffi::OsString::from("program").as_encoded_bytes());
+        let ffi::Option::Some(alternative) = record.fallback else { panic!("record fallback missing"); };
+        assert_eq!(alternative.into_vec(), std::ffi::OsString::from("alternative").as_encoded_bytes());
     }
     #[test]
     fn csharp_bindings_generate() -> Result<(), Box<dyn std::error::Error>> {

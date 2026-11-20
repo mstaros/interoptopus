@@ -975,6 +975,11 @@ impl Emitter<'_> {
     }
 
     fn mapped_output(&self, canonical: &str, value: &str, ty: &Type) -> Result<(String, String), String> {
+        // OsString has no guaranteed UTF-8 representation; preserve its opaque encoded bytes.
+        // A manifest mapping, if present, overrides this built-in output-only rule.
+        if canonical == "std::ffi::os_str::OsString" && self.mapping(canonical).is_none() {
+            return Ok(("ffi::Vec<u8>".to_owned(), format!("ffi::Vec::from_vec(({value}).as_encoded_bytes().to_vec())")));
+        }
         match self.mapping(canonical) {
             Some(Mapping::String) => self.text_output(canonical, value),
             Some(Mapping::Bytes) => self.bytes_output(canonical, value),
