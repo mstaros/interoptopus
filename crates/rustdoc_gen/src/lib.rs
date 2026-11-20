@@ -979,7 +979,20 @@ pub mod builder {
         pub fn reset(&mut self) {
             self.value = false;
         }
+
+        pub fn enable(&mut self) -> &mut Self {
+            self.value = true;
+            self
+        }
+
+        pub fn same_as(&self, other: &Self) -> bool {
+            self.value == other.value
+        }
     }
+}
+
+pub fn options_enabled(options: &builder::Options) -> bool {
+    options.value()
 }
 "#;
     #[test]
@@ -1065,13 +1078,16 @@ pub mod builder {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (36, 4),
+            (39, 4),
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
         assert!(source.contains("pub struct BuilderOptions { inner: Option<demo::builder::Options> }"), "an owned value has a persistent service: {source}");
         assert!(source.contains("self.inner = Some(previous.toggle(value_))"), "a consuming builder updates the owned value: {source}");
         assert!(source.contains(".register(service!(BuilderOptions))"), "the additional service is registered: {source}");
+        assert!(source.contains("pub fn demo_options_enabled(options: &BuilderOptions)"), "a free function borrows the generated service: {source}");
+        assert!(source.contains("pub fn same_as(&self, other: &BuilderOptions)"), "an owned service borrows a peer: {source}");
+        assert!(source.contains("pub fn enable(&mut self) -> ffi::Result<(), runtime::Error>"), "a mut Self chain keeps changes: {source}");
         assert!(source.contains("pub enum ModeMode {") && source.contains("pub enum Event {"), "mirrors of a fieldless and a data enum: {source}");
         assert!(source.contains("pub struct StatsStats {") && source.contains("fn from_stats_stats("), "a record both ways: {source}");
         assert!(source.contains("pub struct Label {") && !source.contains("fn from_label("), "a borrowed view as a result only: {source}");
@@ -1129,7 +1145,7 @@ pub mod builder {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (36, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (39, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1165,6 +1181,22 @@ mod tests {
         let mut inventory = interoptopus::inventory::RustInventory::new();
         crate::generated::register(&mut inventory);
         let _ = inventory.validate();
+    }
+
+    #[test]
+    fn borrowed_owned_service_keeps_its_live_state() {
+        use crate::generated::{BuilderOptions, demo_options_enabled};
+        use interoptopus::ffi;
+        let ffi::Ok(mut first) = BuilderOptions::new_() else { panic!("first constructor"); };
+        let ffi::Ok(second) = BuilderOptions::new_() else { panic!("second constructor"); };
+        let ffi::Ok(false) = demo_options_enabled(&first) else { panic!("initial value"); };
+        let ffi::Ok(()) = first.toggle(true) else { panic!("consuming builder"); };
+        let ffi::Ok(true) = demo_options_enabled(&first) else { panic!("borrowed free function"); };
+        let ffi::Ok(false) = first.same_as(&second) else { panic!("borrowed service method"); };
+        let ffi::Ok(()) = first.reset() else { panic!("mutable method"); };
+        let ffi::Ok(true) = first.same_as(&second) else { panic!("state after reset"); };
+        let ffi::Ok(()) = first.enable() else { panic!("fluent mutable method"); };
+        let ffi::Ok(true) = demo_options_enabled(&first) else { panic!("fluent mut Self retained state"); };
     }
 
     #[test]

@@ -175,6 +175,8 @@ struct Member {
     place: Place,
     /// The generated service name and its owned Rust type, for owned members.
     owned_type: Option<(String, String)>,
+    /// Other owned services whose values this member borrows as parameters.
+    owned_inputs: BTreeMap<String, String>,
     name: String,
     /// Lower wins a name clash.
     rank: u8,
@@ -223,6 +225,8 @@ enum Conv {
     Path { borrowed: bool },
     /// A custom mapping through the runtime function it names; `borrowed` passes a reference.
     Custom { function: String, borrowed: bool },
+    /// A borrowed opaque owned service passed by reference, without transferring ownership.
+    OwnedBorrow,
     /// An optional value.
     Option(Box<Self>),
     /// A keyed handle rebuilt from its key: `key` converts the FFI key (`None` for a keyless
@@ -388,6 +392,8 @@ struct Emitter<'a> {
     used: RefCell<BTreeSet<(String, Flow)>>,
     /// The FFI element types of the `ffi::Vec` results of the member being lowered.
     vectors: RefCell<BTreeSet<String>>,
+    /// Owned services referenced by the member's borrowed parameters.
+    used_owned: RefCell<BTreeMap<String, String>>,
     /// The member being lowered: the name its tuple record takes, and its path.
     current: RefCell<(String, String)>,
     /// The records generated for the tuple results of the member being lowered: name and
@@ -407,6 +413,7 @@ impl<'a> Emitter<'a> {
             service,
             used: RefCell::default(),
             vectors: RefCell::default(),
+            used_owned: RefCell::default(),
             current: RefCell::default(),
             tuples: RefCell::default(),
             field_tuple: RefCell::default(),
@@ -418,6 +425,7 @@ impl<'a> Emitter<'a> {
     fn reset(&self) {
         self.used.borrow_mut().clear();
         self.vectors.borrow_mut().clear();
+        self.used_owned.borrow_mut().clear();
         self.tuples.borrow_mut().clear();
     }
 }
@@ -425,6 +433,15 @@ impl<'a> Emitter<'a> {
 impl Emitter<'_> {
     fn mapping(&self, canonical: &str) -> Option<Mapping> {
         self.context.classifier.mapping(canonical)
+    }
+
+    /// The opaque service name shared by owned declarations and borrowed parameters.
+    fn owned_name(&self, canonical: &str) -> Result<String, String> {
+        let name: String = canonical.split("::").skip(1).map(pascal).collect();
+        if name.is_empty() || name == self.service {
+            return Err(format!("owned service for {canonical} has no distinct name"));
+        }
+        Ok(name)
     }
 
     fn rendered(&self, ty: &Type) -> String {
@@ -459,15 +476,16 @@ impl Emitter<'_> {
     /// Consuming builders returning Self update its owned value in place, without consuming
     /// the pointer that the managed interop layer still owns.
     fn owned_member(&self, function: &Function, path: &str) -> Result<Planned, String> {
-        let service_name: String = path.split("::").skip(1).map(pascal).collect();
-        if service_name.is_empty() || service_name == self.service {
-            return Err(format!("owned service for {path} has no distinct name"));
-        }
+        let service_name = self.owned_name(path)?;
         let rust_type = rust_path(path);
         let returns_self = function.output.as_ref().is_some_and(|output| match output {
             Type::Generic(name) => name == "Self",
             Type::ResolvedPath(resolved) => self.context.renderer.path(resolved) == path,
             _ => false,
+        });
+        let returns_mut_self = function.output.as_ref().is_some_and(|output| {
+            matches!(output, Type::BorrowedRef { is_mutable: true, type_, .. }
+                if matches!(type_.as_ref(), Type::Generic(name) if name == "Self"))
         });
         let (receiver, constructor, builder) = match &function.receiver {
             Receiver::None if returns_self => ("", true, false),
@@ -503,7 +521,11 @@ impl Emitter<'_> {
             let call = format!("self.inner.{borrow}().expect(\"owned Rust object already consumed\").{call}");
             let unit = Type::Tuple(Vec::new());
             *self.current.borrow_mut() = (function.name.clone(), item_path(&function.path).to_owned());
-            self.output(function, function.output.as_ref().unwrap_or(&unit), &call)?
+            if returns_mut_self && receiver == "&mut self" {
+                ("()".to_owned(), format!("{{ {call}; }}"))
+            } else {
+                self.output(function, function.output.as_ref().unwrap_or(&unit), &call)?
+            }
         };
         let mut parameters = declarations;
         if !receiver.is_empty() {
@@ -515,6 +537,7 @@ impl Emitter<'_> {
         Ok(Planned::Member(Box::new(Member {
             place: Place::Owned,
             owned_type: Some((service_name, rust_type)),
+            owned_inputs: self.used_owned.take(),
             name,
             rank: 0,
             path: function.path.clone(),
@@ -634,7 +657,7 @@ impl Emitter<'_> {
         }
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &setup, &value);
         let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
-        Ok(Planned::Member(Box::new(Member { place, owned_type: None, name, rank, path: function.path.clone(), source, mirrors, vectors, tuples })))
+        Ok(Planned::Member(Box::new(Member { place, owned_type: None, owned_inputs: self.used_owned.take(), name, rank, path: function.path.clone(), source, mirrors, vectors, tuples })))
     }
 
     fn input(&self, function: &Function, ty: &Type) -> Result<Input, String> {
@@ -815,6 +838,11 @@ impl Emitter<'_> {
             Some(Mapping::Path) => Input::new("ffi::Slice<u8>", Conv::Path { borrowed }),
             Some(Mapping::Custom(custom)) => Input::new(carrier_in(custom.ffi), Conv::Custom { function: custom.into_rust, borrowed }),
             Some(Mapping::Keyed(keyed)) => return self.keyed_input(&keyed, borrowed).map(Some),
+            Some(Mapping::Owned) if borrowed => {
+                let name = self.owned_name(canonical)?;
+                self.used_owned.borrow_mut().insert(name.clone(), rust_path(canonical));
+                Input::new(&format!("&{name}"), Conv::OwnedBorrow)
+            }
             Some(Mapping::Handle | Mapping::Owned) | None => return Ok(None),
         }))
     }
@@ -1505,6 +1533,9 @@ impl Emitter<'_> {
         let service: Vec<&&Member> = members.iter().filter(|member| member.place == Place::Service).collect();
         let mut owned: BTreeMap<String, (String, Vec<&&Member>)> = BTreeMap::new();
         for member in members {
+            for (name, rust_type) in &member.owned_inputs {
+                owned.entry(name.clone()).or_insert_with(|| (rust_type.clone(), Vec::new()));
+            }
             if let Some((name, rust_type)) = &member.owned_type {
                 owned.entry(name.clone()).or_insert_with(|| (rust_type.clone(), Vec::new())).1.push(member);
             }
@@ -1688,6 +1719,7 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
         Conv::Parse { try_from, borrowed } => format!("{}{}.map_err(runtime::error)?", if *borrowed { "&" } else { "" }, parse_text(name, *try_from)),
         Conv::Path { borrowed } => format!("{}runtime::path(&{name})?", if *borrowed { "&" } else { "" }),
         Conv::Custom { function, borrowed } => format!("{}runtime::{function}(&{name})?", if *borrowed { "&" } else { "" }),
+        Conv::OwnedBorrow => format!("{name}.inner.as_ref().expect(\"owned Rust object already consumed\")"),
         Conv::Keyed { keyed, key, accessor, borrowed, mutable } => {
             let key = key.as_ref().map(|key| argument(name, key, service, setup));
             // A reference to the holder's temporary, kept alive for the body; `{handle}` names it.
@@ -1736,7 +1768,7 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
                 Conv::Custom { function, borrowed } => (format!("runtime::{function}(value)"), true, if *borrowed { ".as_deref()" } else { "" }),
                 Conv::Mirror { function, fallible, .. } => (format!("{function}(value)"), *fallible, ""),
                 Conv::Option(_) => unreachable!("nested options are rejected when lowering"),
-                Conv::Keyed { .. } | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } => {
+                Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } => {
                     unreachable!("only simple optional parameters pass lowering")
                 }
             };
@@ -2038,6 +2070,62 @@ mod tests {
         emit(&functions, &context).expect("the functions lower")
     }
 
+    #[test]
+    fn borrowed_owned_values_cross_as_typed_service_parameters() {
+        let renderer = Renderer::from_paths([(1, "demo::Options"), (2, "demo::Repo")]);
+        let types = BTreeMap::from([
+            ("demo::Options".to_owned(), Mapping::Owned),
+            ("demo::Repo".to_owned(), Mapping::Handle),
+        ]);
+        let implementations = Implementations::default();
+        let classifier = Classifier::new(&renderer, &types, &[], &implementations);
+        let borrowed_options = shared(ty(1));
+        let inspect = function(
+            "demo::inspect", None, Receiver::None,
+            vec![("options", borrowed_options.clone())], Some(Type::Primitive("bool".to_owned())),
+        );
+        let repo = function(
+            "demo::Repo::inspect", Some("demo::Repo"), Receiver::Shared,
+            vec![("options", borrowed_options.clone())], Some(Type::Primitive("bool".to_owned())),
+        );
+        let construct = function(
+            "demo::Options::new", Some("demo::Options"), Receiver::None,
+            Vec::new(), Some(Type::Generic("Self".to_owned())),
+        );
+        let compare = function(
+            "demo::Options::same_as", Some("demo::Options"), Receiver::Shared,
+            vec![("other", borrowed_options.clone())], Some(Type::Primitive("bool".to_owned())),
+        );
+        let fluent = function(
+            "demo::Options::enable", Some("demo::Options"), Receiver::Exclusive, Vec::new(),
+            Some(Type::BorrowedRef {
+                lifetime: None, is_mutable: true, type_: Box::new(Type::Generic("Self".to_owned())),
+            }),
+        );
+        for item in [&inspect, &repo, &construct, &compare, &fluent] {
+            assert_eq!(classifier.classify(item).class, Class::Automatic, "{}", item.path);
+        }
+        let by_value = function(
+            "demo::takes_value", None, Receiver::None, vec![("options", ty(1))], None,
+        );
+        assert_eq!(classifier.classify(&by_value).class, Class::Decision, "a by-value owned service still requires a transfer policy");
+        let returning_borrow = function("demo::returns_borrow", None, Receiver::None, Vec::new(), Some(borrowed_options));
+        assert_eq!(classifier.classify(&returning_borrow).class, Class::Decision, "a borrowed result must not escape without its owner");
+
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let source = emit(&[&inspect, &repo, &construct, &compare, &fluent], &context).unwrap().source;
+        assert!(source.contains("pub fn demo_inspect(options: &Options) -> ffi::Result<bool, runtime::Error>"), "{source}");
+        assert!(source.contains("demo::inspect(options.inner.as_ref().expect("), "{source}");
+        assert!(source.contains("pub fn inspect(&self, options: &Options) -> ffi::Result<bool, runtime::Error>"), "{source}");
+        assert!(source.contains("pub fn same_as(&self, other: &Options) -> ffi::Result<bool, runtime::Error>"), "{source}");
+        assert!(source.contains("pub fn enable(&mut self) -> ffi::Result<(), runtime::Error>"), "{source}");
+        assert!(source.contains("pub struct Options { inner: Option<demo::Options> }"), "{source}");
+        assert_eq!(source.matches(".register(service!(Options))").count(), 1, "the owned service is registered once");
+
+        let only_reference = emit(&[&inspect], &context).unwrap().source;
+        assert!(only_reference.contains("pub struct Options { inner: Option<demo::Options> }"), "{only_reference}");
+        assert!(only_reference.contains(".register(service!(Options))"), "{only_reference}");
+    }
     #[test]
     fn owned_builder_is_a_persistent_opaque_service() {
         let renderer = Renderer::from_paths([(1, "demo::open::Options")]);

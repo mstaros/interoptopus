@@ -225,6 +225,17 @@ Other consuming methods, references to that service as parameters, and cross-ser
 returns are not handled yet. If an underlying builder panics after taking its value,
 the service remains valid for disposal but its inner value is unavailable for later calls.
 The generated service must satisfy Interoptopus' `Send + Sync` contract.
+
+Borrowed parameters of a type mapped as `owned` now cross as references to a generated
+typed service (`&OwnedService`). The facade accesses the inner Rust `&T` for the duration
+of the call, without cloning or transferring ownership; the C# backend guards service
+arguments against disposal and overlapping exclusive access. Free functions, runtime
+service methods and other owned-service methods can all borrow an owned service.
+The referenced service declaration is generated even when it has no other members.
+Owned by-value parameters and borrowed owned results remain decisions: neither can
+be converted by silently copying or extending lifetimes. An `&mut self` method
+returning `&mut Self` on an owned service becomes a mutable void method; changes persist
+while the fluent reference is discarded.
 `analyze` can propose `owned` for non-lifetime-bearing types with an associated
 constructor returning `Self`, but does not accept the proposal automatically:
 compilation must confirm its thread-safety and representability.

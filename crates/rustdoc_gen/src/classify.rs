@@ -1028,7 +1028,7 @@ impl<'a> Classifier<'a> {
             Type::BorrowedRef { type_, .. }
                 if position == Position::Output
                     && matches!(type_.as_ref(), Type::Generic(name) if name == "Self")
-                    && self.owner_mapping(function) == Some(Mapping::Handle) =>
+                    && matches!(self.owner_mapping(function), Some(Mapping::Handle | Mapping::Owned)) =>
             {
                 Ok(())
             }
@@ -1072,9 +1072,10 @@ impl<'a> Classifier<'a> {
             // A slice parameter crosses as a slice of its items.
             Type::Slice(element) if position == Position::Input => self.value(element, function, position),
             Type::ResolvedPath(path) if self.types.contains_key(&self.renderer.path(path)) => match self.types.get(&self.renderer.path(path)) {
-                Some(Mapping::Handle | Mapping::Owned) if position == Position::Input => {
+                Some(Mapping::Handle) if position == Position::Input => {
                     Err(Reason::new(Category::Receiver, "takes the runtime handle as a parameter"))
                 }
+                Some(Mapping::Owned) if position == Position::Output => Err(self.blocked(inner, Category::Borrowed)),
                 _ => Ok(()),
             },
             Type::ResolvedPath(path) if self.has_mirror_definition(path) => {
