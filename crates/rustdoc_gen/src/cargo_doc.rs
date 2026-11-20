@@ -82,6 +82,30 @@ pub fn extract(request: &ExtractRequest) -> Result<ExtractResult, EngineError> {
     Ok(result)
 }
 
+/// The exact root package and resolved feature set used by the extraction workspace.
+/// A proposal probe uses this rather than guessing Cargo features from rustdoc.
+#[derive(Debug)]
+pub(crate) struct ProbePackage {
+    pub name: String,
+    pub lib_name: String,
+    pub version: String,
+    pub dir: PathBuf,
+    pub features: Vec<String>,
+}
+
+/// Resolve the package that the documented workspace selected for the root crate.
+/// This uses the same Cargo metadata and feature rules as extraction.
+pub(crate) fn probe_package(request: &ExtractRequest) -> Result<ProbePackage, EngineError> {
+    let metadata = cargo_metadata(request)?;
+    let selection = select_crates(&metadata, &request.root_crate, &request.crate_prefix)?;
+    check_features(request, &selection)?;
+    let root = selection
+        .documented
+        .into_iter()
+        .find(|package| package.name == request.root_crate)
+        .ok_or_else(|| EngineError::new(ErrorCode::InvalidRequest, "probe root is not in the documented packages"))?;
+    Ok(ProbePackage { name: root.name, lib_name: root.lib_name, version: root.version, dir: root.dir, features: root.features })
+}
 /// A package selected for documentation, or a path dependency whose sources feed the cache key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SelectedCrate {

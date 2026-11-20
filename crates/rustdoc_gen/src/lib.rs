@@ -33,12 +33,13 @@ mod forbidden;
 mod hash;
 mod manifest;
 mod propose;
+mod probe;
 mod render;
 mod surface;
 
 pub use cargo_doc::{CrateJson, ExtractRequest, ExtractResult, extract};
 pub use classify::{Carrier, Category, Class, Custom, Implementations, Mapping};
-pub use manifest::{Configuration, Decision, DecisionKind, Item, Manifest, Proposal, Provenance, Status, Summary};
+pub use manifest::{Configuration, Decision, DecisionKind, Item, Manifest, Proposal, ProbeResult, Provenance, Status, Summary};
 
 /// An engine subcommand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -163,6 +164,10 @@ pub struct AnalyzeRequest {
     /// The dependency crates' rustdoc JSON files, read for their trait implementations.
     #[serde(default)]
     pub dependency_json: Vec<PathBuf>,
+    /// Optional compiler checks for owned type-mapping proposals. This uses the same
+    /// extraction context (workspace, features, toolchain) and does not alter it.
+    #[serde(default)]
+    pub probe: Option<ExtractRequest>,
 }
 
 /// Result of `analyze`: the classified public function surface of one crate.
@@ -275,7 +280,7 @@ pub fn analyze(request: &AnalyzeRequest) -> Result<AnalyzeResult, EngineError> {
     let runtime = configuration.runtime_module.as_deref().unwrap_or("crate::runtime");
     let lowering = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: "" };
     let (items, summary) = classified(&functions, &renderer, &lowering, decisions);
-    let proposals = {
+    let mut proposals = {
         let pending: std::collections::HashSet<&str> = items
             .iter()
             .filter(|item| matches!(item.status, manifest::Status::Unresolved | manifest::Status::Stale))
@@ -285,6 +290,16 @@ pub fn analyze(request: &AnalyzeRequest) -> Result<AnalyzeResult, EngineError> {
         let context = propose::Context { renderer: &renderer, classifier: &classifier, implementations: &implementations, public: &public };
         propose::propose(&functions, &pending, &context)
     };
+    if let Some(probe_request) = &request.probe {
+        let documented = krate.index.get(&krate.root).and_then(|root| root.name.as_deref()).unwrap_or_default();
+        if configuration.root_crate.as_deref().is_some_and(|root| root != probe_request.root_crate)
+            || configuration.toolchain.as_deref().is_some_and(|toolchain| toolchain != probe_request.toolchain)
+            || configuration.features.iter().collect::<BTreeSet<_>>() != probe_request.features.iter().collect::<BTreeSet<_>>()
+        {
+            return Err(EngineError::new(ErrorCode::InvalidRequest, "probe root, toolchain, and features must match the manifest configuration"));
+        }
+        probe::validate(&mut proposals.entries, probe_request, documented, krate.crate_version.as_deref())?;
+    }
     let manifest_updated = match (manifest.as_mut(), request.manifest.as_deref()) {
         (Some(manifest), Some(path)) => {
             manifest.proposals = proposals.entries;
@@ -672,7 +687,7 @@ mod tests {
         fs::write(&manifest_path, r#"{"configuration": {"type_map": {"demo::Repo": "handle"}, "exclude_paths": ["demo::schema"]}}"#)
             .expect("the manifest can be written");
         let request =
-            AnalyzeRequest { rustdoc_json: extracted.crates[0].json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new() };
+            AnalyzeRequest { rustdoc_json: extracted.crates[0].json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
 
         let first = analyze(&request).expect("the surface is analyzed");
         assert!(first.manifest_updated);
@@ -1079,7 +1094,7 @@ impl Repo {
             r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::builder::Options": "owned", "demo::produced::Settings": "owned"}, "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
-        let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new() };
+        let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let refresh = manifest.items.iter().find(|item| item.path == "demo::Config::refresh").expect("the `&mut self` member is listed");

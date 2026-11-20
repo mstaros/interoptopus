@@ -169,6 +169,7 @@ fn ranked(
         evidence,
         unblocks,
         reduces,
+        probe: None,
     }
 }
 

@@ -59,8 +59,23 @@ pub struct Proposal {
     pub unblocks: usize,
     /// Blocked items that lose at least one blocker with the proposal applied.
     pub reduces: usize,
+    /// Compiler validation of the candidate, when explicitly requested during analysis.
+    /// The validation is advisory: no mapping is accepted automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeResult>,
 }
 
+/// Result of validating one proposed mapping with a Rust compiler.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProbeResult {
+    /// A compiler check of the specific mapping requirements passed.
+    Passed,
+    /// The compiler rejected the candidate's type constraints.
+    Failed { message: String },
+    /// A probe could not make a reliable determination (e.g., unavailable dependencies).
+    Inconclusive { message: String },
+}
 /// Manifest settings; generation settings are carried for later stages and unused by `analyze`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

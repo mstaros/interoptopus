@@ -275,6 +275,21 @@ decision, and types from crates without rustdoc (such as bstr) are assumed to co
 Representation and meaning (hex or binary ids, paths as bytes or text, live or snapshot keys)
 stay human decisions.
 
+
+**Optional compiler validation.** An `analyze` request may provide `probe` with the same
+`workspace_manifest`, `root_crate`, `crate_prefix`, `features`, `toolchain`, and `cache_dir`
+fields as `extract`. The paths must be absolute, and the cache directory must be outside
+the workspace. When present, `analyze` uses Cargo metadata from that workspace to
+check up to 12 proposed `owned` types with `Send + Sync + 'static` under its resolved
+root-crate feature set, using `cargo check --offline` and scratch files outside the
+checkout. Proposals gain a machine-readable `probe` result (`passed`, `failed` with
+a compiler reason, or `inconclusive` with a reason). A type that needs unspecified
+generic arguments, an external type that cannot be named through the root crate,
+or a Cargo/dependency failure is **inconclusive**, never silently accepted. Results
+are advisory: the generator still requires explicit mappings and a full facade build.
+String/bytes mappings and speculative keyed reconstruction are not compiler-verified
+by this first increment, so their `probe` field is omitted. Without a `probe` request
+analysis behaves exactly as before.
 ## Naming and namespaces
 
 interoptopus names each FFI type by its bare Rust identifier, or by the `name` argument on
