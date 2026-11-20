@@ -26,7 +26,7 @@ pub unsafe trait FunctionInfo {
 }
 
 /// A single named parameter of a function.
-#[derive(Clone, Debug, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Ord, PartialOrd, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Argument {
     /// The parameter name.
@@ -37,6 +37,18 @@ pub struct Argument {
     /// Such a parameter must be a mutable reference to a registered service.
     #[cfg_attr(feature = "serde", serde(default))]
     pub consuming: bool,
+}
+
+impl std::hash::Hash for Argument {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Preserve existing library API guards for non-consuming arguments.
+        std::hash::Hash::hash(&self.name, state);
+        std::hash::Hash::hash(&self.ty, state);
+        if self.consuming {
+            // Only an explicit ownership transfer changes the wire contract hash.
+            std::hash::Hash::hash(&true, state);
+        }
+    }
 }
 
 impl Argument {
@@ -77,4 +89,28 @@ pub struct Function {
     pub emission: Emission,
     /// The function's call signature.
     pub signature: Signature,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Argument;
+    use crate::inventory::TypeId;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    #[test]
+    fn consuming_arguments_change_the_api_hash_without_changing_legacy_hashes() {
+        let normal = Argument::new("payload", TypeId::new(27));
+        let moved = normal.clone().consuming();
+        let hash = |argument: &Argument| {
+            let mut hasher = DefaultHasher::new();
+            argument.hash(&mut hasher);
+            hasher.finish()
+        };
+        let mut previous = DefaultHasher::new();
+        normal.name.hash(&mut previous);
+        normal.ty.hash(&mut previous);
+        assert_eq!(hash(&normal), previous.finish(), "existing APIs retain their guard hash");
+        assert_ne!(hash(&normal), hash(&moved), "ownership transfer changes the wire contract");
+    }
 }
