@@ -121,6 +121,24 @@ pub struct Conversion {
 const STD_TYPES: [(&str, Mapping); 3] =
     [("alloc::string::String", Mapping::String), ("std::path::Path", Mapping::Path), ("std::path::PathBuf", Mapping::Path)];
 
+/// The lossless primitive output carrier of a nonzero integer. Inputs are deliberately
+/// not inferred: a foreign integer can be zero and must be validated explicitly.
+#[must_use]
+pub fn nonzero_primitive(canonical: &str) -> Option<&'static str> {
+    match canonical {
+        "core::num::nonzero::NonZeroU8" => Some("u8"),
+        "core::num::nonzero::NonZeroU16" => Some("u16"),
+        "core::num::nonzero::NonZeroU32" => Some("u32"),
+        "core::num::nonzero::NonZeroU64" => Some("u64"),
+        "core::num::nonzero::NonZeroUsize" => Some("usize"),
+        "core::num::nonzero::NonZeroI8" => Some("i8"),
+        "core::num::nonzero::NonZeroI16" => Some("i16"),
+        "core::num::nonzero::NonZeroI32" => Some("i32"),
+        "core::num::nonzero::NonZeroI64" => Some("i64"),
+        "core::num::nonzero::NonZeroIsize" => Some("isize"),
+        _ => None,
+    }
+}
 /// Primitives that cross the boundary unchanged.
 const PRIMITIVES: [&str; 13] = ["bool", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32", "f64"];
 
@@ -1101,6 +1119,9 @@ impl<'a> Classifier<'a> {
             ("core::option::Option" | "alloc::boxed::Box", [inner]) => self.value(inner, function, position),
             ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(()),
             ("alloc::vec::Vec", [inner]) => self.value(inner, function, position),
+            // SmallVec<[T; N]> becomes an owned vector snapshot on output only.
+            ("smallvec::SmallVec", [Type::Array { type_: inner, .. }])
+                if position == Position::Output && !self.types.contains_key(&canonical) => self.value(inner, function, position),
             // A set result becomes an ordered snapshot; set input semantics are not inferred.
             ("alloc::collections::btree::set::BTreeSet", [inner]) if position == Position::Output => {
                 self.value(inner, function, position)
@@ -1108,6 +1129,8 @@ impl<'a> Classifier<'a> {
             ("core::result::Result", [ok, _]) if position == Position::Output => self.value(ok, function, position),
             ("core::result::Result", _) => Err(Reason::new(Category::Unsupported, "Result in a parameter")),
             ("alloc::borrow::Cow", [inner]) => self.borrowed(inner, function, position),
+            // NonZero outputs contain a guaranteed valid integer; integer inputs need a zero check.
+            (_, []) if position == Position::Output && !self.types.contains_key(&canonical) && nonzero_primitive(&canonical).is_some() => Ok(()),
             // Preserve native OsStr encoding exactly. No reconstruction from foreign bytes is inferred.
             ("std::ffi::os_str::OsString", []) if position == Position::Output && !self.types.contains_key(&canonical) => Ok(()),
             _ => match self.types.get(&canonical) {
@@ -1132,6 +1155,8 @@ impl<'a> Classifier<'a> {
             Type::Slice(element) if is_byte(element) => Ok(()),
             // A slice parameter crosses as a slice of its items.
             Type::Slice(element) if position == Position::Input => self.value(element, function, position),
+            Type::ResolvedPath(path) if position == Position::Output && nonzero_primitive(&self.renderer.path(path)).is_some()
+                && !self.types.contains_key(&self.renderer.path(path)) => Ok(()),
             Type::ResolvedPath(path) if position == Position::Output && self.renderer.path(path) == "std::ffi::os_str::OsString" && !self.types.contains_key(&self.renderer.path(path)) => Ok(()),
             Type::ResolvedPath(path) if self.types.contains_key(&self.renderer.path(path)) => match self.types.get(&self.renderer.path(path)) {
                 Some(Mapping::Handle) if position == Position::Input => {
@@ -1770,6 +1795,19 @@ mod tests {
         assert_eq!(reasons(Vec::new(), Some(slice(resolved(1, Vec::new()))))[0].category, Category::Borrowed, "a slice result waits");
     }
 
+    #[test]
+    fn built_in_nonzero_carriers_exclude_unsupported_128_bit_types() {
+        for (name, carrier) in [
+            ("NonZeroU8", "u8"), ("NonZeroU16", "u16"), ("NonZeroU32", "u32"),
+            ("NonZeroU64", "u64"), ("NonZeroUsize", "usize"),
+            ("NonZeroI8", "i8"), ("NonZeroI16", "i16"), ("NonZeroI32", "i32"),
+            ("NonZeroI64", "i64"), ("NonZeroIsize", "isize"),
+        ] {
+            assert_eq!(nonzero_primitive(&format!("core::num::nonzero::{name}")), Some(carrier));
+        }
+        assert_eq!(nonzero_primitive("core::num::nonzero::NonZeroU128"), None);
+        assert_eq!(nonzero_primitive("core::num::nonzero::NonZeroI128"), None);
+    }
     #[test]
     fn shared_mapping_requires_a_concrete_arc_alias_and_keeps_it_named() {
         let arc = |inner: Type| Type::ResolvedPath(Path {

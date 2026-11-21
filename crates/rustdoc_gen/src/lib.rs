@@ -1089,6 +1089,63 @@ pub fn sorted_numbers_result() -> std::io::Result<std::collections::BTreeSet<u32
 
 pub fn require_sorted_numbers(_: std::collections::BTreeSet<u32>) {}
 
+/// Borrowed SmallVec fields are copied into an owned FFI record.
+pub struct SmallRecord<'a> {
+    pub words: smallvec::SmallVec<[&'a str; 1]>,
+    pub ranks: smallvec::SmallVec<[std::num::NonZeroU16; 2]>,
+    pub count: std::num::NonZeroU8,
+}
+
+pub fn small_words() -> smallvec::SmallVec<[String; 2]> {
+    smallvec::smallvec![String::from("alpha"), String::from("zeta")]
+}
+
+pub fn small_numbers() -> smallvec::SmallVec<[u32; 3]> {
+    smallvec::smallvec![2, 3, 5]
+}
+
+pub fn small_nonzero() -> smallvec::SmallVec<[std::num::NonZeroU16; 2]> {
+    smallvec::smallvec![std::num::NonZeroU16::new(7).unwrap(), std::num::NonZeroU16::new(11).unwrap()]
+}
+
+pub fn maybe_small_numbers() -> Option<smallvec::SmallVec<[u32; 3]>> {
+    Some(small_numbers())
+}
+
+pub fn small_numbers_result() -> std::io::Result<smallvec::SmallVec<[u32; 3]>> {
+    Ok(small_numbers())
+}
+
+pub fn small_record() -> SmallRecord<'static> {
+    SmallRecord {
+        words: smallvec::smallvec!["delta", "alpha"],
+        ranks: small_nonzero(),
+        count: std::num::NonZeroU8::new(3).unwrap(),
+    }
+}
+
+pub fn nonzero_count() -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::new(42).unwrap()
+}
+
+pub fn nonzero_ref() -> &'static std::num::NonZeroU32 {
+    static COUNT: std::num::NonZeroU32 = std::num::NonZeroU32::MIN;
+    &COUNT
+}
+
+pub fn maybe_nonzero() -> Option<std::num::NonZeroU8> {
+    std::num::NonZeroU8::new(4)
+}
+
+pub fn require_small_words(_: smallvec::SmallVec<[String; 2]>) {}
+pub fn require_nonzero(_: std::num::NonZeroU32) {}
+
+#[allow(dead_code)]
+pub struct OpaqueSmallValue(u32);
+pub fn unsupported_small() -> smallvec::SmallVec<[OpaqueSmallValue; 1]> {
+    smallvec::smallvec![OpaqueSmallValue(7)]
+}
+
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
 pub struct OpaqueSortedValue(u32);
 
@@ -1153,7 +1210,7 @@ impl Repo {
         );
         let files = [
             ("Cargo.toml", "[workspace]\nmembers = [\"demo\", \"facade\"]\nresolver = \"3\"\n".to_owned()),
-            ("demo/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned()),
+            ("demo/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsmallvec = \"1\"\n".to_owned()),
             ("demo/src/lib.rs", format!("{DEMO}\n{OWNED_DEMO}")),
             ("facade/Cargo.toml", facade_manifest),
             ("facade/src/lib.rs", FACADE_LIB.to_owned()),
@@ -1196,6 +1253,10 @@ impl Repo {
         assert_eq!(set_input.status, Status::Unresolved, "set inputs require a separate policy");
         let unsupported = manifest.items.iter().find(|item| item.path == "demo::unsupported_sorted_values").expect("unmapped element is listed");
         assert_eq!(unsupported.status, Status::Unresolved, "an unmapped set element remains blocked");
+        for path in ["demo::require_small_words", "demo::require_nonzero", "demo::unsupported_small"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect("unresolved standard type surface");
+            assert_eq!(item.status, Status::Unresolved, "smallvec inputs are not auto-converted, and nonzero inputs or unsupported elements need explicit policies");
+        }
         let input = manifest.items.iter().find(|item| item.path == "demo::require_native_name").expect("input is listed");
         assert_eq!(input.status, Status::Unresolved, "opaque OS bytes are output-only");
         let refresh = manifest.items.iter().find(|item| item.path == "demo::Config::refresh").expect("the `&mut self` member is listed");
@@ -1228,10 +1289,14 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (58, 7),
+            (67, 10),
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        assert!(source.contains("pub fn demo_small_numbers() -> ffi::Result<ffi::Vec<u32>, runtime::Error>"), "smallvec snapshots use vector carriers: {source}");
+        assert!(source.contains("pub fn demo_nonzero_count() -> ffi::Result<u32, runtime::Error>"), "nonzero output uses the underlying primitive: {source}");
+        assert!(source.contains("pub struct SmallRecord {") && source.contains("pub ranks: ffi::Vec<u16>"), "borrowed smallvec record fields are copied: {source}");
+        assert!(source.contains(".get()"), "nonzero values use safe value access: {source}");
         assert!(source.contains("pub struct BuilderOptions { inner: Option<demo::builder::Options> }"), "an owned value has a persistent service: {source}");
         assert!(source.contains("pub fn demo_sorted_numbers() -> ffi::Result<ffi::Vec<u32>, runtime::Error>"), "BTreeSet primitives as a vector: {source}");
         assert!(source.contains("pub fn demo_sorted_words() -> ffi::Result<ffi::Vec<ffi::String>, runtime::Error>"), "borrowed set elements are copied to strings: {source}");
@@ -1318,7 +1383,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (58, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (67, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1420,6 +1485,39 @@ mod tests {
         let ffi::Ok(1) = demo_shared_token_count(&from_repo) else { panic!("independent shared result"); };
     }
     #[test]
+    fn smallvec_and_nonzero_outputs_are_lossless() {
+        use crate::generated::{
+            demo_maybe_nonzero, demo_maybe_small_numbers, demo_nonzero_count,
+            demo_nonzero_ref, demo_small_nonzero, demo_small_numbers,
+            demo_small_numbers_result, demo_small_record, demo_small_words,
+        };
+        use interoptopus::ffi;
+        let ffi::Ok(words) = demo_small_words() else { panic!("small words"); };
+        let words = words.into_vec().into_iter().map(ffi::String::into_string).collect::<Vec<_>>();
+        assert_eq!(words, ["alpha", "zeta"]);
+        let ffi::Ok(numbers) = demo_small_numbers() else { panic!("small numbers"); };
+        assert_eq!(numbers.into_vec(), [2, 3, 5]);
+        let ffi::Ok(nonzero) = demo_small_nonzero() else { panic!("small nonzero"); };
+        assert_eq!(nonzero.into_vec(), [7, 11]);
+        let ffi::Ok(maybe) = demo_maybe_small_numbers() else { panic!("optional smallvec"); };
+        let ffi::Option::Some(numbers) = maybe else { panic!("expected numbers"); };
+        assert_eq!(numbers.into_vec(), [2, 3, 5]);
+        let ffi::Ok(numbers) = demo_small_numbers_result() else { panic!("fallible smallvec"); };
+        assert_eq!(numbers.into_vec(), [2, 3, 5]);
+        let ffi::Ok(record) = demo_small_record() else { panic!("mirrored SmallRecord"); };
+        assert_eq!(record.count, 3);
+        assert_eq!(record.ranks.into_vec(), [7, 11]);
+        let words = record.words.into_vec().into_iter().map(ffi::String::into_string).collect::<Vec<_>>();
+        assert_eq!(words, ["delta", "alpha"]);
+        let ffi::Ok(nonzero) = demo_nonzero_count() else { panic!("nonzero value"); };
+        assert_eq!(nonzero, 42);
+        let ffi::Ok(nonzero) = demo_nonzero_ref() else { panic!("borrowed nonzero"); };
+        assert_eq!(nonzero, 1);
+        let ffi::Ok(maybe) = demo_maybe_nonzero() else { panic!("optional nonzero"); };
+        let ffi::Option::Some(nonzero) = maybe else { panic!("expected nonzero"); };
+        assert_eq!(nonzero, 4);
+    }
+    #[test]
     fn native_os_strings_preserve_encoded_bytes() {
         use crate::generated::{demo_maybe_native_name, demo_native_name, demo_native_name_ref, demo_native_record};
         use interoptopus::ffi;
@@ -1444,6 +1542,7 @@ mod tests {
             .register(builtins_string!())
             .register(builtins_vec!(u8))
             .register(builtins_vec!(u32))
+            .register(builtins_vec!(u16))
             .register(builtins_vec!(ffi::String))
             .register(builtins_vec!(ffi::Vec<u8>))
             .register(|inventory| {

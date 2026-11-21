@@ -241,6 +241,20 @@ call returns. `BTreeSet` inputs and sets with unmapped elements still require
 a decision. As with ordinary `Vec` results, the target inventory registers
 `builtins_vec!(U)` for standard or external element carriers; generated mirror
 vectors are registered by the facade.
+`SmallVec<[T; N]>` return values automatically lower to `ffi::Vec<U>` when `T`
+already has a valid output conversion. `N` controls Rust's inline capacity, not
+the managed representation. The wrapper consumes direct results with `into_iter()`;
+for fields of borrowed mirror records it iterates by reference and copies converted
+elements before returning. Element order is preserved, including inside `Option`
+and `Result`. The generator does not infer `SmallVec` inputs or missing element
+conversions. Target inventories register standard vector-element helpers as usual.
+
+`NonZeroU8/U16/U32/U64/Usize` and their signed counterparts return their
+underlying integer through `.get()`, including borrowed results and nested record
+fields. The conversion cannot produce zero; optional results retain explicit
+presence information. Reverse conversion is **not** automatic because foreign
+integers can be zero. `NonZeroU128` and `NonZeroI128` remain unsupported because
+the framework does not expose 128-bit integer primitive carriers.
 An explicit `shared` type-map entry is supported for a **named, non-generic
 Rust type alias to `Arc<T>`**, including aliases that transitively resolve
 through other documented aliases. For example, a public `type Snapshot =

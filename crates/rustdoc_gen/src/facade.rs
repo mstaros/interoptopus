@@ -100,7 +100,7 @@ use rustdoc_types::{GenericBound, Path, Type};
 
 use crate::classify::{
     AS_REF_BYTES, Carrier, Class, Classifier, Conversion, DISPLAY, EnumDef, FROM_BYTE_VEC, FROM_BYTES, FROM_STR, HANDLE_PLACEHOLDER, KEY_PLACEHOLDER,
-    Keyed, Mapping, Reason, StructDef, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict,
+    Keyed, Mapping, Reason, StructDef, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, nonzero_primitive,
 };
 use crate::forbidden::escaped;
 use crate::render::{Renderer, last_segment, type_args};
@@ -897,6 +897,10 @@ impl Emitter<'_> {
                     ("core::result::Result", [ok, _]) => self.output(function, ok, &format!("{value}.map_err(runtime::error)?")),
                     ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(bytes_out(value)),
                     ("alloc::vec::Vec", [item]) => self.collected_output(function, item, &format!("{value}.into_iter()"), Some(value)),
+                    // Only the output array element type matters; the inline capacity does not cross FFI.
+                    ("smallvec::SmallVec", [Type::Array { type_: item, .. }]) if self.mapping(&canonical).is_none() => {
+                        self.collected_output(function, item, &format!("{value}.into_iter()"), None)
+                    }
                     // The set is consumed in sorted iteration order; no set-valued input is implied.
                     ("alloc::collections::btree::set::BTreeSet", [item]) => {
                         self.collected_output(function, item, &format!("{value}.into_iter()"), None)
@@ -979,6 +983,9 @@ impl Emitter<'_> {
     }
 
     fn mapped_output(&self, canonical: &str, value: &str, ty: &Type) -> Result<(String, String), String> {
+        if self.mapping(canonical).is_none() && let Some(primitive) = nonzero_primitive(canonical) {
+            return Ok((primitive.to_owned(), format!("({value}).get()")));
+        }
         // OsString has no guaranteed UTF-8 representation; preserve its opaque encoded bytes.
         // A manifest mapping, if present, overrides this built-in output-only rule.
         if canonical == "std::ffi::os_str::OsString" && self.mapping(canonical).is_none() {
@@ -1244,17 +1251,9 @@ impl Emitter<'_> {
         let canonical = self.context.renderer.path(path);
         match (canonical.as_str(), type_args(path).as_slice()) {
             ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(bytes_out(binding)),
-            ("alloc::vec::Vec", [item]) => {
-                let (ffi, convert) = self.payload_out(item, "item")?;
-                self.vectors.borrow_mut().insert(ffi.clone());
-                let collected = if convert == "*item" {
-                    format!("{binding}.iter().copied().collect()")
-                } else if convert.contains('?') {
-                    format!("{binding}.iter().map(|item| Ok::<_, runtime::Error>({convert})).collect::<Result<Vec<_>, _>>()?")
-                } else {
-                    format!("{binding}.iter().map(|item| {convert}).collect()")
-                };
-                Ok((format!("ffi::Vec<{ffi}>"), format!("ffi::Vec::from_vec({collected})")))
+            ("alloc::vec::Vec", [item]) => self.payload_sequence(item, binding),
+            ("smallvec::SmallVec", [Type::Array { type_: item, .. }]) if self.mapping(&canonical).is_none() => {
+                self.payload_sequence(item, binding)
             }
             ("core::option::Option", [inner]) => {
                 let (ffi, convert) = self.payload_out(inner, "value")?;
@@ -1272,6 +1271,19 @@ impl Emitter<'_> {
         }
     }
 
+    /// Copy a collection from a borrowed mirror field, never moving out of its owner.
+    fn payload_sequence(&self, item: &Type, binding: &str) -> Result<(String, String), String> {
+        let (ffi, convert) = self.payload_out(item, "item")?;
+        self.vectors.borrow_mut().insert(ffi.clone());
+        let collected = if convert == "*item" {
+            format!("{binding}.iter().copied().collect()")
+        } else if convert.contains('?') {
+            format!("{binding}.iter().map(|item| Ok::<_, runtime::Error>({convert})).collect::<Result<Vec<_>, _>>()?")
+        } else {
+            format!("{binding}.iter().map(|item| {convert}).collect()")
+        };
+        Ok((format!("ffi::Vec<{ffi}>"), format!("ffi::Vec::from_vec({collected})")))
+    }
     /// The FFI type of a field built back from a mirror and its conversion from `binding`, a
     /// reference to the mirror's field.
     fn payload_in(&self, ty: &Type, binding: &str) -> Result<(String, String), String> {
