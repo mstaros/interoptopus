@@ -486,7 +486,7 @@ impl Emitter<'_> {
             let (name, rust_type, _) = self.owned_result(ok)?;
             return Some((name, rust_type, true));
         }
-        if self.mapping(&canonical) != Some(Mapping::Owned) { return None; }
+        if !matches!(self.mapping(&canonical), Some(Mapping::Owned | Mapping::Shared)) { return None; }
         Some((self.owned_name(&canonical).ok()?, rust_path(&canonical), false))
     }
 
@@ -851,7 +851,7 @@ impl Emitter<'_> {
             Mapping::Bytes => Ok(Input::new("ffi::Slice<u8>", if borrowed { Conv::Bytes } else { Conv::BytesOwned })),
             Mapping::Path => Ok(Input::new("ffi::Slice<u8>", Conv::Path { borrowed: false })),
             Mapping::Custom(custom) => Ok(Input::new(carrier_in(custom.ffi), Conv::Custom { function: custom.into_rust, borrowed: false })),
-            Mapping::Handle | Mapping::Owned | Mapping::Keyed(_) => Err(unsupported()),
+            Mapping::Handle | Mapping::Owned | Mapping::Shared | Mapping::Keyed(_) => Err(unsupported()),
         }
     }
 
@@ -948,7 +948,7 @@ impl Emitter<'_> {
             Some(Mapping::Path) => Input::new("ffi::Slice<u8>", Conv::Path { borrowed }),
             Some(Mapping::Custom(custom)) => Input::new(carrier_in(custom.ffi), Conv::Custom { function: custom.into_rust, borrowed }),
             Some(Mapping::Keyed(keyed)) => return self.keyed_input(&keyed, borrowed).map(Some),
-            Some(Mapping::Owned) => {
+            Some(Mapping::Owned | Mapping::Shared) => {
                 let name = self.owned_name(canonical)?;
                 self.used_owned.borrow_mut().insert(name.clone(), rust_path(canonical));
                 if borrowed {
@@ -995,7 +995,7 @@ impl Emitter<'_> {
                 Some(key_of) => self.key_output(&keyed, &key_of.replace(VALUE_PLACEHOLDER, &format!("({value})"))),
                 None => Err(format!("`{}` is keyless, so there is no key to return", keyed.name)),
             },
-            Some(Mapping::Handle | Mapping::Owned) => Err(self.rendered(ty)),
+            Some(Mapping::Handle | Mapping::Owned | Mapping::Shared) => Err(self.rendered(ty)),
             None => self.mirror_output(canonical, value).unwrap_or_else(|| Err(self.rendered(ty))),
         }
     }
@@ -1740,6 +1740,13 @@ impl Emitter<'_> {
             let _ = writeln!(out, "impl {name} {{");
             for member in methods {
                 out.push_str(&member.source);
+            }
+            if self.mapping(rust_type) == Some(Mapping::Shared) {
+                let _ = writeln!(out);
+                let _ = writeln!(out, "    /// Explicitly duplicates one Arc strong reference; it never clones the pointee.");
+                let _ = writeln!(out, "    pub fn clone_shared(source: &Self) -> ffi::Result<Self, runtime::Error> {{");
+                let _ = writeln!(out, "        finish(|| Ok(Self {{ inner: Some(std::sync::Arc::clone(source.inner.as_ref().expect(\"shared value already consumed\"))) }}))");
+                let _ = writeln!(out, "    }}");
             }
             let _ = writeln!(out, "}}");
         }

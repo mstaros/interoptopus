@@ -30,6 +30,9 @@ pub enum Mapping {
     Handle,
     /// A persistent owned Rust value exposed as an independent opaque FFI service.
     Owned,
+    /// A named non-generic type alias to Arc<T>, retained as an opaque shared service.
+    /// Each wrapper owns exactly one Arc strong reference; cloning is an explicit operation.
+    Shared,
     /// A type the runtime converts with the two functions the mapping names.
     Custom(Custom),
     /// A type that crosses as its key and is rebuilt from a handle on every call.
@@ -41,7 +44,7 @@ impl Mapping {
     /// as a handle.
     #[must_use]
     pub const fn is_data(&self) -> bool {
-        !matches!(self, Self::Handle | Self::Owned | Self::Keyed(_))
+        !matches!(self, Self::Handle | Self::Owned | Self::Shared | Self::Keyed(_))
     }
 }
 
@@ -374,6 +377,8 @@ const UNKNOWN_ID: Id = Id(u32::MAX);
 struct Alias {
     params: Vec<(String, Option<Type>)>,
     target: Type,
+    /// A named shared handle cannot have type, const or lifetime parameters.
+    generic: bool,
 }
 
 /// The canonical paths of std's `io::Result`.
@@ -451,7 +456,7 @@ impl Implementations {
                             _ => None,
                         })
                         .collect();
-                    self.aliases.insert(summary.path.join("::"), Alias { params, target: portable(&alias.type_, &renderer) });
+                    self.aliases.insert(summary.path.join("::"), Alias { params, target: portable(&alias.type_, &renderer), generic: !alias.generics.params.is_empty() });
                 }
                 _ => {}
             }
@@ -580,6 +585,42 @@ impl Implementations {
         }
     }
 
+    /// A shared mapping must preserve one non-generic alias to Arc<T>, not T itself.
+    /// The generated service retains an Arc strong reference without copying T.
+    #[must_use]
+    pub fn is_shared_alias(&self, name: &str) -> bool {
+        let Some(alias) = self.aliases.get(name).filter(|alias| !alias.generic) else { return false };
+        let expanded = self.resolve(&alias.target, &Renderer::default());
+        matches!(expanded, Type::ResolvedPath(ref path)
+            if Renderer::default().path(path) == "alloc::sync::Arc" && type_args(path).len() == 1)
+    }
+
+    /// Keep aliases selected as `shared`, but resolve every other alias as usual,
+    /// including aliases nested under Result and Option.
+    #[must_use]
+    pub fn resolve_mapped(&self, ty: &Type, renderer: &Renderer, mappings: &BTreeMap<String, Mapping>) -> Type {
+        match ty {
+            Type::ResolvedPath(path) => {
+                let path = map_args(path, &|arg| self.resolve_mapped(arg, renderer, mappings));
+                let canonical = renderer.path(&path);
+                if mappings.get(&canonical) == Some(&Mapping::Shared) {
+                    return Type::ResolvedPath(path);
+                }
+                let Some(alias) = self.aliases.get(&canonical).cloned().or_else(|| io_result(&canonical)) else {
+                    return Type::ResolvedPath(path);
+                };
+                let args = type_args(&path);
+                let bindings = alias
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, (name, default))| Some((name.clone(), args.get(index).copied().cloned().or_else(|| default.clone())?)))
+                    .collect();
+                self.resolve_mapped(&substitute(&alias.target, &bindings), renderer, mappings)
+            }
+            other => map_children(other, &|ty| self.resolve_mapped(ty, renderer, mappings)),
+        }
+    }
     /// Sees through the aliases in the enums' and structs' fields.
     fn resolve_fields(&mut self) {
         let renderer = Renderer::default();
@@ -693,8 +734,8 @@ impl Implementations {
     /// Adds a type alias and sees through the aliases again.
     #[cfg(test)]
     pub(crate) fn with_alias(mut self, canonical: &str, params: Vec<(&str, Option<Type>)>, target: Type) -> Self {
-        let params = params.into_iter().map(|(name, default)| (name.to_owned(), default)).collect();
-        self.aliases.insert(canonical.to_owned(), Alias { params, target });
+        let params: Vec<_> = params.into_iter().map(|(name, default)| (name.to_owned(), default)).collect();
+        self.aliases.insert(canonical.to_owned(), Alias { generic: !params.is_empty(), params, target });
         self.finish();
         self
     }
@@ -783,9 +824,9 @@ impl<'a> Classifier<'a> {
     pub fn transparent(&self, function: &Function) -> Function {
         let mut function = function.clone();
         for (_, ty) in &mut function.params {
-            *ty = self.implementations.resolve(ty, self.renderer);
+            *ty = self.implementations.resolve_mapped(ty, self.renderer, &self.types);
         }
-        function.output = function.output.map(|output| self.implementations.resolve(&output, self.renderer));
+        function.output = function.output.map(|output| self.implementations.resolve_mapped(&output, self.renderer, &self.types));
         function
     }
 
@@ -810,6 +851,9 @@ impl<'a> Classifier<'a> {
     /// The first malformed entry, with the reason.
     pub fn validate(&self) -> Result<(), String> {
         for (path, mapping) in &self.types {
+            if mapping == &Mapping::Shared && !self.implementations.is_shared_alias(path) {
+                return Err(format!("type map entry {path}: shared requires a named non-generic alias to Arc<T>"));
+            }
             if mapping == &Mapping::Owned && self.implementations.has_lifetime(path) {
                 return Err(format!("type map entry {path}: owned services cannot borrow an external lifetime"));
             }
@@ -1070,8 +1114,8 @@ impl<'a> Classifier<'a> {
                 Some(Mapping::Handle) if position == Position::Input => {
                     Err(Reason::new(Category::Receiver, format!("takes the runtime handle `{canonical}` by value")))
                 }
-                Some(Mapping::Owned) if position == Position::Input => Ok(()),
-                Some(Mapping::Owned) if position == Position::Output => Ok(()),
+                Some(Mapping::Owned | Mapping::Shared) if position == Position::Input => Ok(()),
+                Some(Mapping::Owned | Mapping::Shared) if position == Position::Output => Ok(()),
                 Some(_) => Ok(()),
                 None => self
                     .mirrored(&canonical, function, position)
@@ -1093,7 +1137,7 @@ impl<'a> Classifier<'a> {
                 Some(Mapping::Handle) if position == Position::Input => {
                     Err(Reason::new(Category::Receiver, "takes the runtime handle as a parameter"))
                 }
-                Some(Mapping::Owned) if position == Position::Output => Err(self.blocked(inner, Category::Borrowed)),
+                Some(Mapping::Owned | Mapping::Shared) if position == Position::Output => Err(self.blocked(inner, Category::Borrowed)),
                 _ => Ok(()),
             },
             Type::ResolvedPath(path) if self.has_mirror_definition(path) => {
@@ -1438,7 +1482,7 @@ fn io_result(canonical: &str) -> Option<Alias> {
         };
         let ok = GenericArg::Type(Type::Generic("T".to_owned()));
         let error = GenericArg::Type(written("core::io::error::Error", Vec::new()));
-        Alias { params: vec![("T".to_owned(), None)], target: written("core::result::Result", vec![ok, error]) }
+        Alias { params: vec![("T".to_owned(), None)], target: written("core::result::Result", vec![ok, error]), generic: true }
     })
 }
 
@@ -1726,6 +1770,31 @@ mod tests {
         assert_eq!(reasons(Vec::new(), Some(slice(resolved(1, Vec::new()))))[0].category, Category::Borrowed, "a slice result waits");
     }
 
+    #[test]
+    fn shared_mapping_requires_a_concrete_arc_alias_and_keeps_it_named() {
+        let arc = |inner: Type| Type::ResolvedPath(Path {
+            path: "alloc::sync::Arc".to_owned(), id: UNKNOWN_ID,
+            args: Some(Box::new(GenericArgs::AngleBracketed {
+                args: vec![GenericArg::Type(inner)], constraints: Vec::new(),
+            })),
+        });
+        let facts = Implementations::default()
+            .with_alias("demo::SharedToken", Vec::new(), arc(Type::Primitive("u32".to_owned())))
+            .with_alias("demo::NotShared", Vec::new(), Type::Primitive("u32".to_owned()))
+            .with_alias("demo::GenericShared", vec![("T", None)], arc(Type::Generic("T".to_owned())));
+        assert!(facts.is_shared_alias("demo::SharedToken"));
+        assert!(!facts.is_shared_alias("demo::NotShared"));
+        assert!(!facts.is_shared_alias("demo::GenericShared"));
+        let renderer = Renderer::from_paths([(1, "demo::SharedToken")]);
+        let mapping = BTreeMap::from([("demo::SharedToken".to_owned(), Mapping::Shared)]);
+        let classifier = Classifier::new(&renderer, &mapping, &[], &facts);
+        assert!(classifier.validate().is_ok());
+        assert_eq!(classifier.transparent(&method(Receiver::None, Vec::new(), Some(resolved(1, Vec::new())))).output, Some(resolved(1, Vec::new())));
+        let invalid = BTreeMap::from([("demo::NotShared".to_owned(), Mapping::Shared)]);
+        assert!(Classifier::new(&renderer, &invalid, &[], &facts).validate().is_err());
+        let generic = BTreeMap::from([("demo::GenericShared".to_owned(), Mapping::Shared)]);
+        assert!(Classifier::new(&renderer, &generic, &[], &facts).validate().is_err());
+    }
     #[test]
     fn aliases_are_transparent() {
         let renderer = renderer();

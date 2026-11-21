@@ -206,7 +206,7 @@ One JSON file per target repository.
 The engine knows only std: primitives map directly; `&str`/`String` -> `string`;
 `Path`/`PathBuf` -> `path`; `[u8]`/`Vec<u8>` -> `bytes`; `Option`, `Vec` and `Result` -> their
 interoptopus equivalents; errors go through the runtime's error mapper. Everything else comes
-from the manifest as `string`, `bytes`, `path`, `handle`, `owned` or `custom`; a custom mapping names its
+from the manifest as `string`, `bytes`, `path`, `handle`, `owned`, `shared` or `custom`; a custom mapping names its
 FFI type (text, bytes or a `u32`) and two runtime conversion functions. A generic bound `AsRef<T>`, `Into<T>`,
 `Borrow<T>` or `TryInto<T>` is satisfied when `T` is mapped, and a custom trait bound when
 rustdoc shows a mapped type implementing it; `TryInto<&T>` takes `&str` when rustdoc shows `&T`
@@ -241,6 +241,29 @@ call returns. `BTreeSet` inputs and sets with unmapped elements still require
 a decision. As with ordinary `Vec` results, the target inventory registers
 `builtins_vec!(U)` for standard or external element carriers; generated mirror
 vectors are registered by the facade.
+An explicit `shared` type-map entry is supported for a **named, non-generic
+Rust type alias to `Arc<T>`**, including aliases that transitively resolve
+through other documented aliases. For example, a public `type Snapshot =
+Arc<SnapshotData>` can be mapped as `"crate::Snapshot": "shared"`.
+The generator leaves this selected alias named rather than expanding it into
+its generic implementation type. This permits generated code to use the public
+alias instead of inaccessible dependency internals.
+
+A `shared` value is an opaque Interoptopus service that stores one owned Arc
+strong reference. Returned values (and `Result`-wrapped values) construct a
+service, borrowed arguments pass `&Arc<T>`, and by-value arguments transfer
+ownership with the explicit `consume` metadata. The generated static
+`CloneShared(source)` constructor calls `Arc::clone` on the stored reference:
+**it does not clone `T`**. Disposing one service releases its own strong
+reference and cannot invalidate independently cloned owners. Ordinary
+`owned` mappings retain their previous semantics.
+
+This first increment deliberately does not expose arbitrary anonymous
+`Arc<T>` specializations, access to the pointee, borrowed Arc outputs,
+or `Option<Arc<T>>` constructors. Mapping validation rejects aliases that
+are generic or do not expand to `Arc<T>`. A full generated facade build is
+required to establish the `Send + Sync` requirements of the service;
+being an Arc is not proof that its inner value is thread-safe.
 An explicit `owned` mapping exposes a non-generic Rust value as a separate Interoptopus
 opaque service. Associated functions returning `Self` become constructors; `&self` and
 `&mut self` retain the same value across calls. Infallible consuming builders returning

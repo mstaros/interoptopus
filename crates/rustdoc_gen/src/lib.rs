@@ -1095,6 +1095,32 @@ pub struct OpaqueSortedValue(u32);
 pub fn unsupported_sorted_values() -> std::collections::BTreeSet<OpaqueSortedValue> {
     std::collections::BTreeSet::from([OpaqueSortedValue(2), OpaqueSortedValue(1)])
 }
+pub mod sharing {
+    /// Explicit shared ownership: no copying of the atomic pointee.
+    pub type Token = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
+pub fn create_shared_token() -> sharing::Token {
+    std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(7))
+}
+
+pub fn shared_token_count(value: &sharing::Token) -> usize {
+    std::sync::Arc::strong_count(value)
+}
+
+pub fn shared_token_identity(first: &sharing::Token, second: &sharing::Token) -> bool {
+    std::sync::Arc::ptr_eq(first, second)
+}
+
+pub fn consume_shared_token(token: sharing::Token) -> usize {
+    std::sync::Arc::strong_count(&token)
+}
+
+impl Repo {
+    pub fn shared_token(&self) -> sharing::Token {
+        create_shared_token()
+    }
+}
 pub mod produced {
     /// A persistent object without any public associated constructor or Default impl.
     pub struct Settings { active: bool }
@@ -1160,7 +1186,7 @@ impl Repo {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::builder::Options": "owned", "demo::produced::Settings": "owned"}, "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::builder::Options": "owned", "demo::produced::Settings": "owned", "demo::sharing::Token": "shared"}, "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
@@ -1202,7 +1228,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (53, 7),
+            (58, 7),
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1216,6 +1242,12 @@ impl Repo {
         assert!(source.contains("pub struct NativeRecord {") && source.contains("pub program: ffi::Vec<u8>"), "native bytes nested in a record: {source}");
         assert!(source.contains("as_encoded_bytes().to_vec()"), "OS-native encoding, without UTF-8 assumption: {source}");
         assert!(source.contains("pub struct ProducedSettings { inner: Option<demo::produced::Settings> }"), "owned type with no public constructor: {source}");
+        assert!(source.contains("pub struct SharingToken { inner: Option<demo::sharing::Token> }"), "shared alias owns one Arc reference: {source}");
+        assert!(source.contains("pub fn clone_shared(source: &Self) -> ffi::Result<Self, runtime::Error>"), "reference cloning must be explicit: {source}");
+        assert!(source.contains("std::sync::Arc::clone(source.inner.as_ref()"), "only Arc is cloned, not its pointee: {source}");
+        assert!(source.contains("pub fn repo_shared_token(source_: &Repo) -> ffi::Result<Self, runtime::Error>"), "factory returns shared service: {source}");
+        assert!(source.contains("#[ffi(consume = \"token\")]"), "shared alias passed by value is consumed: {source}");
+        assert!(source.contains(".register(service!(SharingToken))"), "shared service registered: {source}");
         assert!(source.contains("pub fn repo_settings(source_: &Repo) -> ffi::Result<Self, runtime::Error>"), "a factory borrows the parent runtime service: {source}");
         assert!(source.contains("source_.inner.repo().settings().map_err(runtime::error)?"), "factory returns the detached Rust object: {source}");
         assert!(source.contains(".register(service!(ProducedSettings))"), "owned factory output service is registered: {source}");
@@ -1286,7 +1318,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (53, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (58, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1370,6 +1402,22 @@ mod tests {
         assert_eq!(maybe.into_vec(), [4, 9], "optional return remains ordered");
         let ffi::Ok(numbers) = demo_sorted_numbers_result() else { panic!("result set"); };
         assert_eq!(numbers.into_vec(), [5, 7], "fallible return remains ordered");
+    }
+    #[test]
+    fn shared_alias_clone_preserves_identity_and_reference_counts() {
+        use crate::generated::{
+            SharingToken, Repo, demo_shared_token_count, demo_shared_token_identity, demo_consume_shared_token,
+        };
+        use interoptopus::ffi;
+        let ffi::Ok(token) = SharingToken::demo_create_shared_token() else { panic!("create shared token"); };
+        let ffi::Ok(mut clone) = SharingToken::clone_shared(&token) else { panic!("explicit Arc clone"); };
+        let ffi::Ok(true) = demo_shared_token_identity(&token, &clone) else { panic!("same Arc allocation"); };
+        let ffi::Ok(2) = demo_shared_token_count(&token) else { panic!("two strong references"); };
+        let ffi::Ok(2) = demo_consume_shared_token(&mut clone) else { panic!("consuming exactly one reference"); };
+        let ffi::Ok(1) = demo_shared_token_count(&token) else { panic!("other owner survives the move"); };
+        let ffi::Ok(repo) = Repo::open(ffi::Slice::from_slice(b".")) else { panic!("runtime service"); };
+        let ffi::Ok(from_repo) = SharingToken::repo_shared_token(&repo) else { panic!("shared factory from service"); };
+        let ffi::Ok(1) = demo_shared_token_count(&from_repo) else { panic!("independent shared result"); };
     }
     #[test]
     fn native_os_strings_preserve_encoded_bytes() {

@@ -148,6 +148,7 @@ fn ranked(
         Mapping::Path => "path",
         Mapping::Handle => "handle",
         Mapping::Owned => "owned",
+        Mapping::Shared => "shared",
         Mapping::Custom(_) => "custom",
         Mapping::Keyed(_) => "keyed",
     };
