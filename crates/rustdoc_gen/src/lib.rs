@@ -1116,6 +1116,39 @@ pub fn map_pairs_result() -> std::io::Result<std::collections::BTreeMap<u32, Str
 
 pub fn require_map_pairs(_: std::collections::BTreeMap<u32, String>) {}
 
+/// A range stays half-open, even if empty or reversed.
+pub fn range_identity(range: std::ops::Range<u32>) -> std::ops::Range<u32> { range }
+
+pub fn maybe_range() -> Option<std::ops::Range<u32>> { Some(4..9) }
+
+pub fn range_vec(ranges: Vec<std::ops::Range<u32>>) -> Vec<std::ops::Range<u32>> { ranges }
+
+pub fn signed_range(range: std::ops::Range<i32>) -> std::ops::Range<i32> { range }
+
+pub fn borrowed_range(range: &std::ops::Range<u32>) -> u32 { range.start }
+
+pub fn echo_optional_range(range: Option<std::ops::Range<u32>>) -> Option<std::ops::Range<u32>> { range }
+
+pub enum RangeSelection {
+    Whole,
+    Partial(Vec<std::ops::Range<u32>>),
+}
+
+pub struct RangeEnvelope {
+    pub current: std::ops::Range<u32>,
+    pub optional: Option<std::ops::Range<u32>>,
+    pub selection: RangeSelection,
+}
+
+pub fn range_envelope() -> RangeEnvelope {
+    RangeEnvelope { current: 2..7, optional: Some(5..5), selection: RangeSelection::Partial(vec![8..12, 1..3]) }
+}
+
+pub fn roundtrip_range_envelope(value: RangeEnvelope) -> RangeEnvelope { value }
+
+pub fn require_inclusive_range(_: std::ops::RangeInclusive<u32>) {}
+pub fn unsupported_range(_: std::ops::Range<String>) {}
+
 pub fn unsupported_map() -> std::collections::BTreeMap<OpaqueSortedValue, String> {
     std::collections::BTreeMap::from([(OpaqueSortedValue(4), "unsupported".to_owned())])
 }
@@ -1232,6 +1265,9 @@ impl Repo {
     pub fn differential_nonzero_count(&self) -> std::num::NonZeroU32 { nonzero_count() }
     pub fn differential_native_name(&self) -> std::ffi::OsString { native_name() }
     pub fn differential_map_paths(&self) -> std::collections::BTreeMap<String, Vec<std::path::PathBuf>> { map_paths() }
+    pub fn differential_range(&self, value: std::ops::Range<u32>) -> std::ops::Range<u32> { value }
+    pub fn differential_range_envelope(&self, value: RangeEnvelope) -> RangeEnvelope { value }
+    pub fn differential_range_envelope_default(&self) -> RangeEnvelope { range_envelope() }
     pub fn differential_maybe_nonzero(&self) -> Option<std::num::NonZeroU8> { maybe_nonzero() }
     pub fn differential_small_record(&self) -> SmallRecord<'static> { small_record() }
     pub fn differential_failure(&self) -> std::io::Result<u32> {
@@ -1295,6 +1331,10 @@ impl Repo {
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        for path in ["demo::require_inclusive_range", "demo::unsupported_range"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect("unsupported range item");
+            assert_eq!(item.status, Status::Unresolved, "RangeInclusive and non-integer ranges are not inferred");
+        }
         for path in ["demo::require_map_pairs", "demo::unsupported_map"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("map blocker exists");
             assert_eq!(item.status, Status::Unresolved, "map inputs and opaque keys require a decision");
@@ -1339,7 +1379,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (80, 12),
+            (91, 14),
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1352,6 +1392,9 @@ impl Repo {
         assert!(source.contains("pub struct SmallRecord {") && source.contains("pub ranks: ffi::Vec<u16>"), "borrowed smallvec record fields are copied: {source}");
         assert!(source.contains(".get()"), "nonzero values use safe value access: {source}");
         assert!(source.contains("pub struct BuilderOptions { inner: Option<demo::builder::Options> }"), "an owned value has a persistent service: {source}");
+        assert!(source.contains("pub struct RustRangeU32 { pub start: u32, pub end: u32 }"), "range uses a two-bound half-open record: {source}");
+        assert!(source.contains(".register(builtins_vec!(RustRangeU32))"), "range vector helpers are registered: {source}");
+        assert!(source.contains("pub fn demo_range_identity(") && source.contains("range: RustRangeU32"), "range input uses the typed carrier");
         assert!(source.contains("pub struct DemoMapPairsTuple {") && source.contains("pub struct DemoMapPathsTuple {"), "ordered maps have typed pair records: {source}");
         assert!(source.contains("pub item1: ffi::Vec<ffi::Vec<u8>>"), "nested path vectors preserve values: {source}");
         assert!(source.contains(".register(builtins_vec!(DemoMapPathsTuple))"), "pair vector helpers registered: {source}");
@@ -1441,7 +1484,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (80, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (91, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1520,6 +1563,38 @@ mod tests {
         let ffi::Ok(false) = options.active() else { panic!("factory starts inactive"); };
         let ffi::Ok(()) = options.enable(true) else { panic!("builder changes persisted state"); };
         let ffi::Ok(true) = options.active() else { panic!("state survived the factory borrow"); };
+    }
+    #[test]
+    fn primitive_ranges_roundtrip_exact_half_open_bounds() {
+        use crate::generated::{
+            RustRangeU32, RustRangeI32, RangeSelection, demo_range_identity, demo_range_vec,
+            demo_maybe_range, demo_range_envelope, demo_roundtrip_range_envelope,
+            demo_signed_range, demo_borrowed_range, demo_echo_optional_range,
+        };
+        use interoptopus::ffi;
+        for (start, end) in [(2, 7), (4, 4), (12, 3)] {
+            let ffi::Ok(range) = demo_range_identity(RustRangeU32 { start, end }) else { panic!("range roundtrip"); };
+            assert_eq!((range.start, range.end), (start, end), "range bounds are not normalized");
+        }
+        let ffi::Ok(signed) = demo_signed_range(RustRangeI32 { start: -9, end: -2 }) else { panic!("signed range"); };
+        assert_eq!((signed.start, signed.end), (-9, -2));
+        let ffi::Ok(start) = demo_borrowed_range(RustRangeU32 { start: 8, end: 1 }) else { panic!("borrowed range"); };
+        assert_eq!(start, 8);
+        let ffi::Ok(option) = demo_echo_optional_range(ffi::Option::Some(RustRangeU32 { start: 7, end: 7 })) else { panic!("optional input"); };
+        let ffi::Option::Some(option) = option else { panic!("optional input not forwarded"); };
+        assert_eq!((option.start, option.end), (7, 7));
+        let ranges = [RustRangeU32 { start: 5, end: 10 }, RustRangeU32 { start: 9, end: 2 }];
+        let ffi::Ok(returned) = demo_range_vec(ffi::Slice::from_slice(&ranges)) else { panic!("vector of ranges"); };
+        assert_eq!(returned.into_vec().into_iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(), [(5, 10), (9, 2)]);
+        let ffi::Ok(option) = demo_maybe_range() else { panic!("optional range"); };
+        let ffi::Option::Some(range) = option else { panic!("range missing"); };
+        assert_eq!((range.start, range.end), (4, 9));
+        let ffi::Ok(envelope) = demo_range_envelope() else { panic!("range record"); };
+        assert_eq!((envelope.current.start, envelope.current.end), (2, 7));
+        assert!(matches!(envelope.optional, ffi::Option::Some(RustRangeU32 { start: 5, end: 5 })));
+        let ffi::Ok(envelope) = demo_roundtrip_range_envelope(envelope) else { panic!("range record input"); };
+        let RangeSelection::Partial(ranges) = envelope.selection else { panic!("expected partial ranges"); };
+        assert_eq!(ranges.into_vec().into_iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(), [(8, 12), (1, 3)]);
     }
     #[test]
     fn btree_maps_return_ordered_key_value_snapshots() {

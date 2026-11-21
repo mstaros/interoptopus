@@ -20,6 +20,11 @@ fn main() {
         format!("{key}:{}", paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join(","))
     }).collect::<Vec<_>>();
     println!("map={}", entries.join(";"));
+    let half_open = repo.differential_range(12..3);
+    println!("range={}..{}", half_open.start, half_open.end);
+    let envelope = repo.differential_range_envelope_default();
+    let optional = envelope.optional.expect("optional range");
+    println!("range_record={}..{}|{}..{}", envelope.current.start, envelope.current.end, optional.start, optional.end);
     println!("nonzero={}", repo.differential_nonzero_count().get());
     println!("optional={}", repo.differential_maybe_nonzero().map_or_else(|| "none".to_owned(), |value| value.get().to_string()));
     let record = repo.differential_small_record();
@@ -69,6 +74,13 @@ static class Program
             Console.WriteLine("map=" + string.Join(";", entries));
         }
 
+        var halfOpen = repo.DifferentialRange(new RustRangeU32 { start = 12, end = 3 });
+        Console.WriteLine($"range={halfOpen.start}..{halfOpen.end}");
+        using (var envelope = repo.DifferentialRangeEnvelopeDefault())
+        {
+            var optionalRange = envelope.optional.AsSome();
+            Console.WriteLine($"range_record={envelope.current.start}..{envelope.current.end}|{optionalRange.start}..{optionalRange.end}");
+        }
         Console.WriteLine("nonzero=" + repo.DifferentialNonzeroCount().ToString(CultureInfo.InvariantCulture));
         var optional = repo.DifferentialMaybeNonzero();
         Console.WriteLine("optional=" + optional.AsSome().ToString(CultureInfo.InvariantCulture));

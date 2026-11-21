@@ -121,6 +121,11 @@ pub struct Conversion {
 const STD_TYPES: [(&str, Mapping); 3] =
     [("alloc::string::String", Mapping::String), ("std::path::Path", Mapping::Path), ("std::path::PathBuf", Mapping::Path)];
 
+/// The primitive integer types whose Rust half-open ranges can cross losslessly.
+#[must_use]
+pub fn range_integer(name: &str) -> bool {
+    matches!(name, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize")
+}
 /// The lossless primitive output carrier of a nonzero integer. Inputs are deliberately
 /// not inferred: a foreign integer can be zero and must be validated explicitly.
 #[must_use]
@@ -1119,6 +1124,10 @@ impl<'a> Classifier<'a> {
             ("core::option::Option" | "alloc::boxed::Box", [inner]) => self.value(inner, function, position),
             ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(()),
             ("alloc::vec::Vec", [inner]) => self.value(inner, function, position),
+            // A half-open integer range is exactly two FFI-safe integer bounds.
+            // No normalization or start/end comparison is performed in either direction.
+            ("core::ops::range::Range", [Type::Primitive(integer)])
+                if !self.types.contains_key(&canonical) && range_integer(integer) => Ok(()),
             // SmallVec<[T; N]> becomes an owned vector snapshot on output only.
             ("smallvec::SmallVec", [Type::Array { type_: inner, .. }])
                 if position == Position::Output && !self.types.contains_key(&canonical) => self.value(inner, function, position),
@@ -1161,6 +1170,9 @@ impl<'a> Classifier<'a> {
             Type::Slice(element) if is_byte(element) => Ok(()),
             // A slice parameter crosses as a slice of its items.
             Type::Slice(element) if position == Position::Input => self.value(element, function, position),
+            Type::ResolvedPath(path) if self.renderer.path(path) == "core::ops::range::Range"
+                && !self.types.contains_key(&self.renderer.path(path))
+                && matches!(type_args(path).as_slice(), [Type::Primitive(integer)] if range_integer(integer)) => Ok(()),
             Type::ResolvedPath(path) if position == Position::Output && nonzero_primitive(&self.renderer.path(path)).is_some()
                 && !self.types.contains_key(&self.renderer.path(path)) => Ok(()),
             Type::ResolvedPath(path) if position == Position::Output && self.renderer.path(path) == "std::ffi::os_str::OsString" && !self.types.contains_key(&self.renderer.path(path)) => Ok(()),
@@ -1801,6 +1813,15 @@ mod tests {
         assert_eq!(reasons(Vec::new(), Some(slice(resolved(1, Vec::new()))))[0].category, Category::Borrowed, "a slice result waits");
     }
 
+    #[test]
+    fn half_open_ranges_only_accept_ffi_safe_integer_bounds() {
+        for integer in ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize"] {
+            assert!(range_integer(integer), "{integer} should preserve both bounds");
+        }
+        for other in ["f32", "f64", "char", "bool", "u128", "i128", "String"] {
+            assert!(!range_integer(other), "{other} has no automatic half-open range carrier");
+        }
+    }
     #[test]
     fn built_in_nonzero_carriers_exclude_unsupported_128_bit_types() {
         for (name, carrier) in [

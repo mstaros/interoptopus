@@ -100,7 +100,7 @@ use rustdoc_types::{GenericBound, Path, Type};
 
 use crate::classify::{
     AS_REF_BYTES, Carrier, Class, Classifier, Conversion, DISPLAY, EnumDef, FROM_BYTE_VEC, FROM_BYTES, FROM_STR, HANDLE_PLACEHOLDER, KEY_PLACEHOLDER,
-    Keyed, Mapping, Reason, StructDef, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, nonzero_primitive,
+    Keyed, Mapping, Reason, StructDef, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, nonzero_primitive, range_integer,
 };
 use crate::forbidden::escaped;
 use crate::render::{Renderer, last_segment, type_args};
@@ -183,6 +183,8 @@ struct VectorElement(String);
 struct ConversionRequirements {
     /// Every distinct `ffi::Vec<Element>` needs one native helper set.
     vectors: BTreeSet<VectorElement>,
+    /// Primitive integer types requiring a two-bound half-open FFI range record.
+    ranges: BTreeSet<String>,
 }
 
 impl ConversionRequirements {
@@ -254,6 +256,8 @@ enum Conv {
     Path { borrowed: bool },
     /// A custom mapping through the runtime function it names; `borrowed` passes a reference.
     Custom { function: String, borrowed: bool },
+    /// A primitive half-open `Range<T>`, rebuilt from its start and end fields.
+    Range { borrowed: bool },
     /// A borrowed opaque owned service passed by reference, without transferring ownership.
     OwnedBorrow,
     /// Explicit transfer of an owned Rust value while keeping the FFI service pointer valid.
@@ -456,6 +460,7 @@ impl<'a> Emitter<'a> {
     fn reset(&self) {
         self.used.borrow_mut().clear();
         self.requirements.borrow_mut().vectors.clear();
+        self.requirements.borrow_mut().ranges.clear();
         self.used_owned.borrow_mut().clear();
         self.tuples.borrow_mut().clear();
     }
@@ -464,6 +469,26 @@ impl<'a> Emitter<'a> {
 impl Emitter<'_> {
     fn mapping(&self, canonical: &str) -> Option<Mapping> {
         self.context.classifier.mapping(canonical)
+    }
+
+    /// The public primitive-range carrier, registered once per integer type.
+    /// This does not reinterpret Rust ranges as inclusive or validate their order.
+    fn range_carrier(&self, path: &Path) -> Option<String> {
+        if self.context.renderer.path(path) != "core::ops::range::Range"
+            || self.mapping("core::ops::range::Range").is_some()
+        {
+            return None;
+        }
+        let [Type::Primitive(integer)] = type_args(path).as_slice() else { return None };
+        if !range_integer(integer) { return None; }
+        self.requirements.borrow_mut().ranges.insert(integer.clone());
+        Some(format!("RustRange{}", pascal(integer)))
+    }
+    /// The value of a half-open integer range, preserving both bounds unchanged.
+    fn range_output(&self, path: &Path, value: &str) -> Option<(String, String)> {
+        let name = self.range_carrier(path)?;
+        let converted = format!("{name} {{ start: ({value}).start, end: ({value}).end }}");
+        Some((name, converted))
     }
 
     /// The opaque service name shared by owned declarations and borrowed parameters.
@@ -801,6 +826,9 @@ impl Emitter<'_> {
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok(Input::new(name, Conv::Same)),
             Type::BorrowedRef { is_mutable: false, type_, .. } => self.borrowed_input(function, type_),
             Type::ResolvedPath(path) => {
+                if let Some(carrier) = self.range_carrier(path) {
+                    return Ok(Input::new(&carrier, Conv::Range { borrowed: false }));
+                }
                 let canonical = self.context.renderer.path(path);
                 match (canonical.as_str(), type_args(path).as_slice()) {
                     ("core::option::Option", [inner]) => {
@@ -819,6 +847,7 @@ impl Emitter<'_> {
                                 | Conv::BytesFrom { .. }
                                 | Conv::Parse { .. }
                                 | Conv::Mirror { borrowed: false, .. }
+                                | Conv::Range { borrowed: false }
                         );
                         if !simple {
                             return Err(format!("an optional {}", self.rendered(ty)));
@@ -852,6 +881,9 @@ impl Emitter<'_> {
             Type::Slice(element) if is_byte(element) => Ok(Input::new("ffi::Slice<u8>", Conv::Bytes)),
             Type::Slice(element) => self.slice_input(function, element, true),
             Type::ResolvedPath(path) => {
+                if let Some(carrier) = self.range_carrier(path) {
+                    return Ok(Input::new(&carrier, Conv::Range { borrowed: true }));
+                }
                 let canonical = self.context.renderer.path(path);
                 match self.mapped_input(&canonical, self.mapping(&canonical), true)? {
                     Some(input) => Ok(input),
@@ -900,6 +932,11 @@ impl Emitter<'_> {
     }
 
     fn output_untracked(&self, function: &Function, ty: &Type, value: &str) -> Result<(String, String), String> {
+        if let Type::ResolvedPath(path) = ty
+            && let Some(converted) = self.range_output(path, value)
+        {
+            return Ok(converted);
+        }
         match ty {
             Type::Generic(name) if name == "Self" => self.owner_output(function, value, ty),
             Type::Tuple(types) if types.is_empty() => Ok(("()".to_owned(), value.to_owned())),
@@ -915,7 +952,10 @@ impl Emitter<'_> {
                 Type::Primitive(name) if name == "str" => Ok(text_out(value)),
                 Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("*{value}"))),
                 Type::Slice(element) if is_byte(element) => Ok(bytes_out(value)),
-                Type::ResolvedPath(path) => self.mapped_output(&self.context.renderer.path(path), value, ty),
+                Type::ResolvedPath(path) => self.range_output(path, value).map_or_else(
+                    || self.mapped_output(&self.context.renderer.path(path), value, ty),
+                    Ok,
+                ),
                 Type::Generic(name) if name == "Self" => self.owner_output(function, value, ty),
                 _ => Err(self.rendered(ty)),
             },
@@ -1293,6 +1333,9 @@ impl Emitter<'_> {
     }
 
     fn payload_path(&self, path: &Path, binding: &str, ty: &Type) -> Result<(String, String), String> {
+        if let Some(name) = self.range_carrier(path) {
+            return Ok((name.clone(), format!("{name} {{ start: {binding}.start, end: {binding}.end }}")));
+        }
         let canonical = self.context.renderer.path(path);
         match (canonical.as_str(), type_args(path).as_slice()) {
             ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(bytes_out(binding)),
@@ -1338,10 +1381,26 @@ impl Emitter<'_> {
     }
 
     fn payload_in_untracked(&self, ty: &Type, binding: &str) -> Result<(String, String), String> {
+        if let Type::ResolvedPath(path) = ty
+            && let Some(carrier) = self.range_carrier(path)
+        {
+            return Ok((carrier, format!("std::ops::Range {{ start: {binding}.start, end: {binding}.end }}")));
+        }
         match ty {
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("*{binding}"))),
             Type::ResolvedPath(path) => {
                 let canonical = self.context.renderer.path(path);
+                // A mirrored Vec<Range<T>> reconstructs each original half-open
+                // range from two Copy bounds, without changing their order.
+                if canonical == "alloc::vec::Vec"
+                    && let [Type::ResolvedPath(inner)] = type_args(path).as_slice()
+                    && let Some(carrier) = self.range_carrier(inner)
+                {
+                    return Ok((
+                        format!("ffi::Vec<{carrier}>"),
+                        format!("{binding}.clone().into_vec().into_iter().map(|item| std::ops::Range {{ start: item.start, end: item.end }}).collect()"),
+                    ));
+                }
                 match (canonical.as_str(), type_args(path).as_slice()) {
                     ("alloc::string::String", []) => Ok(("ffi::String".to_owned(), format!("{binding}.as_str().to_owned()"))),
                     ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => {
@@ -1739,12 +1798,17 @@ impl Emitter<'_> {
         let tuples: Vec<&(String, String)> = members.iter().flat_map(|member| member.tuples.iter()).collect();
         // The mirrors come first: writing them collects the records their tuple fields take.
         let mirror_items = self.mirror_items(members)?;
+        let mut ranges = self.requirements.borrow().ranges.clone();
+        for member in members {
+            ranges.extend(member.requirements.ranges.iter().cloned());
+        }
         let mirrors: BTreeSet<String> = members
             .iter()
             .flat_map(|member| member.mirrors.iter())
             .filter_map(|(canonical, _)| self.mirror_name(canonical).ok())
             .chain(tuples.iter().map(|(name, _)| name.clone()))
             .chain(self.field_tuples.borrow().keys().cloned())
+            .chain(ranges.iter().map(|integer| format!("RustRange{}", pascal(integer))))
             .collect();
         // The member plans and mirrored-field plans together own the helper requirements.
         // Legacy targets own standard helpers; generated mode owns all of them.
@@ -1781,6 +1845,14 @@ impl Emitter<'_> {
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "}}");
         out.push_str(&mirror_items);
+        for integer in &ranges {
+            let name = format!("RustRange{}", pascal(integer));
+            let _ = writeln!(out);
+            let _ = writeln!(out, "/// A half-open Rust `Range<{integer}>`; `end` is exclusive.");
+            let _ = writeln!(out, "#[ffi]");
+            let _ = writeln!(out, "#[derive(Clone, Copy)]");
+            let _ = writeln!(out, "pub struct {name} {{ pub start: {integer}, pub end: {integer} }}");
+        }
         for (_, definition) in &tuples {
             out.push_str(definition);
         }
@@ -1923,6 +1995,10 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
         Conv::Parse { try_from, borrowed } => format!("{}{}.map_err(runtime::error)?", if *borrowed { "&" } else { "" }, parse_text(name, *try_from)),
         Conv::Path { borrowed } => format!("{}runtime::path(&{name})?", if *borrowed { "&" } else { "" }),
         Conv::Custom { function, borrowed } => format!("{}runtime::{function}(&{name})?", if *borrowed { "&" } else { "" }),
+        Conv::Range { borrowed } => format!(
+            "{}std::ops::Range {{ start: {name}.start, end: {name}.end }}",
+            if *borrowed { "&" } else { "" }
+        ),
         Conv::OwnedBorrow => format!("{name}.inner.as_ref().expect(\"owned Rust object already consumed\")"),
         Conv::OwnedMove => format!("{name}.inner.take().expect(\"owned Rust object already consumed\")"),
         Conv::Keyed { keyed, key, accessor, borrowed, mutable } => {
@@ -1972,8 +2048,9 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
                 Conv::Path { borrowed } => ("runtime::path(value)".to_owned(), true, if *borrowed { ".as_deref()" } else { "" }),
                 Conv::Custom { function, borrowed } => (format!("runtime::{function}(value)"), true, if *borrowed { ".as_deref()" } else { "" }),
                 Conv::Mirror { function, fallible, .. } => (format!("{function}(value)"), *fallible, ""),
+                Conv::Range { borrowed: false } => ("std::ops::Range { start: value.start, end: value.end }".to_owned(), false, ""),
                 Conv::Option(_) => unreachable!("nested options are rejected when lowering"),
-                Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::OwnedMove | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } => {
+                Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::OwnedMove | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } | Conv::Range { borrowed: true } => {
                     unreachable!("only simple optional parameters pass lowering")
                 }
             };
@@ -1994,6 +2071,7 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
 fn element_adapter(conv: &Conv) -> Option<(String, bool)> {
     Some(match conv {
         Conv::Same => (".copied()".to_owned(), false),
+        Conv::Range { borrowed: false } => (".map(|value| std::ops::Range { start: value.start, end: value.end })".to_owned(), false),
         Conv::Str => (".map(|value| value.as_str())".to_owned(), false),
         Conv::Text => (".map(|value| value.as_str().to_owned())".to_owned(), false),
         Conv::Bytes => (".map(|value| value.as_slice())".to_owned(), false),

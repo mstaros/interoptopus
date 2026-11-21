@@ -249,6 +249,18 @@ and ownership. This works through `Option` and `Result` envelopes. A map
 parameter, an unsupported element, or an arbitrary map inside a record
 still requires a decision. No mutable managed dictionary is inferred;
 generated vector helpers follow the configured inventory mode.
+`core::ops::range::Range<T>` for supported primitive signed/unsigned integer
+types automatically crosses as a generated `RustRangeT` record with `start`
+and `end` fields (for example, `Range<u32>` becomes `RustRangeU32`).
+Both fields are copied exactly in **both** directions: `start` is inclusive
+and `end` is exclusive, with no implicit one-based conversion, bounds
+comparison, clamping, or normalization. Empty and reversed ranges remain
+unchanged. This applies to direct and borrowed parameters, direct results,
+`Option<Range<T>>`, and range fields in mirrors and `Vec<Range<T>>`.
+One carrier definition is emitted per integer type, with vector helpers
+registered for generated range records. `RangeInclusive<T>`, non-integer
+element types, and 128-bit integers remain unsupported; they are not
+silently coerced into half-open ranges.
 **Vector helper ownership (optional).** The manifest defaults to the legacy
 `"vector_helpers": "manual"` mode: a target registers standard vector
 helpers through `builtins_vec!(T)` and the generated module registers only
