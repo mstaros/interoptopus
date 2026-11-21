@@ -862,10 +862,13 @@ impl<'a> Classifier<'a> {
         Verdict { class, reasons }
     }
 
-    /// Resolves type aliases and selects concrete option arguments for `Into<Option<T>>` inputs.
+    /// Resolves aliases, concrete option arguments and the record returned by a `Self` factory.
     #[must_use]
     pub fn transparent(&self, function: &Function) -> Function {
         let mut function = function.clone();
+        if let Some(owner) = self.factory_record(&function) {
+            function.output = Some(Type::ResolvedPath(Path { path: owner.to_owned(), id: UNKNOWN_ID, args: None }));
+        }
         for (_, ty) in &mut function.params {
             let bounds = match &*ty {
                 Type::ImplTrait(bounds) if !function.has_other_bounds => bounds.as_slice(),
@@ -876,6 +879,24 @@ impl<'a> Classifier<'a> {
         }
         function.output = function.output.map(|output| self.implementations.resolve_mapped(&output, self.renderer, &self.types));
         function
+    }
+
+    /// The record declaring an inherent factory whose result is written as bare `Self`.
+    pub(crate) fn factory_record<'f>(&self, function: &'f Function) -> Option<&'f str> {
+        let owner = function.owner.as_deref()?;
+        if function.receiver != Receiver::None
+            || !matches!(&function.output, Some(Type::Generic(name)) if name == "Self")
+            || self.owner_mapping(function).is_some()
+            || function.has_other_bounds
+        {
+            return None;
+        }
+        self.implementations.struct_def(owner)?;
+        // Calling the factory without a turbofish requires its type parameters to be
+        // determined by inputs the facade can lower.
+        function.generics.keys()
+            .all(|param| function.params.iter().any(|(_, ty)| matches!(ty, Type::Generic(name) if name == param)))
+            .then_some(owner)
     }
 
     /// An `Option<T>` satisfies `Into<Option<T>>` by identity. Leave additional bounds to
@@ -1821,6 +1842,28 @@ mod tests {
             .with_struct("demo::Holder", holder)
             .with_struct("demo::Entry", entry)
             .with_struct("demo::Open", open)
+    }
+
+    #[test]
+    fn record_factories_follow_the_declaring_type_and_its_mappings() {
+        let renderer = renderer();
+        let implementations = records();
+        let overrides = BTreeMap::from([("demo::Repo".to_owned(), Mapping::Handle)]);
+        let classifier = Classifier::new(&renderer, &overrides, &[], &implementations);
+        let factory = |owner: &str, receiver| Function {
+            path: format!("{owner}::preset"),
+            name: "preset".to_owned(),
+            owner: Some(owner.to_owned()),
+            owner_public: Some(owner.to_owned()),
+            ..method(receiver, Vec::new(), Some(Type::Generic("Self".to_owned())))
+        };
+        assert_eq!(classifier.classify(&factory("demo::Stats", Receiver::None)).class, Class::Automatic);
+        assert_eq!(classifier.classify(&factory("demo::Holder", Receiver::None)).class, Class::Decision);
+        assert_eq!(classifier.classify(&factory("demo::Stats", Receiver::Shared)).class, Class::Decision);
+        let mappings = BTreeMap::from([("demo::Stats".to_owned(), Mapping::Owned)]);
+        let classifier = Classifier::new(&renderer, &mappings, &[], &implementations);
+        let mapped = factory("demo::Stats", Receiver::None);
+        assert_eq!(classifier.transparent(&mapped).output, mapped.output);
     }
 
     #[test]

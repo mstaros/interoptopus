@@ -689,8 +689,8 @@ impl Emitter<'_> {
         })))
     }
     #[allow(clippy::too_many_lines)]
-    fn member(&self, function: &Function) -> Result<Planned, String> {
-        let function = &self.context.classifier.transparent(function);
+    fn member(&self, declared: &Function) -> Result<Planned, String> {
+        let function = &self.context.classifier.transparent(declared);
         self.reset();
         if let Some(path) = [&function.owner, &function.owner_public].into_iter().flatten().find(|path| self.mapping(path) == Some(Mapping::Owned)) {
             return self.owned_member(function, path);
@@ -704,7 +704,10 @@ impl Emitter<'_> {
         }
         // Associated functions of a keyed type have no key to rebuild from; they are free functions.
         let keyed_owner = self.keyed_owner(function).filter(|_| function.receiver != Receiver::None);
+        let record_factory = self.context.classifier.factory_record(declared).is_some();
         let rank = match (owner, &keyed_owner) {
+            // An existing export keeps its name if flattening a record factory produces the same symbol.
+            _ if record_factory => 4,
             (_, Some(_)) => 3,
             (None, None) => 0,
             (Some(owner), None) if last_segment(owner) == self.service => 1,
@@ -794,19 +797,20 @@ impl Emitter<'_> {
         } else if let Some((_, _, fallible)) = &owned_constructor {
             let value = if *fallible { format!("{call}.map_err(runtime::error)?") } else { call };
             let holder = format!("Self {{ inner: Some({value}) }}");
-            (Place::Owned, escaped(&free_name(&function.path)), "", "Self".to_owned(), holder)
+            (Place::Owned, escaped(&free_name(&function.path, false)), "", "Self".to_owned(), holder)
         } else {
             let unit = Type::Tuple(Vec::new());
-            let base = if method { member_name.clone() } else { free_name(&function.path) };
+            let base = if method { member_name } else { free_name(&function.path, record_factory) };
+            let name = escaped(&base);
             *self.current.borrow_mut() = (base, item_path(&function.path).to_owned());
             let (returns, value) = self.output(function, function.output.as_ref().unwrap_or(&unit), &call)?;
             if persistent {
                 let accessor = accessor.as_deref().unwrap_or_default();
-                (Place::Service, escaped(&member_name), "&mut self", returns, format!("self.inner.update(|{accessor}| Ok({value}))?"))
+                (Place::Service, name, "&mut self", returns, format!("self.inner.update(|{accessor}| Ok({value}))?"))
             } else if method {
-                (Place::Service, escaped(&member_name), "&self", returns, value)
+                (Place::Service, name, "&self", returns, value)
             } else {
-                (Place::Free, escaped(&free_name(&function.path)), "", returns, value)
+                (Place::Free, name, "", returns, value)
             }
         };
         let mut parameters = declarations;
@@ -2158,8 +2162,9 @@ fn item_path(path: &str) -> &str {
 }
 
 /// The free-function name for a surface path, such as `demo_env_agent` for `demo::env::agent`.
-fn free_name(path: &str) -> String {
-    let base = item_path(path).replace("::", "_");
+fn free_name(path: &str, record_factory: bool) -> String {
+    let parts = item_path(path);
+    let base = if record_factory { parts.split("::").map(snake).collect::<Vec<_>>().join("_") } else { parts.replace("::", "_") };
     path.split_once('#').map_or_else(|| base.clone(), |(_, suffix)| format!("{base}_{suffix}"))
 }
 
@@ -2995,13 +3000,15 @@ mod tests {
     fn other_name_clashes_are_decisions() {
         let renderer = renderer();
         let types = types();
-        let implementations = Implementations::default();
+        let implementations = records();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
         let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let flag = || Some(Type::Primitive("bool".to_owned()));
         let functions = [
             function("demo::Repo::head_id", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(ty(11))),
             function("demo::Head::id", Some("demo::Head"), Receiver::Shared, Vec::new(), Some(ty(11))),
+            function("demo::Stats::preset", Some("demo::Stats"), Receiver::None, Vec::new(), Some(Type::Generic("Self".to_owned()))),
+            function("demo::stats_preset", None, Receiver::None, Vec::new(), flag()),
             function("demo::a_b::c", None, Receiver::None, Vec::new(), flag()),
             function("demo::a::b_c", None, Receiver::None, Vec::new(), flag()),
             function("demo::Repo::git_dir", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(shared(ty(2)))),
@@ -3011,6 +3018,7 @@ mod tests {
         let expected = BTreeMap::from([
             ("demo::Head::id".to_owned(), "its member name `head_id` is taken by `demo::Repo::head_id`".to_owned()),
             ("demo::a::b_c".to_owned(), "its member name `demo_a_b_c` is taken by `demo::a_b::c`".to_owned()),
+            ("demo::Stats::preset".to_owned(), "its member name `demo_stats_preset` is taken by `demo::stats_preset`".to_owned()),
         ]);
         assert_eq!(clashes(&functions, &context), expected, "the same method of another handle type is a duplicate, not a clash");
         assert_eq!(emit(&functions, &context).unwrap_err().0, "demo::Head::id", "generation refuses a clash analysis did not settle");
@@ -3050,8 +3058,9 @@ mod tests {
 
     #[test]
     fn names_follow_rust_paths() {
-        assert_eq!(free_name("demo::env::agent"), "demo_env_agent");
-        assert_eq!(free_name("demo::open#2"), "demo_open_2");
+        assert_eq!(free_name("demo::env::agent", false), "demo_env_agent");
+        assert_eq!(free_name("demo::PathOptions::open#2", false), "demo_PathOptions_open_2");
+        assert_eq!(free_name("demo::PathOptions::open#2", true), "demo_path_options_open_2");
         assert_eq!(rust_path("demo::admin::move::Options"), "demo::admin::r#move::Options");
         assert_eq!(snake("ThreadSafeStore"), "thread_safe_store");
         assert_eq!(parameter_name("_", 3), "arg3");

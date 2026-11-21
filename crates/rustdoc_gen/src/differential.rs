@@ -30,6 +30,11 @@ fn main() {
         let path = repo.differential_optional_path(input.map(std::path::PathBuf::from));
         println!("optional_path={}", path.map_or_else(|| "none".to_owned(), |p| format!("some({})", p.display())));
     }
+    for options in [demo::PathOptions::temporary(), demo::PathOptions::indexed("café")] {
+        let options = repo.differential_paths(options);
+        let index = options.index_output.map_or_else(|| "none".to_owned(), |p| p.display().to_string());
+        println!("factory={}|{index}", options.base_path.display());
+    }
     let half_open = repo.differential_range(12..3);
     println!("range={}..{}", half_open.start, half_open.end);
     let envelope = repo.differential_range_envelope_default();
@@ -107,6 +112,18 @@ static class Program
             using var bytes = Encoding.UTF8.GetBytes(input ?? "").Slice();
             using var optionalPath = repo.DifferentialOptionalPath(input is null ? OptionSliceByte.None : OptionSliceByte.Some(bytes));
             Console.WriteLine("optional_path=" + (optionalPath.IsNone ? "none" : $"some({Encoding.UTF8.GetString(optionalPath.AsSome().ToArray())})"));
+        }
+
+        using (var directory = Encoding.UTF8.GetBytes("café").Slice())
+        using (var temporary = Interop.demo_path_options_temporary().AsOk())
+        using (var indexed = Interop.demo_path_options_indexed(directory).AsOk())
+        {
+            foreach (var preset in new[] { temporary, indexed })
+            {
+                using var options = repo.DifferentialPaths(preset);
+                var index = options.index_output.IsNone ? "none" : Encoding.UTF8.GetString(options.index_output.AsSome().ToArray());
+                Console.WriteLine($"factory={Encoding.UTF8.GetString(options.base_path.ToArray())}|{index}");
+            }
         }
 
         var halfOpen = repo.DifferentialRange(new RustRangeU32 { start = 12, end = 3 });

@@ -1052,6 +1052,22 @@ pub struct PathOptions {
     pub index_output: Option<std::path::PathBuf>,
 }
 
+impl PathOptions {
+    pub fn temporary() -> Self {
+        Self { base_path: "temp".into(), index_output: None }
+    }
+
+    pub fn indexed<P: AsRef<std::path::Path>>(directory: P) -> Self {
+        let directory = directory.as_ref();
+        Self { base_path: directory.to_owned(), index_output: Some(directory.join("index")) }
+    }
+
+    pub fn typed_default<T: Default>() -> Self {
+        let _ = T::default();
+        Self::temporary()
+    }
+}
+
 pub struct NativeRecord {
     pub program: std::ffi::OsString,
     pub fallback: Option<std::ffi::OsString>,
@@ -1416,6 +1432,14 @@ impl Repo {
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        for path in ["demo::PathOptions::temporary", "demo::PathOptions::indexed"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect("record factory");
+            assert_eq!(item.status, Status::Ready, "{path}: {:?}", item.reasons);
+            assert!(item.signature.ends_with(" -> Self"), "the manifest preserves the Rust signature");
+        }
+        let typed_default = manifest.items.iter().find(|item| item.path == "demo::PathOptions::typed_default").expect("generic factory");
+        assert_eq!(typed_default.status, Status::Unresolved, "the caller has to choose T");
+
         let paths = manifest.items.iter().find(|item| item.path == "demo::Repo::differential_paths").expect("path record method");
         assert_eq!(paths.status, Status::Ready, "path record input should be automatic: {:?}", paths.reasons);
         for path in ["demo::constrained_option", "demo::higher_ranked_option", "demo::static_option_alias"] {
@@ -1474,7 +1498,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (99, 21),
+            (101, 22),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1579,7 +1603,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (99, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (101, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
