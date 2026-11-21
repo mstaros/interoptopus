@@ -487,7 +487,7 @@ impl Emitter<'_> {
     /// The value of a half-open integer range, preserving both bounds unchanged.
     fn range_output(&self, path: &Path, value: &str) -> Option<(String, String)> {
         let name = self.range_carrier(path)?;
-        let converted = format!("{name} {{ start: ({value}).start, end: ({value}).end }}");
+        let converted = format!("match {value} {{ range => {name} {{ start: range.start, end: range.end }} }}");
         Some((name, converted))
     }
 

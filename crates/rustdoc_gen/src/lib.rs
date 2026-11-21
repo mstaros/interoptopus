@@ -1125,7 +1125,7 @@ pub fn range_vec(ranges: Vec<std::ops::Range<u32>>) -> Vec<std::ops::Range<u32>>
 
 pub fn signed_range(range: std::ops::Range<i32>) -> std::ops::Range<i32> { range }
 
-pub fn borrowed_range(range: &std::ops::Range<u32>) -> u32 { range.start }
+pub fn borrowed_range(range: &std::ops::Range<u32>) -> std::io::Result<&std::ops::Range<u32>> { Ok(range) }
 
 pub fn echo_optional_range(range: Option<std::ops::Range<u32>>) -> Option<std::ops::Range<u32>> { range }
 
@@ -1265,7 +1265,14 @@ impl Repo {
     pub fn differential_nonzero_count(&self) -> std::num::NonZeroU32 { nonzero_count() }
     pub fn differential_native_name(&self) -> std::ffi::OsString { native_name() }
     pub fn differential_map_paths(&self) -> std::collections::BTreeMap<String, Vec<std::path::PathBuf>> { map_paths() }
-    pub fn differential_range(&self, value: std::ops::Range<u32>) -> std::ops::Range<u32> { value }
+    pub fn differential_range(&self, value: std::ops::Range<u32>) -> std::ops::Range<u32> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // A second call while copying the bounds changes the differential transcript.
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let offset = CALLS.fetch_add(1, Ordering::Relaxed);
+        value.start.wrapping_add(offset)..value.end.wrapping_add(offset)
+    }
     pub fn differential_range_envelope(&self, value: RangeEnvelope) -> RangeEnvelope { value }
     pub fn differential_range_envelope_default(&self) -> RangeEnvelope { range_envelope() }
     pub fn differential_maybe_nonzero(&self) -> Option<std::num::NonZeroU8> { maybe_nonzero() }
@@ -1578,8 +1585,8 @@ mod tests {
         }
         let ffi::Ok(signed) = demo_signed_range(RustRangeI32 { start: -9, end: -2 }) else { panic!("signed range"); };
         assert_eq!((signed.start, signed.end), (-9, -2));
-        let ffi::Ok(start) = demo_borrowed_range(RustRangeU32 { start: 8, end: 1 }) else { panic!("borrowed range"); };
-        assert_eq!(start, 8);
+        let ffi::Ok(borrowed) = demo_borrowed_range(RustRangeU32 { start: 8, end: 1 }) else { panic!("borrowed range"); };
+        assert_eq!((borrowed.start, borrowed.end), (8, 1));
         let ffi::Ok(option) = demo_echo_optional_range(ffi::Option::Some(RustRangeU32 { start: 7, end: 7 })) else { panic!("optional input"); };
         let ffi::Option::Some(option) = option else { panic!("optional input not forwarded"); };
         assert_eq!((option.start, option.end), (7, 7));
