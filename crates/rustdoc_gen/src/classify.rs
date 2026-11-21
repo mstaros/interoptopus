@@ -862,16 +862,43 @@ impl<'a> Classifier<'a> {
         Verdict { class, reasons }
     }
 
-    /// `function` with its parameter and result types seen through aliases (see
-    /// [`Implementations::resolve`]).
+    /// Resolves type aliases and selects concrete option arguments for `Into<Option<T>>` inputs.
     #[must_use]
     pub fn transparent(&self, function: &Function) -> Function {
         let mut function = function.clone();
         for (_, ty) in &mut function.params {
-            *ty = self.implementations.resolve_mapped(ty, self.renderer, &self.types);
+            let bounds = match &*ty {
+                Type::ImplTrait(bounds) if !function.has_other_bounds => bounds.as_slice(),
+                Type::Generic(name) if !function.has_other_bounds => function.generics.get(name).map_or(&[][..], Vec::as_slice),
+                _ => &[],
+            };
+            *ty = self.into_option_target(bounds).unwrap_or_else(|| self.implementations.resolve_mapped(ty, self.renderer, &self.types));
         }
         function.output = function.output.map(|output| self.implementations.resolve_mapped(&output, self.renderer, &self.types));
         function
+    }
+
+    /// An `Option<T>` satisfies `Into<Option<T>>` by identity. Leave additional bounds to
+    /// the generic classifier, which must prove that its chosen argument satisfies them all.
+    fn into_option_target(&self, bounds: &[GenericBound]) -> Option<Type> {
+        let [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }] = bounds else { return None };
+        if !generic_params.is_empty() || self.renderer.path(trait_) != INTO {
+            return None;
+        }
+        let args = type_args(trait_);
+        let [argument] = args.as_slice() else { return None };
+        let target = self.implementations.resolve_mapped(argument, self.renderer, &self.types);
+        let Type::ResolvedPath(path) = &target else { return None };
+        if self.renderer.path(path) != "core::option::Option" {
+            return None;
+        }
+        // FFI borrows live for this call. Alias expansion substitutes types but cannot
+        // prove the lifetime of a reference hidden behind an alias.
+        if matches!(type_args(path).as_slice(), [Type::BorrowedRef { lifetime, .. }]
+            if lifetime.as_deref() == Some("'static") || &target != *argument) {
+            return None;
+        }
+        Some(target)
     }
 
     /// The mapping of a canonical type path, if any.
@@ -1677,6 +1704,7 @@ mod tests {
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),
             output,
             generics: BTreeMap::new(),
+            has_other_bounds: false,
             consts: Vec::new(),
             deprecated: false,
             is_async: false,
@@ -2098,6 +2126,20 @@ mod tests {
         let GenericBound::TraitBound { trait_, generic_params, .. } = bound(27, Vec::new()) else { unreachable!("a trait bound") };
         let maybe_sized = GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::Maybe };
         assert_eq!(classifier.conversion(&[bytes_like[0].clone(), maybe_sized]), Some(Conversion { mapping: Mapping::Bytes, borrowed: true }), "?Sized does not constrain");
+    }
+
+    #[test]
+    fn into_option_requires_a_supported_input_and_the_exact_bound() {
+        let size = Type::Primitive("usize".to_owned());
+        let option = |inner| resolved(6, vec![GenericArg::Type(inner)]);
+        let conversion = |trait_id, inner| bound(trait_id, vec![GenericArg::Type(option(inner))]);
+        let verdict = |bounds| classify(&method(Receiver::Shared, vec![("input", Type::ImplTrait(bounds))], None)).class;
+        assert_eq!(verdict(vec![conversion(31, size.clone())]), Class::Automatic);
+        assert_eq!(verdict(vec![conversion(28, size.clone())]), Class::Decision, "TryInto may fail");
+        assert_eq!(verdict(vec![conversion(31, size), bound(12, Vec::new())]), Class::Decision, "an additional constraint has to hold");
+        assert_eq!(verdict(vec![conversion(31, resolved(8, Vec::new()))]), Class::Decision, "the payload has no input mapping");
+        let static_text = Type::BorrowedRef { lifetime: Some("'static".to_owned()), is_mutable: false, type_: Box::new(Type::Primitive("str".to_owned())) };
+        assert_eq!(verdict(vec![conversion(31, static_text)]), Class::Decision);
     }
 
     #[test]

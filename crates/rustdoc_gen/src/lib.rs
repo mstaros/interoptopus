@@ -1159,6 +1159,25 @@ pub struct FlagRecord {
     pub signed_mask: Option<flags::SignedModes>,
 }
 
+pub fn borrowed_options<'a>(
+    path: impl Into<Option<&'a std::path::Path>>,
+    buffer: impl Into<Option<&'a std::path::PathBuf>>,
+    bits: impl Into<Option<&'a Bits>>,
+) -> bool {
+    path.into() == buffer.into().map(|path| path.as_path()) && bits.into().is_some_and(|bits| bits.0 == 7)
+}
+
+pub fn constrained_option<I>(_: I)
+where I: Into<Option<usize>>, Option<I>: IntoIterator<Item = usize> {}
+
+pub type TextRef<'a> = &'a str;
+pub fn static_option_alias(_: impl Into<Option<TextRef<'static>>>) {}
+
+pub fn higher_ranked_option<I>(_: I) where for<'a> I: Into<Option<&'a str>> {}
+
+pub type OptionalPath = Option<std::path::PathBuf>;
+pub fn optional_name(name: impl Into<Option<Name>>) -> Option<String> { name.into().map(|name| name.0) }
+
 pub fn require_flags(_: flags::Modes) {}
 pub fn wide_flags() -> flags::WideModes { flags::WideModes::HIGH }
 pub fn handwritten_flags() -> flags::Handwritten { flags::Handwritten::default() }
@@ -1308,6 +1327,11 @@ impl Repo {
     }
 
     /// Differential fixture APIs exercise public generated C# service methods.
+    pub fn differential_optional_size(&mut self, size: impl Into<Option<usize>>) -> Option<usize> { size.into() }
+    pub fn differential_optional_path<P>(&self, path: P) -> Option<std::path::PathBuf>
+    where P: Into<OptionalPath> {
+        path.into()
+    }
     pub fn differential_small_numbers(&self) -> smallvec::SmallVec<[u32; 3]> { small_numbers() }
     pub fn differential_sorted_numbers(&self) -> std::collections::BTreeSet<u32> { sorted_numbers() }
     pub fn differential_flags(&self, mask: u32) -> flags::Modes { flags::Modes::from_bits_retain(mask) }
@@ -1394,6 +1418,10 @@ impl Repo {
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let paths = manifest.items.iter().find(|item| item.path == "demo::Repo::differential_paths").expect("path record method");
         assert_eq!(paths.status, Status::Ready, "path record input should be automatic: {:?}", paths.reasons);
+        for path in ["demo::constrained_option", "demo::higher_ranked_option", "demo::static_option_alias"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect("constrained option input");
+            assert_eq!(item.status, Status::Unresolved, "{path} has obligations beyond Into<Option<T>>");
+        }
         for path in ["demo::require_inclusive_range", "demo::unsupported_range"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("unsupported range item");
             assert_eq!(item.status, Status::Unresolved, "RangeInclusive and non-integer ranges are not inferred");
@@ -1446,7 +1474,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (95, 18),
+            (99, 21),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1551,7 +1579,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (95, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (99, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1631,6 +1659,21 @@ mod tests {
         let ffi::Ok(()) = options.enable(true) else { panic!("builder changes persisted state"); };
         let ffi::Ok(true) = options.active() else { panic!("state survived the factory borrow"); };
     }
+    #[test]
+    fn into_option_inputs_keep_the_inner_conversion() {
+        use crate::generated::{Repo, demo_optional_name};
+        use interoptopus::ffi;
+        let ffi::Ok(repo) = Repo::open(ffi::Slice::from_slice(b".")) else { panic!("repo constructor"); };
+        let invalid = ffi::Option::Some(ffi::Slice::from_slice(&[0xff]));
+        assert!(matches!(repo.differential_optional_path(invalid), ffi::Err(crate::runtime::Error::Fail)));
+        assert!(matches!(demo_optional_name(ffi::Option::None), ffi::Ok(ffi::Option::None)));
+        let empty = ffi::Option::Some(ffi::String::from_string(String::new()));
+        let ffi::Ok(ffi::Option::Some(name)) = demo_optional_name(empty) else { panic!("expected a present empty name") };
+        assert_eq!(name.as_str(), "");
+        let path = || ffi::Option::Some(ffi::Slice::from_slice(b"relative"));
+        assert!(matches!(crate::generated::demo_borrowed_options(path(), path(), ffi::Option::Some(7)), ffi::Ok(true)));
+    }
+
     #[test]
     fn path_fields_use_the_runtime_decoder() {
         use crate::generated::{PathOptions, Repo, Target};

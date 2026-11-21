@@ -44,6 +44,8 @@ pub struct Function {
     pub output: Option<Type>,
     /// Bounds of each declared generic type parameter, from its declaration and `where` clauses.
     pub generics: BTreeMap<String, Vec<GenericBound>>,
+    /// Bounds on lifetimes, compound types or higher-ranked predicates that `generics` cannot express.
+    pub has_other_bounds: bool,
     /// Declared const generic parameters and their types; the facade has no value for them.
     pub consts: Vec<(String, Type)>,
     /// Whether the item is deprecated.
@@ -199,6 +201,9 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
         params: params.to_vec(),
         output: function.sig.output.clone(),
         generics: generic_bounds(function),
+        has_other_bounds: function.generics.where_predicates.iter().any(|predicate| {
+            !matches!(predicate, WherePredicate::BoundPredicate { type_: Type::Generic(_), generic_params, .. } if generic_params.is_empty())
+        }) || function.generics.params.iter().any(|p| matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if !outlives.is_empty())),
         consts: const_generics(function),
         deprecated: item.deprecation.is_some(),
         is_async: function.header.is_async,

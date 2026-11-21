@@ -2049,8 +2049,9 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
                 Conv::Parse { try_from, borrowed } => {
                     (format!("{}.map_err(runtime::error)", parse_text("value", *try_from)), true, if *borrowed { ".as_ref()" } else { "" })
                 }
-                Conv::Path { borrowed } => ("runtime::path(value)".to_owned(), true, if *borrowed { ".as_deref()" } else { "" }),
-                Conv::Custom { function, borrowed } => (format!("runtime::{function}(value)"), true, if *borrowed { ".as_deref()" } else { "" }),
+                // Coerce the reference inside Some so either &PathBuf or &Path can be passed.
+                Conv::Path { borrowed } => ("runtime::path(value)".to_owned(), true, if *borrowed { ".as_ref().map(|value| value as &_)" } else { "" }),
+                Conv::Custom { function, borrowed } => (format!("runtime::{function}(value)"), true, if *borrowed { ".as_ref().map(|value| value as &_)" } else { "" }),
                 Conv::Mirror { function, fallible, .. } => (format!("{function}(value)"), *fallible, ""),
                 Conv::Range { borrowed: false } => ("std::ops::Range { start: value.start, end: value.end }".to_owned(), false, ""),
                 Conv::Option(_) => unreachable!("nested options are rejected when lowering"),
@@ -2281,6 +2282,7 @@ mod tests {
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),
             output,
             generics: BTreeMap::new(),
+            has_other_bounds: false,
             consts: Vec::new(),
             deprecated: false,
             is_async: false,

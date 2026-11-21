@@ -12,7 +12,7 @@ fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
     items.into_iter().map(|value| value.to_string()).collect::<Vec<_>>().join(",")
 }
 fn main() {
-    let repo = demo::open(".").expect("native Repo");
+    let mut repo = demo::open(".").expect("native Repo");
     println!("smallvec={}", csv(repo.differential_small_numbers()));
     println!("btree={}", csv(repo.differential_sorted_numbers()));
     let map = repo.differential_map_paths();
@@ -20,10 +20,15 @@ fn main() {
         format!("{key}:{}", paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join(","))
     }).collect::<Vec<_>>();
     println!("map={}", entries.join(";"));
+    for input in [None, Some(0), Some(4096), Some(usize::MAX)] {
+        println!("optional_size={:?}", repo.differential_optional_size(input));
+    }
     for input in [None, Some(""), Some("café/leaf")] {
         let paths = repo.differential_paths(demo::PathOptions { base_path: "base".into(), index_output: input.map(Into::into) });
         let output = paths.index_output.map_or_else(|| "none".to_owned(), |p| format!("some({})", p.display()));
         println!("path_fields={}|{output}", paths.base_path.display());
+        let path = repo.differential_optional_path(input.map(std::path::PathBuf::from));
+        println!("optional_path={}", path.map_or_else(|| "none".to_owned(), |p| format!("some({})", p.display())));
     }
     let half_open = repo.differential_range(12..3);
     println!("range={}..{}", half_open.start, half_open.end);
@@ -84,6 +89,12 @@ static class Program
             Console.WriteLine("map=" + string.Join(";", entries));
         }
 
+        foreach (var input in new[] { OptionNuint.None, OptionNuint.Some(0), OptionNuint.Some(4096), OptionNuint.Some(nuint.MaxValue) })
+        {
+            var size = repo.DifferentialOptionalSize(input);
+            Console.WriteLine("optional_size=" + (size.IsNone ? "None" : $"Some({size.AsSome()})"));
+        }
+
         foreach (var input in new string?[] { null, "", "café/leaf" })
         {
             using var options = new PathOptions {
@@ -93,6 +104,9 @@ static class Program
             using var paths = repo.DifferentialPaths(options);
             var output = paths.index_output.IsNone ? "none" : $"some({Encoding.UTF8.GetString(paths.index_output.AsSome().ToArray())})";
             Console.WriteLine($"path_fields={Encoding.UTF8.GetString(paths.base_path.ToArray())}|{output}");
+            using var bytes = Encoding.UTF8.GetBytes(input ?? "").Slice();
+            using var optionalPath = repo.DifferentialOptionalPath(input is null ? OptionSliceByte.None : OptionSliceByte.Some(bytes));
+            Console.WriteLine("optional_path=" + (optionalPath.IsNone ? "none" : $"some({Encoding.UTF8.GetString(optionalPath.AsSome().ToArray())})"));
         }
 
         var halfOpen = repo.DifferentialRange(new RustRangeU32 { start = 12, end = 3 });

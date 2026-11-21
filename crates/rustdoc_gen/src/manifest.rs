@@ -436,6 +436,7 @@ mod tests {
             params: Vec::new(),
             output: Some(Type::Primitive("bool".to_owned())),
             generics: BTreeMap::new(),
+            has_other_bounds: false,
             consts: Vec::new(),
             deprecated: false,
             is_async: false,
