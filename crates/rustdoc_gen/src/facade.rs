@@ -44,7 +44,8 @@
 //! A public struct whose named fields are all public crosses the same way, as a record: its mirror
 //! has the same fields, `to_<mirror>` copies them, and `from_<mirror>` builds an owned struct that
 //! is not `#[non_exhaustive]` from primitives, text, bytes, parsed text, custom values with a text
-//! or number carrier, options and nested mirrors. A `from_<mirror>` returns a `Result` when a
+//! or number carrier, options and nested mirrors. A direct or optional record can also borrow
+//! text and bytes from the mirror for the duration of the call. A `from_<mirror>` returns a `Result` when a
 //! payload or field parses. A result's mirror leaves out a shared reference back to the runtime
 //! handle, which the caller holds, and copies `Vec` fields item by item. A tuple result crosses
 //! as a record generated for it, named after the member (`PairTuple` for a member `pair`), with
@@ -1300,14 +1301,14 @@ impl Emitter<'_> {
         let name = self.mirror_name(canonical)?;
         let mut fallible = false;
         if let Some(def) = structure {
-            if def.borrows {
-                return Err(format!("`{canonical}` borrows, so it crosses as a result only"));
+            if def.borrows && !self.context.classifier.can_borrow_record(def) {
+                return Err(format!("`{canonical}` cannot borrow its fields from the input mirror"));
             }
             if !def.constructible {
                 return Err(format!("`{canonical}` is `#[non_exhaustive]`, so its mirror cannot build it"));
             }
             for (field, ty) in &def.fields {
-                let (_, convert) = self.payload_in(ty, "field").map_err(|why| format!("`{canonical}`, field `{field}`: {why}"))?;
+                let (_, convert) = self.struct_field_in(def, ty, "field").map_err(|why| format!("`{canonical}`, field `{field}`: {why}"))?;
                 fallible |= convert.contains('?');
             }
         }
@@ -1461,6 +1462,20 @@ impl Emitter<'_> {
         };
         Ok((format!("ffi::Vec<{ffi}>"), format!("ffi::Vec::from_vec({collected})")))
     }
+    /// A borrowed record lends text and bytes directly from its existing mirror.
+    fn struct_field_in(&self, def: &StructDef, ty: &Type, binding: &str) -> Result<(String, String), String> {
+        if def.borrows && let Type::BorrowedRef { type_, .. } = ty {
+            return match type_.as_ref() {
+                Type::Primitive(name) if name == "str" => Ok(("ffi::String".to_owned(), format!("{binding}.as_str()"))),
+                Type::Slice(element) if is_byte(element) => Ok(("ffi::Vec<u8>".to_owned(), format!("{binding}.as_slice()"))),
+                Type::ResolvedPath(path) if self.mapping(&self.context.renderer.path(path)) == Some(Mapping::Bytes) =>
+                    Ok(("ffi::Vec<u8>".to_owned(), format!("{binding}.as_slice().into()"))),
+                _ => Err(self.rendered(ty)),
+            };
+        }
+        self.payload_in(ty, binding)
+    }
+
     /// The FFI type of a field built back from a mirror and its conversion from `binding`, a
     /// reference to the mirror's field.
     fn payload_in(&self, ty: &Type, binding: &str) -> Result<(String, String), String> {
@@ -1675,18 +1690,19 @@ impl Emitter<'_> {
             .iter()
             .enumerate()
             .map(|(index, (field, ty))| {
-                self.payload_in(ty, &format!("field{index}")).map(|(_, value)| format!("{}: {value}", raw(field))).map_err(|why| format!("field `{field}`: {why}"))
+                self.struct_field_in(def, ty, &format!("field{index}")).map(|(_, value)| format!("{}: {value}", raw(field))).map_err(|why| format!("field `{field}`: {why}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let built = format!("{path} {{ {} }}", values.join(", "));
+        let lifetime = if def.borrows { "<'_>" } else { "" };
         let _ = writeln!(out);
         let _ = writeln!(out, "/// Builds a `{path}` from its mirror.");
         if built.contains('?') {
-            let _ = writeln!(out, "fn from_{}(value: &{name}) -> Result<{path}, runtime::Error> {{", snake(name));
+            let _ = writeln!(out, "fn from_{}(value: &{name}) -> Result<{path}{lifetime}, runtime::Error> {{", snake(name));
             let _ = writeln!(out, "    let {name} {{ {} }} = value;", patterns.join(", "));
             let _ = writeln!(out, "    Ok({built})");
         } else {
-            let _ = writeln!(out, "fn from_{}(value: &{name}) -> {path} {{", snake(name));
+            let _ = writeln!(out, "fn from_{}(value: &{name}) -> {path}{lifetime} {{", snake(name));
             let _ = writeln!(out, "    let {name} {{ {} }} = value;", patterns.join(", "));
             let _ = writeln!(out, "    {built}");
         }
@@ -2481,14 +2497,17 @@ mod tests {
             public: "demo::Stats".to_owned(),
             fields: vec![field("count", Type::Primitive("u32".to_owned())), field("type", ty(1)), field("mode", ty(16)), field("note", generic(8, vec![ty(1)]))],
             borrows: false,
+            call_lifetime: None,
             constructible: true,
             generic: false,
         };
-        let bytes = shared(Type::Slice(Box::new(Type::Primitive("u8".to_owned()))));
+        let field_ref = |ty| Type::BorrowedRef { lifetime: Some("'a".to_owned()), is_mutable: false, type_: Box::new(ty) };
+        let bytes = field_ref(Type::Slice(Box::new(Type::Primitive("u8".to_owned()))));
         let label = StructDef {
             public: "demo::Label".to_owned(),
-            fields: vec![field("text", shared(Type::Primitive("str".to_owned()))), field("data", bytes)],
+            fields: vec![field("text", field_ref(Type::Primitive("str".to_owned()))), field("data", bytes)],
             borrows: true,
+            call_lifetime: Some("'a".to_owned()),
             constructible: true,
             generic: false,
         };
@@ -2655,7 +2674,7 @@ mod tests {
         assert!(source.contains("fn from_stats(value: &Stats) -> demo::Stats {\n    let Stats { count: field0, type_: field1, mode: field2, note: field3 } = value;\n    demo::Stats { count: *field0, r#type: field1.as_str().to_owned(), mode: from_mode(field2), note: field3.as_ref().map(|value| value.as_str().to_owned()) }\n}\n"), "{source}");
         assert!(source.contains("pub struct Label {\n    pub text: ffi::String,\n    pub data: ffi::Vec<u8>,\n}\n"), "{source}");
         assert!(source.contains("    let demo::Label { text: field0, data: field1, .. } = value;\n    Ok(Label { text: ffi::String::from_string(field0.to_string()), data: ffi::Vec::from_vec(field1.to_vec()) })\n"), "{source}");
-        assert!(!source.contains("fn from_label"), "a borrowed view crosses as a result only: {source}");
+        assert!(!source.contains("fn from_label"), "a return-only use needs only the output conversion: {source}");
         assert!(source.contains("Ok(to_stats(&self.inner.repo().stats())?)"), "{source}");
         assert!(source.contains("self.inner.repo().set_stats(from_stats(&stats))"), "{source}");
     }
@@ -2772,6 +2791,7 @@ mod tests {
             public: "demo::Stats".to_owned(),
             fields: vec![("id".to_owned(), ty(11)), ("parent".to_owned(), generic(8, vec![ty(11)]))],
             borrows: false,
+            call_lifetime: None,
             constructible: true,
             generic: false,
         };
@@ -2860,6 +2880,7 @@ mod tests {
             public: "demo::Chunk".to_owned(),
             fields: vec![field("size", ty(25)), field("names", generic(15, vec![ty(1)])), field("repo", shared(ty(4)))],
             borrows: true,
+            call_lifetime: None,
             constructible: true,
             generic: false,
         };
@@ -3188,6 +3209,7 @@ mod tests {
             public: "demo::Span".to_owned(),
             fields: vec![field("path", generic(8, vec![Type::Tuple(vec![ty(9), ty(16)])])), field("repo", shared(ty(4)))],
             borrows: true,
+            call_lifetime: None,
             constructible: true,
             generic: false,
         };

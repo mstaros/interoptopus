@@ -1212,6 +1212,13 @@ pub fn wide_flags() -> flags::WideModes { flags::WideModes::HIGH }
 pub fn handwritten_flags() -> flags::Handwritten { flags::Handwritten::default() }
 pub fn flag_lookalike() -> flags::Lookalike { flags::Lookalike::default() }
 
+pub fn echo_label(label: Label<'_>) -> Label<'_> { label }
+pub fn optional_label<'a>(label: Option<Label<'a>>) -> Option<Label<'a>> { label }
+pub fn permanent_label(_: Option<Label<'static>>) {}
+pub fn bounded_label<'a: 'static>(_: Label<'a>) {}
+pub type LabelAlias<'a> = Label<'a>;
+pub fn permanent_label_alias(_: LabelAlias<'static>) {}
+
 pub struct FileTimes {
     pub modified: Option<std::time::SystemTime>,
     pub samples: Vec<std::time::SystemTime>,
@@ -1480,6 +1487,11 @@ impl Repo {
         let typed_default = manifest.items.iter().find(|item| item.path == "demo::PathOptions::typed_default").expect("generic factory");
         assert_eq!(typed_default.status, Status::Unresolved, "the caller has to choose T");
 
+        for path in ["demo::permanent_label", "demo::bounded_label", "demo::permanent_label_alias"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect("constrained borrowed record");
+            assert_eq!(item.status, Status::Unresolved, "{path} requires storage beyond the call");
+        }
+
         for path in ["demo::PathOptions::index_or_base", "demo::mode::Mode::label"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("value method");
             assert_eq!(item.status, Status::Ready, "{path}: {:?}", item.reasons);
@@ -1548,7 +1560,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (107, 25),
+            (109, 28),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1597,7 +1609,7 @@ impl Repo {
         assert!(source.contains("#[ffi(unique)]"), "owned services use unique storage: {source}");
         assert!(source.contains("pub enum ModeMode {") && source.contains("pub enum Event {"), "mirrors of a fieldless and a data enum: {source}");
         assert!(source.contains("pub struct StatsStats {") && source.contains("fn from_stats_stats("), "a record both ways: {source}");
-        assert!(source.contains("pub struct Label {") && !source.contains("fn from_label("), "a borrowed view as a result only: {source}");
+        assert!(source.contains("fn from_label(value: &Label) -> demo::Label<'_>"), "the view borrows from its input mirror: {source}");
         assert!(source.contains("name.as_str().parse().map_err(runtime::error)?"), "a type mapped to string parses: {source}");
         assert!(source.contains("    pub fn reopen(repo: &Self) -> ffi::Result<Self, runtime::Error> {\n"), "a method returning the handle takes it as `&Self`: {source}");
         assert!(source.contains("    pub fn config_reopen(repo: &Self) -> ffi::Result<Self, runtime::Error> {\n        finish(|| {\n            let repo = &repo.inner.repo();\n            let config = repo.config();\n            Ok(Self { inner: runtime::Repo::from(config.reopen().map_err(runtime::error)?) })\n"), "a keyless member returning the handle takes it as `&Self`: {source}");
@@ -1653,7 +1665,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (107, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (109, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };

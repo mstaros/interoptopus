@@ -383,8 +383,10 @@ pub struct StructDef {
     pub public: String,
     /// Its fields in declaration order, typed like `VariantDef::fields`.
     pub fields: Vec<(String, Type)>,
-    /// Whether it is declared with a lifetime: a borrowed view, which crosses as a result only.
+    /// Whether it declares a lifetime.
     pub borrows: bool,
+    /// One unconstrained lifetime shared by its reference fields, with optional scalar fields.
+    pub call_lifetime: Option<String>,
     /// Whether another crate may build it with a struct literal: it is not `#[non_exhaustive]`.
     pub constructible: bool,
     /// Whether it has type or const parameters.
@@ -894,7 +896,15 @@ impl<'a> Classifier<'a> {
                 Type::Generic(name) if !function.has_other_bounds => function.generics.get(name).map_or(&[][..], Vec::as_slice),
                 _ => &[],
             };
-            *ty = self.optional_input_target(bounds).unwrap_or_else(|| self.implementations.resolve_mapped(ty, self.renderer, &self.types));
+            if let Some(target) = self.optional_input_target(bounds) {
+                *ty = target;
+            } else {
+                let resolved = self.implementations.resolve_mapped(ty, self.renderer, &self.types);
+                // Alias expansion substitutes types but can lose a lifetime specialization.
+                if self.borrowed_record(&resolved).is_none() || resolved == *ty {
+                    *ty = resolved;
+                }
+            }
         }
         function.output = function.output.map(|output| self.implementations.resolve_mapped(&output, self.renderer, &self.types));
         function
@@ -938,7 +948,45 @@ impl<'a> Classifier<'a> {
             if lifetime.as_deref() == Some("'static") || &target != *argument) {
             return None;
         }
+        if &target != *argument && self.borrowed_record(&target).is_some() {
+            return None;
+        }
         Some(target)
+    }
+
+    /// A direct or optional by-value record with an external lifetime.
+    fn borrowed_record<'t>(&self, ty: &'t Type) -> Option<(&'t Path, &StructDef)> {
+        let Type::ResolvedPath(path) = ty else { return None };
+        let path = if self.renderer.path(path) == "core::option::Option" {
+            let Type::ResolvedPath(inner) = *type_args(path).first()? else { return None };
+            inner
+        } else {
+            path
+        };
+        let canonical = self.renderer.path(path);
+        let def = self.implementations.struct_def(&canonical)?;
+        (def.borrows && !self.types.contains_key(&canonical)).then_some((path, def))
+    }
+
+    /// Whether all of the record's borrows can point directly into its owned FFI fields.
+    #[must_use]
+    pub fn can_borrow_record(&self, def: &StructDef) -> bool {
+        let Some(lifetime) = &def.call_lifetime else { return false };
+        def.constructible && def.fields.iter().all(|(_, ty)| match ty {
+            Type::Primitive(name) => PRIMITIVES.contains(&name.as_str()),
+            Type::BorrowedRef { lifetime: Some(field), is_mutable: false, type_ } if field == lifetime => match type_.as_ref() {
+                Type::Primitive(name) => name == "str",
+                Type::Slice(element) => is_byte(element),
+                Type::ResolvedPath(path) => {
+                    let canonical = self.renderer.path(path);
+                    self.types.get(&canonical) == Some(&Mapping::Bytes)
+                        && (!self.implementations.documents(&canonical)
+                            || self.implementations.implements_exactly(&format!("&{canonical}"), FROM_BYTES))
+                }
+                _ => false,
+            },
+            _ => false,
+        })
     }
 
     /// The mapping of a canonical type path, if any.
@@ -1178,6 +1226,21 @@ impl<'a> Classifier<'a> {
     }
 
     fn input(&self, ty: &Type, function: &Function) -> Result<(), Reason> {
+        if let Some((path, def)) = self.borrowed_record(ty) && self.can_borrow_record(def) {
+            let canonical = self.renderer.path(path);
+            let fresh_lifetime = |name: &str| name == "'_" || (name != "'static"
+                && !function.owner.as_deref().is_some_and(|owner| self.implementations.has_lifetime(owner)));
+            let call_scoped = match path.args.as_deref() {
+                None => true,
+                Some(GenericArgs::AngleBracketed { args, .. }) => args.iter().all(|arg| matches!(arg, GenericArg::Lifetime(name) if fresh_lifetime(name))),
+                _ => false,
+            };
+            if !call_scoped || function.has_other_bounds {
+                return Err(Reason::new(Category::Borrowed, format!("{canonical}: cannot prove the input lifetime is local to the call")).about(Some(&canonical)));
+            }
+            // Borrowing uses the same record layout and field conversions as its output mirror.
+            return self.recorded(&canonical, def, function, Position::Output);
+        }
         match ty {
             Type::ImplTrait(bounds) => self.convertible(bounds, &self.renderer.ty(ty), function),
             Type::Generic(name) if name != "Self" => {
@@ -1349,7 +1412,7 @@ impl<'a> Classifier<'a> {
             return blocked(Category::Unmapped, &format!("field `{field}` holds the runtime handle"));
         }
         if position == Position::Input && def.borrows {
-            return blocked(Category::Unmapped, "a borrowed view, which crosses as a result only");
+            return blocked(Category::Unmapped, "a borrowed record cannot be reconstructed in this position");
         }
         if position == Position::Input && !def.constructible {
             return blocked(Category::Unmapped, "`#[non_exhaustive]`, so its mirror cannot build it");
@@ -1551,7 +1614,14 @@ fn struct_def(krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struc
         })
         .collect::<Option<Vec<_>>>()?;
     let params = &structure.generics.params;
+    let call_lifetime = match params.as_slice() {
+        [param] if matches!(&param.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty())
+            && structure.generics.where_predicates.is_empty()
+            && fields.iter().all(|(_, ty)| matches!(ty, Type::Primitive(_) | Type::BorrowedRef { is_mutable: false, .. })) => Some(param.name.clone()),
+        _ => None,
+    };
     Some(StructDef {
+        call_lifetime,
         public: public.to_owned(),
         fields,
         borrows: params.iter().any(|param| matches!(param.kind, GenericParamDefKind::Lifetime { .. })),
@@ -1859,11 +1929,13 @@ mod tests {
             public: public.to_owned(),
             fields: fields.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),
             borrows: false,
+            call_lifetime: None,
             constructible: true,
             generic: false,
         };
         let stats = record("demo::Stats", vec![("count", Type::Primitive("u32".to_owned())), ("mode", resolved(15, Vec::new()))]);
-        let label = StructDef { borrows: true, ..record("demo::Label", vec![("text", shared(Type::Primitive("str".to_owned())))]) };
+        let text = Type::BorrowedRef { lifetime: Some("'a".to_owned()), is_mutable: false, type_: Box::new(Type::Primitive("str".to_owned())) };
+        let label = StructDef { borrows: true, call_lifetime: Some("'a".to_owned()), ..record("demo::Label", vec![("text", text)]) };
         let holder = record("demo::Holder", vec![("repo", shared(resolved(14, Vec::new())))]);
         let entry = record("demo::Entry", vec![("count", Type::Primitive("u32".to_owned())), ("repo", shared(resolved(14, Vec::new())))]);
         let open = StructDef { constructible: false, ..record("demo::Open", vec![("flag", Type::Primitive("bool".to_owned()))]) };
@@ -1913,7 +1985,7 @@ mod tests {
         let parameter = |id: u32| classifier.classify(&method(Receiver::Shared, vec![("value", resolved(id, Vec::new()))], None)).reasons;
         assert!(result(19).is_empty() && parameter(19).is_empty(), "a record crosses both ways");
         assert!(result(20).is_empty(), "a borrowed view crosses as a result");
-        assert!(parameter(20)[0].detail.ends_with("demo::Label: a borrowed view, which crosses as a result only"), "{:?}", parameter(20));
+        assert!(parameter(20).is_empty(), "a record can borrow its text from the input mirror");
         assert!(result(22).is_empty(), "a `#[non_exhaustive]` struct crosses as a result");
         assert!(parameter(22)[0].detail.ends_with("demo::Open: `#[non_exhaustive]`, so its mirror cannot build it"), "{:?}", parameter(22));
         let holder = result(21);
@@ -1995,6 +2067,7 @@ mod tests {
             public: "demo::Counted".to_owned(),
             fields: vec![("count".to_owned(), written("demo::Count"))],
             borrows: false,
+            call_lifetime: None,
             constructible: true,
             generic: false,
         };

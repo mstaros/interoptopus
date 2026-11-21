@@ -72,6 +72,16 @@ impl<T> Vec<T> {
         self.len == 0
     }
 
+    /// Borrows the initialized elements for the lifetime of this vector.
+    #[must_use]
+    pub const fn as_slice(&self) -> &[T] {
+        if self.is_empty() {
+            return &[];
+        }
+        // A nonempty FFI vector owns a valid allocation with `len` initialized elements.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len()) }
+    }
+
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     #[allow(clippy::mem_forget)]

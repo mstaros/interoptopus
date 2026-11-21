@@ -41,6 +41,13 @@ fn main() {
     for mode in [demo::mode::Mode::Read, demo::mode::Mode::Write, demo::mode::Mode::Admin()] {
         println!("mode_label={}", mode.label());
     }
+    for label in [demo::Label { text: "", data: &[] }, demo::Label { text: "café", data: &[0, 0xff, 0x80] }] {
+        let direct = demo::echo_label(label);
+        println!("label={}|{}", direct.text, csv(direct.data.iter().copied()));
+        let optional = demo::optional_label(Some(direct)).unwrap();
+        println!("some_label={}|{}", optional.text, csv(optional.data.iter().copied()));
+    }
+    println!("absent_label={}", demo::optional_label(None).is_none());
     for nanos in [-1_000_000_000_i64, -250_000_000, -100, 0, 100, 2_123_456_700] {
         let time = demo::time_from_nanos(nanos);
         let record = demo::file_times(demo::FileTimes { modified: Some(time), samples: vec![time] });
@@ -153,6 +160,17 @@ static class Program
             Console.WriteLine("mode_label=" + label.String);
         }
 
+        foreach (var (text, data) in new[] { ("", Array.Empty<byte>()), ("café", new byte[] { 0, 0xff, 0x80 }) })
+        {
+            using var label = new Label { text = text.Utf8(), data = VecByte.From(data.AsSpan()) };
+            using var direct = Interop.demo_echo_label(label).AsOk();
+            Console.WriteLine($"label={direct.text.String}|{Csv(direct.data.ToArray())}");
+            using var optionalLabel = Interop.demo_optional_label(OptionLabel.Some(direct)).AsOk();
+            var returnedLabel = optionalLabel.AsSome();
+            Console.WriteLine($"some_label={returnedLabel.text.String}|{Csv(returnedLabel.data.ToArray())}");
+        }
+        using (var absent = Interop.demo_optional_label(OptionLabel.None).AsOk())
+            Console.WriteLine("absent_label=" + (absent.IsNone ? "true" : "false"));
         foreach (long nanos in new long[] { -1_000_000_000, -250_000_000, -100, 0, 100, 2_123_456_700 })
         {
             var time = Interop.demo_time_from_nanos(nanos).AsOk();
