@@ -90,6 +90,7 @@ pub enum VectorHelpers {
 
 impl VectorHelpers {
     #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref, reason = "Serde skip_serializing_if requires a borrowed argument")]
     pub fn is_manual(&self) -> bool { matches!(self, Self::Manual) }
 }
 /// Manifest settings; generation settings are carried for later stages and unused by `analyze`.
