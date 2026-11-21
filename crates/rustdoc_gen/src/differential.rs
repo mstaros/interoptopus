@@ -20,6 +20,11 @@ fn main() {
         format!("{key}:{}", paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join(","))
     }).collect::<Vec<_>>();
     println!("map={}", entries.join(";"));
+    for input in [None, Some(""), Some("café/leaf")] {
+        let paths = repo.differential_paths(demo::PathOptions { base_path: "base".into(), index_output: input.map(Into::into) });
+        let output = paths.index_output.map_or_else(|| "none".to_owned(), |p| format!("some({})", p.display()));
+        println!("path_fields={}|{output}", paths.base_path.display());
+    }
     let half_open = repo.differential_range(12..3);
     println!("range={}..{}", half_open.start, half_open.end);
     let envelope = repo.differential_range_envelope_default();
@@ -72,6 +77,17 @@ static class Program
                 entries[i] = pair.item0.String + ":" + string.Join(",", paths);
             }
             Console.WriteLine("map=" + string.Join(";", entries));
+        }
+
+        foreach (var input in new string?[] { null, "", "café/leaf" })
+        {
+            using var options = new PathOptions {
+                base_path = VecByte.From("base"u8),
+                index_output = input is null ? OptionVecByte.None : OptionVecByte.Some(VecByte.From(Encoding.UTF8.GetBytes(input).AsSpan())),
+            };
+            using var paths = repo.DifferentialPaths(options);
+            var output = paths.index_output.IsNone ? "none" : $"some({Encoding.UTF8.GetString(paths.index_output.AsSome().ToArray())})";
+            Console.WriteLine($"path_fields={Encoding.UTF8.GetString(paths.base_path.ToArray())}|{output}");
         }
 
         var halfOpen = repo.DifferentialRange(new RustRangeU32 { start = 12, end = 3 });

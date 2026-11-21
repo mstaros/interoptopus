@@ -219,6 +219,11 @@ JSON, which `extract` already produces.
 
 
 
+In a generated input record or enum payload, a `PathBuf` field uses the same
+owned byte vector as a returned path. The facade calls the target runtime’s
+`path` decoder and propagates its errors. For `Option<PathBuf>`, only a present
+value is decoded, including a present path with zero bytes.
+
 `std::ffi::OsString` output values (including `Option<OsString>`, borrowed
 `&OsString` results and fields of generated records) cross as `ffi::Vec<u8>`
 containing `OsStr::as_encoded_bytes()`. The conversion preserves Rust’s opaque,

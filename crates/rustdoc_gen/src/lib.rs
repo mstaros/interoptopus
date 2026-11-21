@@ -928,6 +928,7 @@ impl std::fmt::Display for Name {
 
 pub enum Target {
     Named(Name),
+    File(std::path::PathBuf),
     Detached { depth: u32 },
     Any,
 }
@@ -1044,6 +1045,11 @@ pub fn make_options() -> builder::Options {
 
 pub fn consume_options(options: builder::Options) -> std::io::Result<Repo> {
     options.into_repo()
+}
+
+pub struct PathOptions {
+    pub base_path: std::path::PathBuf,
+    pub index_output: Option<std::path::PathBuf>,
 }
 
 pub struct NativeRecord {
@@ -1265,6 +1271,7 @@ impl Repo {
     pub fn differential_nonzero_count(&self) -> std::num::NonZeroU32 { nonzero_count() }
     pub fn differential_native_name(&self) -> std::ffi::OsString { native_name() }
     pub fn differential_map_paths(&self) -> std::collections::BTreeMap<String, Vec<std::path::PathBuf>> { map_paths() }
+    pub fn differential_paths(&self, options: PathOptions) -> PathOptions { options }
     pub fn differential_range(&self, value: std::ops::Range<u32>) -> std::ops::Range<u32> {
         use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -1338,6 +1345,8 @@ impl Repo {
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        let paths = manifest.items.iter().find(|item| item.path == "demo::Repo::differential_paths").expect("path record method");
+        assert_eq!(paths.status, Status::Ready, "path record input should be automatic: {:?}", paths.reasons);
         for path in ["demo::require_inclusive_range", "demo::unsupported_range"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("unsupported range item");
             assert_eq!(item.status, Status::Unresolved, "RangeInclusive and non-integer ranges are not inferred");
@@ -1386,8 +1395,8 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (91, 14),
-            "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
+            (92, 14),
+            "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
         // Generator-owned mode registers all vector helper exports used by the
@@ -1491,7 +1500,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (91, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (92, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1571,6 +1580,19 @@ mod tests {
         let ffi::Ok(()) = options.enable(true) else { panic!("builder changes persisted state"); };
         let ffi::Ok(true) = options.active() else { panic!("state survived the factory borrow"); };
     }
+    #[test]
+    fn path_fields_use_the_runtime_decoder() {
+        use crate::generated::{PathOptions, Repo, Target};
+        use interoptopus::ffi;
+        let ffi::Ok(repo) = Repo::open(ffi::Slice::from_slice(b".")) else { panic!("repo constructor"); };
+        for (base, output) in [(vec![0xff], None), (b"base".to_vec(), Some(vec![0xff]))] {
+            let options = PathOptions { base_path: base.into(), index_output: output.map(ffi::Vec::from_vec).into() };
+            assert!(matches!(repo.differential_paths(options), ffi::Err(crate::runtime::Error::Fail)));
+        }
+        assert!(matches!(repo.retarget(Target::File(b"config".to_vec().into())), ffi::Ok(())));
+        assert!(matches!(repo.retarget(Target::File(vec![0xff].into())), ffi::Err(crate::runtime::Error::Fail)));
+    }
+
     #[test]
     fn primitive_ranges_roundtrip_exact_half_open_bounds() {
         use crate::generated::{

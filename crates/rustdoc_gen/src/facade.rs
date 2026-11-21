@@ -1418,6 +1418,10 @@ impl Emitter<'_> {
                         Ok((format!("ffi::Option<{ffi}>"), mapped))
                     }
                     (_, []) => match self.mapping(&canonical) {
+                        Some(Mapping::Path) if canonical == "std::path::PathBuf" => Ok((
+                            "ffi::Vec<u8>".to_owned(),
+                            format!("runtime::path(&ffi::Slice::from_slice(&{binding}.clone().into_vec()))?"),
+                        )),
                         Some(Mapping::Bytes) => {
                             let implementations = self.context.classifier.implementations();
                             if !implementations.documents(&canonical) || implementations.implements_exactly(&canonical, FROM_BYTE_VEC) {
