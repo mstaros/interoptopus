@@ -1057,6 +1057,10 @@ impl<'a> Classifier<'a> {
             ("core::option::Option" | "alloc::boxed::Box", [inner]) => self.value(inner, function, position),
             ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(()),
             ("alloc::vec::Vec", [inner]) => self.value(inner, function, position),
+            // A set result becomes an ordered snapshot; set input semantics are not inferred.
+            ("alloc::collections::btree::set::BTreeSet", [inner]) if position == Position::Output => {
+                self.value(inner, function, position)
+            }
             ("core::result::Result", [ok, _]) if position == Position::Output => self.value(ok, function, position),
             ("core::result::Result", _) => Err(Reason::new(Category::Unsupported, "Result in a parameter")),
             ("alloc::borrow::Cow", [inner]) => self.borrowed(inner, function, position),

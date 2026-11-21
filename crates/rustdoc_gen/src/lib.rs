@@ -1070,6 +1070,31 @@ pub fn native_record() -> NativeRecord {
 
 pub fn require_native_name(_: std::ffi::OsString) {}
 
+/// A set return is a sorted snapshot, not a C# set.
+pub fn sorted_numbers() -> std::collections::BTreeSet<u32> {
+    std::collections::BTreeSet::from([3, 1, 3, 2])
+}
+
+pub fn sorted_words() -> std::collections::BTreeSet<&'static str> {
+    std::collections::BTreeSet::from(["zeta", "alpha"])
+}
+
+pub fn maybe_sorted_numbers() -> Option<std::collections::BTreeSet<u32>> {
+    Some(std::collections::BTreeSet::from([9, 4]))
+}
+
+pub fn sorted_numbers_result() -> std::io::Result<std::collections::BTreeSet<u32>> {
+    Ok(std::collections::BTreeSet::from([7, 5]))
+}
+
+pub fn require_sorted_numbers(_: std::collections::BTreeSet<u32>) {}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+pub struct OpaqueSortedValue(u32);
+
+pub fn unsupported_sorted_values() -> std::collections::BTreeSet<OpaqueSortedValue> {
+    std::collections::BTreeSet::from([OpaqueSortedValue(2), OpaqueSortedValue(1)])
+}
 pub mod produced {
     /// A persistent object without any public associated constructor or Default impl.
     pub struct Settings { active: bool }
@@ -1141,6 +1166,10 @@ impl Repo {
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        let set_input = manifest.items.iter().find(|item| item.path == "demo::require_sorted_numbers").expect("set input is listed");
+        assert_eq!(set_input.status, Status::Unresolved, "set inputs require a separate policy");
+        let unsupported = manifest.items.iter().find(|item| item.path == "demo::unsupported_sorted_values").expect("unmapped element is listed");
+        assert_eq!(unsupported.status, Status::Unresolved, "an unmapped set element remains blocked");
         let input = manifest.items.iter().find(|item| item.path == "demo::require_native_name").expect("input is listed");
         assert_eq!(input.status, Status::Unresolved, "opaque OS bytes are output-only");
         let refresh = manifest.items.iter().find(|item| item.path == "demo::Config::refresh").expect("the `&mut self` member is listed");
@@ -1173,11 +1202,15 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (49, 5),
+            (53, 7),
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
         assert!(source.contains("pub struct BuilderOptions { inner: Option<demo::builder::Options> }"), "an owned value has a persistent service: {source}");
+        assert!(source.contains("pub fn demo_sorted_numbers() -> ffi::Result<ffi::Vec<u32>, runtime::Error>"), "BTreeSet primitives as a vector: {source}");
+        assert!(source.contains("pub fn demo_sorted_words() -> ffi::Result<ffi::Vec<ffi::String>, runtime::Error>"), "borrowed set elements are copied to strings: {source}");
+        assert!(source.contains("pub fn demo_maybe_sorted_numbers() -> ffi::Result<ffi::Option<ffi::Vec<u32>>, runtime::Error>"), "optional set result: {source}");
+        assert!(source.contains("pub fn demo_sorted_numbers_result() -> ffi::Result<ffi::Vec<u32>, runtime::Error>"), "fallible set result: {source}");
         assert!(source.contains("pub fn demo_native_name() -> ffi::Result<ffi::Vec<u8>, runtime::Error>"), "native bytes directly: {source}");
         assert!(source.contains("pub fn demo_native_name_ref() -> ffi::Result<ffi::Vec<u8>, runtime::Error>"), "borrowed native bytes: {source}");
         assert!(source.contains("pub struct NativeRecord {") && source.contains("pub program: ffi::Vec<u8>"), "native bytes nested in a record: {source}");
@@ -1253,7 +1286,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (49, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (53, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1324,6 +1357,21 @@ mod tests {
         let ffi::Ok(true) = options.active() else { panic!("state survived the factory borrow"); };
     }
     #[test]
+    fn btree_sets_snapshot_elements_in_sorted_order() {
+        use crate::generated::{demo_maybe_sorted_numbers, demo_sorted_numbers, demo_sorted_numbers_result, demo_sorted_words};
+        use interoptopus::ffi;
+        let ffi::Ok(numbers) = demo_sorted_numbers() else { panic!("set of numbers"); };
+        assert_eq!(numbers.into_vec(), [1, 2, 3], "ordered and deduplicated");
+        let ffi::Ok(words) = demo_sorted_words() else { panic!("set of borrowed strings"); };
+        let strings = words.into_vec().into_iter().map(ffi::String::into_string).collect::<Vec<_>>();
+        assert_eq!(strings, ["alpha", "zeta"], "borrowed elements become independent strings");
+        let ffi::Ok(maybe) = demo_maybe_sorted_numbers() else { panic!("optional set"); };
+        let ffi::Option::Some(maybe) = maybe else { panic!("expected set"); };
+        assert_eq!(maybe.into_vec(), [4, 9], "optional return remains ordered");
+        let ffi::Ok(numbers) = demo_sorted_numbers_result() else { panic!("result set"); };
+        assert_eq!(numbers.into_vec(), [5, 7], "fallible return remains ordered");
+    }
+    #[test]
     fn native_os_strings_preserve_encoded_bytes() {
         use crate::generated::{demo_maybe_native_name, demo_native_name, demo_native_name_ref, demo_native_record};
         use interoptopus::ffi;
@@ -1347,6 +1395,7 @@ mod tests {
         let inventory = interoptopus::inventory::RustInventory::new()
             .register(builtins_string!())
             .register(builtins_vec!(u8))
+            .register(builtins_vec!(u32))
             .register(builtins_vec!(ffi::String))
             .register(builtins_vec!(ffi::Vec<u8>))
             .register(|inventory| {

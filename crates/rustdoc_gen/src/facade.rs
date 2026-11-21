@@ -897,6 +897,10 @@ impl Emitter<'_> {
                     ("core::result::Result", [ok, _]) => self.output(function, ok, &format!("{value}.map_err(runtime::error)?")),
                     ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(bytes_out(value)),
                     ("alloc::vec::Vec", [item]) => self.collected_output(function, item, &format!("{value}.into_iter()"), Some(value)),
+                    // The set is consumed in sorted iteration order; no set-valued input is implied.
+                    ("alloc::collections::btree::set::BTreeSet", [item]) => {
+                        self.collected_output(function, item, &format!("{value}.into_iter()"), None)
+                    }
                     ("alloc::boxed::Box", [inner]) => self.output(function, inner, &format!("(*{value})")),
                     ("alloc::borrow::Cow", [inner]) => self.output(function, &borrowed(inner), &format!("(&*{value})")),
                     _ => self.mapped_output(&canonical, value, ty),

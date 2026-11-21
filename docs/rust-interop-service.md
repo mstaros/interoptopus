@@ -230,6 +230,17 @@ the reverse conversion for an `OsString` input, since safely reconstructing one
 requires a platform-specific decoding policy. Iterators yielding `OsString`
 continue to require a `collect` decision.
 
+`BTreeSet<T>` return values are emitted as `ffi::Vec<U>` when each element has
+an existing safe output conversion. This also applies inside `Option` and `Result`
+returns. The generated wrapper consumes the Rust set and visits it in its
+`Ord` iteration order, producing an **ordered snapshot**, not a mutable managed
+set. Duplicates have already been removed according to the Rust comparator;
+the converted elements need not use the same ordering rules in C#. Borrowed
+elements, such as `&str`, are copied into their FFI representation before the
+call returns. `BTreeSet` inputs and sets with unmapped elements still require
+a decision. As with ordinary `Vec` results, the target inventory registers
+`builtins_vec!(U)` for standard or external element carriers; generated mirror
+vectors are registered by the facade.
 An explicit `owned` mapping exposes a non-generic Rust value as a separate Interoptopus
 opaque service. Associated functions returning `Self` become constructors; `&self` and
 `&mut self` retain the same value across calls. Infallible consuming builders returning
