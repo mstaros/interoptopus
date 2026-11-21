@@ -121,9 +121,9 @@ pub struct Conversion {
 const STD_TYPES: [(&str, Mapping); 3] =
     [("alloc::string::String", Mapping::String), ("std::path::Path", Mapping::Path), ("std::path::PathBuf", Mapping::Path)];
 
-/// The primitive integer types whose Rust half-open ranges can cross losslessly.
+/// Primitive integers with a lossless FFI carrier.
 #[must_use]
-pub fn range_integer(name: &str) -> bool {
+pub fn ffi_integer(name: &str) -> bool {
     matches!(name, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize")
 }
 /// The lossless primitive output carrier of a nonzero integer. Inputs are deliberately
@@ -417,6 +417,8 @@ pub struct Implementations {
     by_reference: BTreeMap<String, BTreeSet<String>>,
     /// `Deref` targets by implementing type.
     deref_targets: BTreeMap<String, String>,
+    /// The concrete primitive `Flags::Bits` type of a bitflags implementation.
+    flag_bits: BTreeMap<String, String>,
     /// Types declared with a lifetime parameter.
     with_lifetime: BTreeSet<String>,
     /// The crates whose rustdoc JSON was added, so their trait implementations are known.
@@ -504,14 +506,21 @@ impl Implementations {
         }
         let implementer = renderer.ty(&implementation.for_);
         let trait_path = renderer.path(trait_);
-        if trait_path == DEREF {
-            let target = implementation.items.iter().filter_map(|id| krate.index.get(id)).find_map(|item| match &item.inner {
-                ItemEnum::AssocType { type_: Some(target), .. } if item.name.as_deref() == Some("Target") => Some(renderer.ty(target)),
+        let associated_type = |name: &str| {
+            implementation.items.iter().filter_map(|id| krate.index.get(id)).find_map(|item| match &item.inner {
+                ItemEnum::AssocType { type_: Some(ty), .. } if item.name.as_deref() == Some(name) => Some(ty),
                 _ => None,
-            });
-            if let Some(target) = target {
-                self.deref_targets.insert(base(&implementer).to_owned(), target);
-            }
+            })
+        };
+        if trait_path == DEREF && let Some(target) = associated_type("Target") {
+            self.deref_targets.insert(base(&implementer).to_owned(), renderer.ty(target));
+        }
+        if trait_path == "bitflags::traits::Flags"
+            && implementation.generics.params.is_empty()
+            && let Some(Type::Primitive(bits)) = associated_type("Bits")
+            && ffi_integer(bits)
+        {
+            self.flag_bits.insert(implementer.clone(), bits.clone());
         }
         self.by_reference.entry(renderer.ty(&Type::ResolvedPath(trait_.clone()))).or_default().insert(implementer.clone());
         self.by_trait.entry(trait_path).or_default().insert(implementer);
@@ -546,6 +555,18 @@ impl Implementations {
     #[must_use]
     pub fn documents(&self, path: &str) -> bool {
         path.split("::").next().is_some_and(|krate| self.crates.contains(krate))
+    }
+
+    /// The integer carrier and inherent accessor for a lossless scalar result.
+    pub(crate) fn integer_output(&self, path: &str) -> Option<(&str, &'static str)> {
+        if let Some(primitive) = nonzero_primitive(path) {
+            return Some((primitive, "get"));
+        }
+        // The macro gives its public flags type an inherent bits() method. A handwritten
+        // Flags implementation may expose only the trait method, inaccessible to the facade
+        // when bitflags is a transitive dependency.
+        let bits = self.flag_bits.get(path)?;
+        self.implements_exactly(path, "bitflags::traits::PublicFlags").then_some((bits.as_str(), "bits"))
     }
 
     /// The `Deref` target of the type at `path`, as the renderer writes it.
@@ -1127,7 +1148,7 @@ impl<'a> Classifier<'a> {
             // A half-open integer range is exactly two FFI-safe integer bounds.
             // No normalization or start/end comparison is performed in either direction.
             ("core::ops::range::Range", [Type::Primitive(integer)])
-                if !self.types.contains_key(&canonical) && range_integer(integer) => Ok(()),
+                if !self.types.contains_key(&canonical) && ffi_integer(integer) => Ok(()),
             // SmallVec<[T; N]> becomes an owned vector snapshot on output only.
             ("smallvec::SmallVec", [Type::Array { type_: inner, .. }])
                 if position == Position::Output && !self.types.contains_key(&canonical) => self.value(inner, function, position),
@@ -1144,8 +1165,7 @@ impl<'a> Classifier<'a> {
             ("core::result::Result", [ok, _]) if position == Position::Output => self.value(ok, function, position),
             ("core::result::Result", _) => Err(Reason::new(Category::Unsupported, "Result in a parameter")),
             ("alloc::borrow::Cow", [inner]) => self.borrowed(inner, function, position),
-            // NonZero outputs contain a guaranteed valid integer; integer inputs need a zero check.
-            (_, []) if position == Position::Output && !self.types.contains_key(&canonical) && nonzero_primitive(&canonical).is_some() => Ok(()),
+            (_, []) if position == Position::Output && !self.types.contains_key(&canonical) && self.implementations.integer_output(&canonical).is_some() => Ok(()),
             // Preserve native OsStr encoding exactly. No reconstruction from foreign bytes is inferred.
             ("std::ffi::os_str::OsString", []) if position == Position::Output && !self.types.contains_key(&canonical) => Ok(()),
             _ => match self.types.get(&canonical) {
@@ -1172,8 +1192,8 @@ impl<'a> Classifier<'a> {
             Type::Slice(element) if position == Position::Input => self.value(element, function, position),
             Type::ResolvedPath(path) if self.renderer.path(path) == "core::ops::range::Range"
                 && !self.types.contains_key(&self.renderer.path(path))
-                && matches!(type_args(path).as_slice(), [Type::Primitive(integer)] if range_integer(integer)) => Ok(()),
-            Type::ResolvedPath(path) if position == Position::Output && nonzero_primitive(&self.renderer.path(path)).is_some()
+                && matches!(type_args(path).as_slice(), [Type::Primitive(integer)] if ffi_integer(integer)) => Ok(()),
+            Type::ResolvedPath(path) if position == Position::Output && self.implementations.integer_output(&self.renderer.path(path)).is_some()
                 && !self.types.contains_key(&self.renderer.path(path)) => Ok(()),
             Type::ResolvedPath(path) if position == Position::Output && self.renderer.path(path) == "std::ffi::os_str::OsString" && !self.types.contains_key(&self.renderer.path(path)) => Ok(()),
             Type::ResolvedPath(path) if self.types.contains_key(&self.renderer.path(path)) => match self.types.get(&self.renderer.path(path)) {
@@ -1816,10 +1836,10 @@ mod tests {
     #[test]
     fn half_open_ranges_only_accept_ffi_safe_integer_bounds() {
         for integer in ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize"] {
-            assert!(range_integer(integer), "{integer} should preserve both bounds");
+            assert!(ffi_integer(integer), "{integer} should preserve both bounds");
         }
         for other in ["f32", "f64", "char", "bool", "u128", "i128", "String"] {
-            assert!(!range_integer(other), "{other} has no automatic half-open range carrier");
+            assert!(!ffi_integer(other), "{other} has no automatic half-open range carrier");
         }
     }
     #[test]

@@ -100,7 +100,7 @@ use rustdoc_types::{GenericBound, Path, Type};
 
 use crate::classify::{
     AS_REF_BYTES, Carrier, Class, Classifier, Conversion, DISPLAY, EnumDef, FROM_BYTE_VEC, FROM_BYTES, FROM_STR, HANDLE_PLACEHOLDER, KEY_PLACEHOLDER,
-    Keyed, Mapping, Reason, StructDef, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, nonzero_primitive, range_integer,
+    Keyed, Mapping, Reason, StructDef, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, ffi_integer,
 };
 use crate::forbidden::escaped;
 use crate::render::{Renderer, last_segment, type_args};
@@ -480,7 +480,7 @@ impl Emitter<'_> {
             return None;
         }
         let [Type::Primitive(integer)] = type_args(path).as_slice() else { return None };
-        if !range_integer(integer) { return None; }
+        if !ffi_integer(integer) { return None; }
         self.requirements.borrow_mut().ranges.insert(integer.clone());
         Some(format!("RustRange{}", pascal(integer)))
     }
@@ -1062,8 +1062,8 @@ impl Emitter<'_> {
     }
 
     fn mapped_output(&self, canonical: &str, value: &str, ty: &Type) -> Result<(String, String), String> {
-        if self.mapping(canonical).is_none() && let Some(primitive) = nonzero_primitive(canonical) {
-            return Ok((primitive.to_owned(), format!("({value}).get()")));
+        if self.mapping(canonical).is_none() && let Some((primitive, accessor)) = self.context.classifier.implementations().integer_output(canonical) {
+            return Ok((primitive.to_owned(), format!("({value}).{accessor}()")));
         }
         // OsString has no guaranteed UTF-8 representation; preserve its opaque encoded bytes.
         // A manifest mapping, if present, overrides this built-in output-only rule.

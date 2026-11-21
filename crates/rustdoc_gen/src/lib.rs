@@ -1122,6 +1122,48 @@ pub fn map_pairs_result() -> std::io::Result<std::collections::BTreeMap<u32, Str
 
 pub fn require_map_pairs(_: std::collections::BTreeMap<u32, String>) {}
 
+pub mod flags {
+    bitflags::bitflags! {
+        pub struct Modes: u32 {
+            const READ = 1;
+            const WRITE = 1 << 8;
+        }
+
+        pub struct SignedModes: i16 {
+            const HIGH = i16::MIN;
+        }
+
+        pub struct WideModes: u128 {
+            const HIGH = 1 << 120;
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Handwritten(u32);
+    impl bitflags::Flags for Handwritten {
+        type Bits = u32;
+        const FLAGS: &'static [bitflags::Flag<Self>] = &[];
+        fn bits(&self) -> u32 { self.0 }
+        fn from_bits_retain(bits: u32) -> Self { Self(bits) }
+    }
+
+    #[derive(Default)]
+    pub struct Lookalike(u32);
+    impl Lookalike {
+        pub fn bits(&self) -> u32 { self.0 }
+    }
+}
+
+pub struct FlagRecord {
+    pub signature: flags::Modes,
+    pub signed_mask: Option<flags::SignedModes>,
+}
+
+pub fn require_flags(_: flags::Modes) {}
+pub fn wide_flags() -> flags::WideModes { flags::WideModes::HIGH }
+pub fn handwritten_flags() -> flags::Handwritten { flags::Handwritten::default() }
+pub fn flag_lookalike() -> flags::Lookalike { flags::Lookalike::default() }
+
 /// A range stays half-open, even if empty or reversed.
 pub fn range_identity(range: std::ops::Range<u32>) -> std::ops::Range<u32> { range }
 
@@ -1268,6 +1310,11 @@ impl Repo {
     /// Differential fixture APIs exercise public generated C# service methods.
     pub fn differential_small_numbers(&self) -> smallvec::SmallVec<[u32; 3]> { small_numbers() }
     pub fn differential_sorted_numbers(&self) -> std::collections::BTreeSet<u32> { sorted_numbers() }
+    pub fn differential_flags(&self, mask: u32) -> flags::Modes { flags::Modes::from_bits_retain(mask) }
+    pub fn differential_borrowed_flags(&self) -> &'static flags::Modes { &flags::Modes::WRITE }
+    pub fn differential_flag_record(&self) -> FlagRecord {
+        FlagRecord { signature: flags::Modes::READ | flags::Modes::WRITE, signed_mask: Some(flags::SignedModes::HIGH) }
+    }
     pub fn differential_nonzero_count(&self) -> std::num::NonZeroU32 { nonzero_count() }
     pub fn differential_native_name(&self) -> std::ffi::OsString { native_name() }
     pub fn differential_map_paths(&self) -> std::collections::BTreeMap<String, Vec<std::path::PathBuf>> { map_paths() }
@@ -1306,7 +1353,7 @@ impl Repo {
         );
         let files = [
             ("Cargo.toml", "[workspace]\nmembers = [\"demo\", \"facade\"]\nresolver = \"3\"\n".to_owned()),
-            ("demo/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsmallvec = \"1\"\n".to_owned()),
+            ("demo/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsmallvec = \"1\"\nbitflags = \"2\"\n".to_owned()),
             ("demo/src/lib.rs", format!("{DEMO}\n{OWNED_DEMO}")),
             ("facade/Cargo.toml", facade_manifest),
             ("facade/src/lib.rs", FACADE_LIB.to_owned()),
@@ -1339,7 +1386,7 @@ impl Repo {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::builder::Options": "owned", "demo::produced::Settings": "owned", "demo::sharing::Token": "shared"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::builder::Options": "owned", "demo::produced::Settings": "owned", "demo::sharing::Token": "shared"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
@@ -1350,6 +1397,10 @@ impl Repo {
         for path in ["demo::require_inclusive_range", "demo::unsupported_range"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("unsupported range item");
             assert_eq!(item.status, Status::Unresolved, "RangeInclusive and non-integer ranges are not inferred");
+        }
+        for path in ["demo::require_flags", "demo::wide_flags", "demo::handwritten_flags", "demo::flag_lookalike"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect("flag fixture item");
+            assert_eq!(item.status, Status::Unresolved, "{path} requires an explicit mapping");
         }
         for path in ["demo::require_map_pairs", "demo::unsupported_map"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("map blocker exists");
@@ -1395,7 +1446,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (92, 14),
+            (95, 18),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1500,7 +1551,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (92, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (95, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };

@@ -30,6 +30,11 @@ fn main() {
     let envelope = repo.differential_range_envelope_default();
     let optional = envelope.optional.expect("optional range");
     println!("range_record={}..{}|{}..{}", envelope.current.start, envelope.current.end, optional.start, optional.end);
+    for mask in [0, 1, 0x101, 0x8000_0000] {
+        println!("flags={}", repo.differential_flags(mask).bits());
+    }
+    let flags = repo.differential_flag_record();
+    println!("flag_record={}|{}|{}", flags.signature.bits(), flags.signed_mask.unwrap().bits(), repo.differential_borrowed_flags().bits());
     println!("nonzero={}", repo.differential_nonzero_count().get());
     println!("optional={}", repo.differential_maybe_nonzero().map_or_else(|| "none".to_owned(), |value| value.get().to_string()));
     let record = repo.differential_small_record();
@@ -97,6 +102,10 @@ static class Program
             var optionalRange = envelope.optional.AsSome();
             Console.WriteLine($"range_record={envelope.current.start}..{envelope.current.end}|{optionalRange.start}..{optionalRange.end}");
         }
+        foreach (uint mask in new uint[] { 0, 1, 0x101, 0x8000_0000 })
+            Console.WriteLine("flags=" + repo.DifferentialFlags(mask).ToString(CultureInfo.InvariantCulture));
+        var flags = repo.DifferentialFlagRecord();
+        Console.WriteLine($"flag_record={flags.signature}|{flags.signed_mask.AsSome()}|{repo.DifferentialBorrowedFlags()}");
         Console.WriteLine("nonzero=" + repo.DifferentialNonzeroCount().ToString(CultureInfo.InvariantCulture));
         var optional = repo.DifferentialMaybeNonzero();
         Console.WriteLine("optional=" + optional.AsSome().ToString(CultureInfo.InvariantCulture));
