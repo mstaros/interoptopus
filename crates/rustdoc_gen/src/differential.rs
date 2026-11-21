@@ -15,6 +15,11 @@ fn main() {
     let repo = demo::open(".").expect("native Repo");
     println!("smallvec={}", csv(repo.differential_small_numbers()));
     println!("btree={}", csv(repo.differential_sorted_numbers()));
+    let map = repo.differential_map_paths();
+    let entries = map.into_iter().map(|(key, paths)| {
+        format!("{key}:{}", paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join(","))
+    }).collect::<Vec<_>>();
+    println!("map={}", entries.join(";"));
     println!("nonzero={}", repo.differential_nonzero_count().get());
     println!("optional={}", repo.differential_maybe_nonzero().map_or_else(|| "none".to_owned(), |value| value.get().to_string()));
     let record = repo.differential_small_record();
@@ -47,6 +52,22 @@ static class Program
             Console.WriteLine("smallvec=" + Csv(numbers.ToArray()));
         using (var numbers = repo.DifferentialSortedNumbers())
             Console.WriteLine("btree=" + Csv(numbers.ToArray()));
+        using (var pairs = repo.DifferentialMapPaths())
+        {
+            var entries = new string[pairs.Count];
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                using var pair = pairs[i];
+                var paths = new string[pair.item1.Count];
+                for (int j = 0; j < paths.Length; j++)
+                {
+                    using var pathBytes = pair.item1[j];
+                    paths[j] = Encoding.UTF8.GetString(pathBytes.ToArray());
+                }
+                entries[i] = pair.item0.String + ":" + string.Join(",", paths);
+            }
+            Console.WriteLine("map=" + string.Join(";", entries));
+        }
 
         Console.WriteLine("nonzero=" + repo.DifferentialNonzeroCount().ToString(CultureInfo.InvariantCulture));
         var optional = repo.DifferentialMaybeNonzero();

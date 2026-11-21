@@ -1122,6 +1122,12 @@ impl<'a> Classifier<'a> {
             // SmallVec<[T; N]> becomes an owned vector snapshot on output only.
             ("smallvec::SmallVec", [Type::Array { type_: inner, .. }])
                 if position == Position::Output && !self.types.contains_key(&canonical) => self.value(inner, function, position),
+            // An ordered map result is a snapshot of key/value records; inputs are not inferred.
+            ("alloc::collections::btree::map::BTreeMap", [key, value])
+                if position == Position::Output && !self.types.contains_key(&canonical) => {
+                self.value(key, function, position)?;
+                self.value(value, function, position)
+            }
             // A set result becomes an ordered snapshot; set input semantics are not inferred.
             ("alloc::collections::btree::set::BTreeSet", [inner]) if position == Position::Output => {
                 self.value(inner, function, position)

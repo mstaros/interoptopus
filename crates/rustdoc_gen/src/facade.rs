@@ -934,6 +934,12 @@ impl Emitter<'_> {
                     ("smallvec::SmallVec", [Type::Array { type_: item, .. }]) if self.mapping(&canonical).is_none() => {
                         self.collected_output(function, item, &format!("{value}.into_iter()"), None)
                     }
+                    // A map becomes an ordered vector of pair records. Its Rust comparison
+                    // order is preserved by into_iter(), not reconstructed in C#.
+                    ("alloc::collections::btree::map::BTreeMap", [key, mapped]) if self.mapping(&canonical).is_none() => {
+                        let pair = Type::Tuple(vec![(*key).clone(), (*mapped).clone()]);
+                        self.collected_output(function, &pair, &format!("{value}.into_iter()"), None)
+                    }
                     // The set is consumed in sorted iteration order; no set-valued input is implied.
                     ("alloc::collections::btree::set::BTreeSet", [item]) => {
                         self.collected_output(function, item, &format!("{value}.into_iter()"), None)

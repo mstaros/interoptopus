@@ -1092,6 +1092,34 @@ pub fn sorted_numbers_result() -> std::io::Result<std::collections::BTreeSet<u32
 
 pub fn require_sorted_numbers(_: std::collections::BTreeSet<u32>) {}
 
+/// Ordered maps cross as ordered snapshots of their key/value pairs.
+pub fn map_pairs() -> std::collections::BTreeMap<u32, String> {
+    std::collections::BTreeMap::from([
+        (9, "nine".to_owned()), (2, "two".to_owned()), (5, "five".to_owned()),
+    ])
+}
+
+pub fn map_paths() -> std::collections::BTreeMap<String, Vec<std::path::PathBuf>> {
+    std::collections::BTreeMap::from([
+        ("zeta".to_owned(), vec![std::path::PathBuf::from("z/1")]),
+        ("alpha".to_owned(), vec![std::path::PathBuf::from("a/1"), std::path::PathBuf::from("a/2")]),
+    ])
+}
+
+pub fn maybe_map_pairs() -> Option<std::collections::BTreeMap<u32, String>> {
+    Some(map_pairs())
+}
+
+pub fn map_pairs_result() -> std::io::Result<std::collections::BTreeMap<u32, String>> {
+    Ok(map_pairs())
+}
+
+pub fn require_map_pairs(_: std::collections::BTreeMap<u32, String>) {}
+
+pub fn unsupported_map() -> std::collections::BTreeMap<OpaqueSortedValue, String> {
+    std::collections::BTreeMap::from([(OpaqueSortedValue(4), "unsupported".to_owned())])
+}
+
 /// Borrowed SmallVec fields are copied into an owned FFI record.
 pub struct SmallRecord<'a> {
     pub words: smallvec::SmallVec<[&'a str; 1]>,
@@ -1203,6 +1231,7 @@ impl Repo {
     pub fn differential_sorted_numbers(&self) -> std::collections::BTreeSet<u32> { sorted_numbers() }
     pub fn differential_nonzero_count(&self) -> std::num::NonZeroU32 { nonzero_count() }
     pub fn differential_native_name(&self) -> std::ffi::OsString { native_name() }
+    pub fn differential_map_paths(&self) -> std::collections::BTreeMap<String, Vec<std::path::PathBuf>> { map_paths() }
     pub fn differential_maybe_nonzero(&self) -> Option<std::num::NonZeroU8> { maybe_nonzero() }
     pub fn differential_small_record(&self) -> SmallRecord<'static> { small_record() }
     pub fn differential_failure(&self) -> std::io::Result<u32> {
@@ -1266,6 +1295,10 @@ impl Repo {
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        for path in ["demo::require_map_pairs", "demo::unsupported_map"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect("map blocker exists");
+            assert_eq!(item.status, Status::Unresolved, "map inputs and opaque keys require a decision");
+        }
         let set_input = manifest.items.iter().find(|item| item.path == "demo::require_sorted_numbers").expect("set input is listed");
         assert_eq!(set_input.status, Status::Unresolved, "set inputs require a separate policy");
         let unsupported = manifest.items.iter().find(|item| item.path == "demo::unsupported_sorted_values").expect("unmapped element is listed");
@@ -1306,7 +1339,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (75, 10),
+            (80, 12),
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1319,6 +1352,9 @@ impl Repo {
         assert!(source.contains("pub struct SmallRecord {") && source.contains("pub ranks: ffi::Vec<u16>"), "borrowed smallvec record fields are copied: {source}");
         assert!(source.contains(".get()"), "nonzero values use safe value access: {source}");
         assert!(source.contains("pub struct BuilderOptions { inner: Option<demo::builder::Options> }"), "an owned value has a persistent service: {source}");
+        assert!(source.contains("pub struct DemoMapPairsTuple {") && source.contains("pub struct DemoMapPathsTuple {"), "ordered maps have typed pair records: {source}");
+        assert!(source.contains("pub item1: ffi::Vec<ffi::Vec<u8>>"), "nested path vectors preserve values: {source}");
+        assert!(source.contains(".register(builtins_vec!(DemoMapPathsTuple))"), "pair vector helpers registered: {source}");
         assert!(source.contains("pub fn demo_sorted_numbers() -> ffi::Result<ffi::Vec<u32>, runtime::Error>"), "BTreeSet primitives as a vector: {source}");
         assert!(source.contains("pub fn demo_sorted_words() -> ffi::Result<ffi::Vec<ffi::String>, runtime::Error>"), "borrowed set elements are copied to strings: {source}");
         assert!(source.contains("pub fn demo_maybe_sorted_numbers() -> ffi::Result<ffi::Option<ffi::Vec<u32>>, runtime::Error>"), "optional set result: {source}");
@@ -1405,7 +1441,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (75, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (80, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1484,6 +1520,31 @@ mod tests {
         let ffi::Ok(false) = options.active() else { panic!("factory starts inactive"); };
         let ffi::Ok(()) = options.enable(true) else { panic!("builder changes persisted state"); };
         let ffi::Ok(true) = options.active() else { panic!("state survived the factory borrow"); };
+    }
+    #[test]
+    fn btree_maps_return_ordered_key_value_snapshots() {
+        use crate::generated::{demo_map_pairs, demo_map_pairs_result, demo_map_paths, demo_maybe_map_pairs};
+        use interoptopus::ffi;
+        let pairs = |result: ffi::Vec<crate::generated::DemoMapPairsTuple>| {
+            result.into_vec().into_iter().map(|pair| (pair.item0, pair.item1.into_string())).collect::<Vec<_>>()
+        };
+        let ffi::Ok(result) = demo_map_pairs() else { panic!("map output"); };
+        assert_eq!(pairs(result), [(2, "two".to_owned()), (5, "five".to_owned()), (9, "nine".to_owned())]);
+        let ffi::Ok(result) = demo_map_pairs_result() else { panic!("result map"); };
+        let got = result.into_vec().into_iter().map(|pair| pair.item0).collect::<Vec<_>>();
+        assert_eq!(got, [2, 5, 9]);
+        let ffi::Ok(option) = demo_maybe_map_pairs() else { panic!("optional map"); };
+        let ffi::Option::Some(result) = option else { panic!("some map"); };
+        let got = result.into_vec().into_iter().map(|pair| pair.item0).collect::<Vec<_>>();
+        assert_eq!(got, [2, 5, 9]);
+        let ffi::Ok(result) = demo_map_paths() else { panic!("nested path map"); };
+        let pairs = result.into_vec().into_iter().map(|pair| {
+            (pair.item0.into_string(), pair.item1.into_vec().into_iter().map(ffi::Vec::into_vec).collect::<Vec<_>>())
+        }).collect::<Vec<_>>();
+        assert_eq!(pairs, [
+            ("alpha".to_owned(), [b"a/1".to_vec(), b"a/2".to_vec()].to_vec()),
+            ("zeta".to_owned(), [b"z/1".to_vec()].to_vec()),
+        ]);
     }
     #[test]
     fn btree_sets_snapshot_elements_in_sorted_order() {
@@ -1638,6 +1699,10 @@ pub fn bits(value: &u32) -> Result<demo::Bits, Error> {
 
 pub fn bits_out(bits: &demo::Bits) -> u32 {
     bits.0
+}
+
+pub fn path_out(path: &std::path::Path) -> ffi::Vec<u8> {
+    ffi::Vec::from_vec(path.to_string_lossy().as_bytes().to_vec())
 }
 "#;
 

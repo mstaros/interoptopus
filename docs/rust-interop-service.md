@@ -239,6 +239,16 @@ the converted elements need not use the same ordering rules in C#. Borrowed
 elements, such as `&str`, are copied into their FFI representation before the
 call returns. `BTreeSet` inputs and sets with unmapped elements still require
 a decision. Vector helper registration follows the selected inventory mode described below.
+`BTreeMap<K, V>` returns automatically lower to an ordered `ffi::Vec` of
+generated pair records (`item0` for the key, `item1` for the value) when
+both K and V already have supported output conversions. The generator
+consumes the map in its Rust key order and retains each key/value association;
+it does **not** promise that the corresponding managed types have the same
+comparer. Nested converted values such as `Vec<PathBuf>` retain their order
+and ownership. This works through `Option` and `Result` envelopes. A map
+parameter, an unsupported element, or an arbitrary map inside a record
+still requires a decision. No mutable managed dictionary is inferred;
+generated vector helpers follow the configured inventory mode.
 **Vector helper ownership (optional).** The manifest defaults to the legacy
 `"vector_helpers": "manual"` mode: a target registers standard vector
 helpers through `builtins_vec!(T)` and the generated module registers only
