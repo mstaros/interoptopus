@@ -104,6 +104,7 @@ use crate::classify::{
 };
 use crate::forbidden::escaped;
 use crate::render::{Renderer, last_segment, type_args};
+use crate::manifest::VectorHelpers;
 use crate::surface::{Function, Receiver};
 
 /// The std text type, which `string` maps unchanged.
@@ -146,6 +147,8 @@ pub struct Context<'a> {
     pub runtime: &'a str,
     /// The generated file's first line, recording its provenance.
     pub provenance: &'a str,
+    /// Vector helper export ownership (manual compatibility or generated). 
+    pub vector_helpers: VectorHelpers,
 }
 
 /// The emitted facade module.
@@ -170,6 +173,30 @@ enum Place {
     Free,
 }
 
+/// A vector element type whose generated helper symbols must be exported.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct VectorElement(String);
+
+/// The native exports required by one conversion. This is deliberately smaller
+/// than a general conversion IR: it records helper dependencies, not emitted code.
+#[derive(Clone, Debug, Default)]
+struct ConversionRequirements {
+    /// Every distinct `ffi::Vec<Element>` needs one native helper set.
+    vectors: BTreeSet<VectorElement>,
+}
+
+impl ConversionRequirements {
+    /// Track vector elements from the lowered FFI type, never from Rust source.
+    fn note_carrier(&mut self, ffi: &str) {
+        if let Some(inner) = ffi.strip_prefix("ffi::Option<").and_then(|tail| tail.strip_suffix('>')) {
+            self.note_carrier(inner);
+        }
+        if let Some(element) = ffi.strip_prefix("ffi::Vec<").and_then(|tail| tail.strip_suffix('>')) {
+            self.vectors.insert(VectorElement(element.to_owned()));
+            self.note_carrier(element);
+        }
+    }
+}
 /// One generated member before name clashes are resolved.
 struct Member {
     place: Place,
@@ -187,7 +214,7 @@ struct Member {
     /// The mirrors it uses, with the conversion each needs.
     mirrors: BTreeSet<(String, Flow)>,
     /// The FFI element types of its `ffi::Vec` results.
-    vectors: BTreeSet<String>,
+    requirements: ConversionRequirements,
     /// The records generated for its tuple results: name and definition.
     tuples: Vec<(String, String)>,
 }
@@ -395,7 +422,7 @@ struct Emitter<'a> {
     /// The mirrors the member being lowered uses.
     used: RefCell<BTreeSet<(String, Flow)>>,
     /// The FFI element types of the `ffi::Vec` results of the member being lowered.
-    vectors: RefCell<BTreeSet<String>>,
+    requirements: RefCell<ConversionRequirements>,
     /// Owned services referenced by the member's borrowed parameters.
     used_owned: RefCell<BTreeMap<String, String>>,
     /// The member being lowered: the name its tuple record takes, and its path.
@@ -416,7 +443,7 @@ impl<'a> Emitter<'a> {
             context,
             service,
             used: RefCell::default(),
-            vectors: RefCell::default(),
+            requirements: RefCell::default(),
             used_owned: RefCell::default(),
             current: RefCell::default(),
             tuples: RefCell::default(),
@@ -428,7 +455,7 @@ impl<'a> Emitter<'a> {
     /// Forgets what the previous member used.
     fn reset(&self) {
         self.used.borrow_mut().clear();
-        self.vectors.borrow_mut().clear();
+        self.requirements.borrow_mut().vectors.clear();
         self.used_owned.borrow_mut().clear();
         self.tuples.borrow_mut().clear();
     }
@@ -512,10 +539,10 @@ impl Emitter<'_> {
         let holder = format!("Self {{ inner: runtime::{}::from({value}) }}", self.service);
         let name = escaped(&format!("{}_{}", snake(&source_name), function.name));
         let source = wrapper(Place::Service, &function.path, &name, &declarations, "Self", &consuming, &setup, &holder);
-        let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
+        let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         let mut owned_inputs = self.used_owned.take();
         owned_inputs.insert(source_name, rust_path(path));
-        Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs, requires_handle: false, name, rank: 0, path: function.path.clone(), source, mirrors, vectors, tuples })))
+        Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs, requires_handle: false, name, rank: 0, path: function.path.clone(), source, mirrors, requirements, tuples })))
     }
     /// A shared method on a mapped service may manufacture a separate owned object.
     /// The source service is only borrowed while constructing the detached result.
@@ -544,11 +571,11 @@ impl Emitter<'_> {
         let output = format!("Self {{ inner: Some({value}) }}");
         let method_name = escaped(&format!("{}_{}", snake(last_segment(owner)), function.name));
         let source = wrapper(Place::Owned, &function.path, &method_name, &declarations, "Self", &consuming, &setup, &output);
-        let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
+        let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         Ok(Planned::Member(Box::new(Member {
             place: Place::Owned, owned_type: Some((name, rust_type)), owned_inputs: self.used_owned.take(),
             requires_handle: true, name: method_name, rank: 0, path: function.path.clone(),
-            source, mirrors, vectors, tuples,
+            source, mirrors, requirements, tuples,
         })))
     }
     /// An explicitly selected owned Rust type becomes a separate opaque service.
@@ -621,7 +648,7 @@ impl Emitter<'_> {
         }
         let name = escaped(&function.name);
         let source = wrapper(Place::Owned, &function.path, &name, &parameters, &returns, &consuming, &setup, &value);
-        let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
+        let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         Ok(Planned::Member(Box::new(Member {
             place: Place::Owned,
             owned_type: Some((service_name, rust_type)),
@@ -632,7 +659,7 @@ impl Emitter<'_> {
             path: function.path.clone(),
             source,
             mirrors,
-            vectors,
+            requirements,
             tuples,
         })))
     }
@@ -762,8 +789,8 @@ impl Emitter<'_> {
             parameters.insert(0, receiver.to_owned());
         }
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value);
-        let (mirrors, vectors, tuples) = (self.used.take(), self.vectors.take(), self.tuples.take());
-        Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle: false, name, rank, path: function.path.clone(), source, mirrors, vectors, tuples })))
+        let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
+        Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle: false, name, rank, path: function.path.clone(), source, mirrors, requirements, tuples })))
     }
 
     fn input(&self, function: &Function, ty: &Type) -> Result<Input, String> {
@@ -867,6 +894,12 @@ impl Emitter<'_> {
 
     /// The FFI type of a result and the conversion of `value` into it.
     fn output(&self, function: &Function, ty: &Type, value: &str) -> Result<(String, String), String> {
+        let lowered = self.output_untracked(function, ty, value)?;
+        self.requirements.borrow_mut().note_carrier(&lowered.0);
+        Ok(lowered)
+    }
+
+    fn output_untracked(&self, function: &Function, ty: &Type, value: &str) -> Result<(String, String), String> {
         match ty {
             Type::Generic(name) if name == "Self" => self.owner_output(function, value, ty),
             Type::Tuple(types) if types.is_empty() => Ok(("()".to_owned(), value.to_owned())),
@@ -1091,7 +1124,7 @@ impl Emitter<'_> {
     /// that fails.
     fn collected_output(&self, function: &Function, item: &Type, items: &str, whole: Option<&str>) -> Result<(String, String), String> {
         let (ffi, convert) = self.output(function, item, "item")?;
-        self.vectors.borrow_mut().insert(ffi.clone());
+        self.requirements.borrow_mut().note_carrier(&format!("ffi::Vec<{ffi}>"));
         let collected = if convert == "item" {
             whole.map_or_else(|| format!("{items}.collect()"), str::to_owned)
         } else if convert.contains('?') {
@@ -1232,6 +1265,12 @@ impl Emitter<'_> {
 
     /// The FFI type of a payload field and its conversion from `binding`, a reference to it.
     fn payload_out(&self, ty: &Type, binding: &str) -> Result<(String, String), String> {
+        let lowered = self.payload_out_untracked(ty, binding)?;
+        self.requirements.borrow_mut().note_carrier(&lowered.0);
+        Ok(lowered)
+    }
+
+    fn payload_out_untracked(&self, ty: &Type, binding: &str) -> Result<(String, String), String> {
         match ty {
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("*{binding}"))),
             Type::BorrowedRef { is_mutable: false, type_, .. } => match type_.as_ref() {
@@ -1274,7 +1313,7 @@ impl Emitter<'_> {
     /// Copy a collection from a borrowed mirror field, never moving out of its owner.
     fn payload_sequence(&self, item: &Type, binding: &str) -> Result<(String, String), String> {
         let (ffi, convert) = self.payload_out(item, "item")?;
-        self.vectors.borrow_mut().insert(ffi.clone());
+        self.requirements.borrow_mut().note_carrier(&format!("ffi::Vec<{ffi}>"));
         let collected = if convert == "*item" {
             format!("{binding}.iter().copied().collect()")
         } else if convert.contains('?') {
@@ -1287,6 +1326,12 @@ impl Emitter<'_> {
     /// The FFI type of a field built back from a mirror and its conversion from `binding`, a
     /// reference to the mirror's field.
     fn payload_in(&self, ty: &Type, binding: &str) -> Result<(String, String), String> {
+        let lowered = self.payload_in_untracked(ty, binding)?;
+        self.requirements.borrow_mut().note_carrier(&lowered.0);
+        Ok(lowered)
+    }
+
+    fn payload_in_untracked(&self, ty: &Type, binding: &str) -> Result<(String, String), String> {
         match ty {
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("*{binding}"))),
             Type::ResolvedPath(path) => {
@@ -1695,7 +1740,15 @@ impl Emitter<'_> {
             .chain(tuples.iter().map(|(name, _)| name.clone()))
             .chain(self.field_tuples.borrow().keys().cloned())
             .collect();
-        let vectors: BTreeSet<&String> = members.iter().flat_map(|member| member.vectors.iter()).filter(|element| mirrors.contains(*element)).collect();
+        // The member plans and mirrored-field plans together own the helper requirements.
+        // Legacy targets own standard helpers; generated mode owns all of them.
+        let mirrored_requirements = self.requirements.borrow();
+        let vectors: BTreeSet<&VectorElement> = members
+            .iter()
+            .flat_map(|member| member.requirements.vectors.iter())
+            .chain(mirrored_requirements.vectors.iter())
+            .filter(|element| self.context.vector_helpers == VectorHelpers::Generated || mirrors.contains(&element.0))
+            .collect();
         let mut imports = vec!["ffi"];
         if !vectors.is_empty() {
             imports.insert(0, "builtins_vec");
@@ -1771,7 +1824,7 @@ impl Emitter<'_> {
         let _ = writeln!(out, "pub fn register(inventory: &mut RustInventory) -> &mut RustInventory {{");
         let _ = writeln!(out, "    inventory");
         for element in &vectors {
-            let _ = writeln!(out, "        .register(builtins_vec!({element}))");
+            let _ = writeln!(out, "        .register(builtins_vec!({}))", element.0);
         }
         if needs_handle {
             let _ = writeln!(out, "        .register(service!({}))", self.service);
@@ -2060,6 +2113,32 @@ mod tests {
     use crate::render::tests::{bound, resolved, shared};
     use rustdoc_types::{AssocItemConstraint, AssocItemConstraintKind, GenericArg, GenericArgs, Id, Term, TraitBoundModifier};
 
+    #[test]
+    fn vector_requirements_are_typed_and_nested() {
+        let mut requirements = ConversionRequirements::default();
+        requirements.note_carrier("ffi::Option<ffi::Vec<ffi::Vec<u8>>>");
+        requirements.note_carrier("ffi::Vec<u8>");
+        assert_eq!(
+            requirements.vectors,
+            [VectorElement("u8".to_owned()), VectorElement("ffi::Vec<u8>".to_owned())].into(),
+            "nested vector helpers are deduplicated even through options"
+        );
+    }
+
+    #[test]
+    fn helper_mode_defaults_to_legacy_registration() {
+        let r = renderer();
+        let mappings = types();
+        let impls = Implementations::default();
+        let classifier = Classifier::new(&r, &mappings, &[], &impls);
+        let function = function("demo::numbers", None, Receiver::None, vec![], Some(generic(15, vec![Type::Primitive("u32".to_owned())])));
+        let context = Context { renderer: &r, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
+        let legacy = emit(&[&function], &context).unwrap().source;
+        assert!(!legacy.contains(".register(builtins_vec!(u32))"));
+        let generated = Context { vector_helpers: VectorHelpers::Generated, ..context };
+        let owned = emit(&[&function], &generated).unwrap().source;
+        assert!(owned.contains(".register(builtins_vec!(u32))"));
+    }
     fn renderer() -> Renderer {
         Renderer::from_paths([
             (1, "alloc::string::String"),
@@ -2211,7 +2290,7 @@ mod tests {
         let renderer = renderer();
         let types = types();
         let classifier = Classifier::new(&renderer, &types, &[], implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let functions: Vec<&Function> = functions.iter().collect();
         emit(&functions, &context).expect("the functions lower")
     }
@@ -2226,7 +2305,7 @@ mod tests {
         let implementations = Implementations::default();
         let classifier = Classifier::new(&renderer, &mappings, &[], &implementations);
         let factory = function("demo::Repo::settings", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(resolved(2, Vec::new())));
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         assert_eq!(classifier.classify(&factory).class, Class::Automatic);
         let source = emit(&[&factory], &context).unwrap().source;
         assert!(source.contains("pub struct Repo {"), "{source}");
@@ -2277,7 +2356,7 @@ mod tests {
         let returning_borrow = function("demo::returns_borrow", None, Receiver::None, Vec::new(), Some(borrowed_options));
         assert_eq!(classifier.classify(&returning_borrow).class, Class::Decision, "a borrowed result must not escape without its owner");
 
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let source = emit(&[&inspect, &repo, &construct, &compare, &fluent], &context).unwrap().source;
         assert!(source.contains("pub fn demo_inspect(options: &Options) -> ffi::Result<bool, runtime::Error>"), "{source}");
         assert!(source.contains("demo::inspect(options.inner.as_ref().expect("), "{source}");
@@ -2324,7 +2403,7 @@ mod tests {
             assert_eq!(classifier.classify(item).class, Class::Automatic, "{}", item.path);
         }
         assert_eq!(classifier.classify(&consume).class, Class::Decision, "consuming the object for another return type is not safe");
-        let ctx = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let ctx = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let source = emit(&[&isolated, &toggle, &slots, &reset], &ctx).unwrap().source;
         assert!(source.contains("pub struct OpenOptions { inner: Option<demo::open::Options> }"), "{source}");
         assert!(source.contains("pub fn isolated() -> ffi::Result<Self, runtime::Error>"), "{source}");
@@ -2399,7 +2478,7 @@ mod tests {
         .with_crate("demo");
         let renderer = renderer();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let repo = |name: &str, params: Vec<(&str, Type)>, output: Option<Type>| function(&format!("demo::Repo::{name}"), Some("demo::Repo"), Receiver::Shared, params, output);
         let functions = [
             repo("relabel", vec![("name", ty(21)), ("tag", shared(ty(22))), ("fallback", generic(8, vec![ty(21)]))], Some(ty(21))),
@@ -2430,7 +2509,7 @@ mod tests {
         let types = types();
         let implementations = enums();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let reshape = function("demo::Repo::reshape", Some("demo::Repo"), Receiver::Shared, vec![("shape", ty(18))], None);
         let shape = function("demo::Repo::shape", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(ty(18)));
         assert_eq!(classifier.classify(&reshape).class, Class::Automatic, "the classifier passes `reshape`");
@@ -2446,7 +2525,7 @@ mod tests {
         let types = types();
         let implementations = enums();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let replay = function("demo::Repo::replay", Some("demo::Repo"), Receiver::Shared, vec![("event", ty(17))], None);
         let source = emit(&[&replay], &context).expect("the function lowers").source;
         assert!(source.contains("self.inner.repo().replay(from_event(&event_)?)"), "a payload that parses makes the conversion fallible: {source}");
@@ -2489,7 +2568,7 @@ mod tests {
         };
         let implementations = Implementations::default().with_root("demo").with_struct("demo::Stats", stats);
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let record = function("demo::Repo::record", Some("demo::Repo"), Receiver::Shared, vec![("stats", ty(19))], None);
         let source = emit(&[&record], &context).expect("the function lowers").source;
         assert!(source.contains("self.inner.repo().record(from_stats(&stats)?)"), "{source}");
@@ -2543,7 +2622,7 @@ mod tests {
         let types = types();
         let implementations = records();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let patterns = iterable(Type::ImplTrait(vec![bound(6, vec![GenericArg::Type(ty(7))])]));
         let stage = function("demo::Repo::stage", Some("demo::Repo"), Receiver::Shared, vec![("patterns", patterns)], None);
         assert_eq!(verdict(&stage, &context).class, Class::Automatic, "byte items cross as nested slices");
@@ -2578,7 +2657,7 @@ mod tests {
         let implementations = records().with_struct("demo::Chunk", chunk);
         let renderer = renderer();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let chunk = function("demo::Repo::chunk", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(ty(24)));
         let store = function("demo::Repo::store", Some("demo::Repo"), Receiver::Shared, vec![("chunk", ty(24))], None);
         let pairs = function("demo::Repo::pairs", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(generic(15, vec![Type::Tuple(vec![ty(25), ty(16)])])));
@@ -2604,7 +2683,7 @@ mod tests {
         let types = types();
         let implementations = records();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let names = function("demo::Repo::names", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(generic(15, vec![ty(1)])));
         let history = function("demo::Repo::history", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(generic(15, vec![ty(19)])));
         let parents = function("demo::Commit::parents", Some("demo::Commit"), Receiver::Shared, Vec::new(), Some(iterator(ty(12))));
@@ -2637,7 +2716,7 @@ mod tests {
         let types = types();
         let implementations = Implementations::default();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let head = function("demo::Repo::head", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(generic(3, vec![ty(27), ty(5)])));
         let describe = function("demo::Repo::describe", Some("demo::Repo"), Receiver::Shared, vec![("head", shared(ty(27)))], Some(ty(1)));
         for item in [head, describe] {
@@ -2667,7 +2746,7 @@ mod tests {
         let types = types();
         let implementations = Implementations::default();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let heads = function("demo::Repo::heads", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(generic(15, vec![ty(27)])));
         assert_eq!(classifier.classify(&heads).class, Class::Automatic, "the classifier passes a Vec of a keyless type");
         let verdict = verdict(&heads, &context);
@@ -2726,7 +2805,7 @@ mod tests {
         let types = types();
         let implementations = Implementations::default();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let peel = function("demo::Commit::peel", Some("demo::Commit"), Receiver::Exclusive, Vec::new(), Some(ty(11)));
         assert_eq!(verdict(&peel, &context).reasons[0].category, crate::classify::Category::MutHandle, "undecided, it loses its changes");
         assert_eq!(rebuilt_verdict(&peel, &context).class, Class::Automatic);
@@ -2746,7 +2825,7 @@ mod tests {
         let types = types();
         let implementations = Implementations::default();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let rename = function("demo::Repo::rename", Some("demo::Repo"), Receiver::Exclusive, vec![("name", shared(Type::Primitive("str".to_owned())))], None);
         let itself = Type::BorrowedRef { lifetime: None, is_mutable: true, type_: Box::new(Type::Generic("Self".to_owned())) };
         let reload = function("demo::Repo::reload", Some("demo::Repo"), Receiver::Exclusive, Vec::new(), Some(generic(3, vec![itself, ty(5)])));
@@ -2829,7 +2908,7 @@ mod tests {
         let types = types();
         let implementations = Implementations::default();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let flag = || Some(Type::Primitive("bool".to_owned()));
         let functions = [
             function("demo::Repo::head_id", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(ty(11))),
@@ -2865,7 +2944,7 @@ mod tests {
         let handles = BTreeMap::new();
         let implementations = Implementations::default();
         let classifier = Classifier::new(&renderer, &handles, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let take = function("demo::take", None, Receiver::None, vec![("repo", ty(4))], None);
         let error = emit(&[&take], &context).unwrap_err();
         assert_eq!(error.0, "demo::take");
@@ -2922,7 +3001,7 @@ mod tests {
         let renderer = renderer();
         let implementations = Implementations::default();
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
-        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test" };
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let get = function("demo::note::Platform::get", Some("demo::note::Platform"), Receiver::Shared, Vec::new(), Some(ty(1)));
         let format = function("demo::describe::Platform::format", Some("demo::describe::Platform"), Receiver::Shared, Vec::new(), Some(ty(1)));
         let tree = function("demo::Commit::tree", Some("demo::Commit"), Receiver::Shared, Vec::new(), Some(ty(12)));

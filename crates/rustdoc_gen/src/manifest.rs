@@ -76,6 +76,22 @@ pub enum ProbeResult {
     /// A probe could not make a reliable determination (e.g., unavailable dependencies).
     Inconclusive { message: String },
 }
+/// Who is responsible for registering `ffi::Vec` native helper exports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorHelpers {
+    /// Existing target code explicitly registers standard vector element helpers.
+    #[default]
+    Manual,
+    /// The generated facade registers helpers for all vector elements it lowers.
+    /// A target selecting this must remove overlapping handwritten registrations.
+    Generated,
+}
+
+impl VectorHelpers {
+    #[must_use]
+    pub fn is_manual(&self) -> bool { matches!(self, Self::Manual) }
+}
 /// Manifest settings; generation settings are carried for later stages and unused by `analyze`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +129,10 @@ pub struct Configuration {
     /// Type-map entries by canonical or public type path, extending and overriding the defaults.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub type_map: BTreeMap<String, Mapping>,
+    /// Whether generated code owns vector helper exports. Defaults to the legacy
+    /// target-managed contract, to prevent duplicate exported symbols.
+    #[serde(default, skip_serializing_if = "VectorHelpers::is_manual")]
+    pub vector_helpers: VectorHelpers,
     /// Item path prefixes excluded by rule, such as `demo::internal`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_paths: Vec<String>,
@@ -395,6 +415,16 @@ mod tests {
     use crate::surface::Receiver;
     use rustdoc_types::Type;
 
+    #[test]
+    fn vector_helper_mode_preserves_legacy_manifest_serialization() {
+        let legacy = serde_json::to_value(Configuration::default()).expect("default serialization");
+        assert!(legacy.get("vector_helpers").is_none(), "old manifests stay byte-compatible");
+        let loaded: Configuration = serde_json::from_value(serde_json::json!({})).expect("old configuration");
+        assert_eq!(loaded.vector_helpers, VectorHelpers::Manual);
+        let generated: Configuration = serde_json::from_value(serde_json::json!({"vector_helpers": "generated"})).expect("explicit helper ownership");
+        assert_eq!(generated.vector_helpers, VectorHelpers::Generated);
+        assert_eq!(serde_json::to_value(&generated).unwrap()["vector_helpers"], "generated");
+    }
     fn function(path: &str, receiver: Receiver) -> Function {
         Function {
             path: path.to_owned(),

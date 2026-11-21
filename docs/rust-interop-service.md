@@ -238,16 +238,34 @@ set. Duplicates have already been removed according to the Rust comparator;
 the converted elements need not use the same ordering rules in C#. Borrowed
 elements, such as `&str`, are copied into their FFI representation before the
 call returns. `BTreeSet` inputs and sets with unmapped elements still require
-a decision. As with ordinary `Vec` results, the target inventory registers
-`builtins_vec!(U)` for standard or external element carriers; generated mirror
-vectors are registered by the facade.
+a decision. Vector helper registration follows the selected inventory mode described below.
+**Vector helper ownership (optional).** The manifest defaults to the legacy
+`"vector_helpers": "manual"` mode: a target registers standard vector
+helpers through `builtins_vec!(T)` and the generated module registers only
+helpers for its own mirror record types. The alternative
+`"vector_helpers": "generated"` mode makes the generator emit *all*
+`builtins_vec!(T)` registrations required by its lowered API surface,
+including nested vectors, options, native byte output and mirror fields.
+The conversion-planning phase tracks these element types explicitly and
+deduplicates them before emitting native helpers.
+
+**Migration must be atomic.** A Rust DLL cannot contain two definitions of
+the same vector helper symbol. Before enabling generated mode, remove any
+handwritten `builtins_vec!(T)` calls that overlap those emitted by the
+generated `register` function; keep handwritten registrations for types
+only used by manually implemented APIs. The manifest setting is part of
+the configuration hash, so reanalyze and regenerate after changing it.
+Do not enable generated mode against an unchanged handwritten inventory.
+The neutral differential fixture uses generated mode with no handwritten
+vector helpers and verifies that C# disposal resolves to a native destroy
+export. Old manifests remain valid and retain manual mode without edits.
 `SmallVec<[T; N]>` return values automatically lower to `ffi::Vec<U>` when `T`
 already has a valid output conversion. `N` controls Rust's inline capacity, not
 the managed representation. The wrapper consumes direct results with `into_iter()`;
 for fields of borrowed mirror records it iterates by reference and copies converted
 elements before returning. Element order is preserved, including inside `Option`
 and `Result`. The generator does not infer `SmallVec` inputs or missing element
-conversions. Target inventories register standard vector-element helpers as usual.
+conversions. Vector helper exports follow the inventory mode described above.
 
 `NonZeroU8/U16/U32/U64/Usize` and their signed counterparts return their
 underlying integer through `.get()`, including borrowed results and nested record

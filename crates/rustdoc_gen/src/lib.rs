@@ -278,7 +278,7 @@ pub fn analyze(request: &AnalyzeRequest) -> Result<AnalyzeResult, EngineError> {
     classifier.validate().map_err(|why| EngineError::new(ErrorCode::InvalidRequest, why))?;
     let decisions = manifest.as_ref().map_or(&[][..], |manifest| manifest.decisions.as_slice());
     let runtime = configuration.runtime_module.as_deref().unwrap_or("crate::runtime");
-    let lowering = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: "" };
+    let lowering = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: "", vector_helpers: configuration.vector_helpers };
     let (items, summary) = classified(&functions, &renderer, &lowering, decisions);
     let mut proposals = {
         let pending: std::collections::HashSet<&str> = items
@@ -373,7 +373,7 @@ pub fn generate(request: &GenerateRequest) -> Result<GenerateResult, EngineError
     let classifier = classify::Classifier::new(&renderer, &type_map, &configuration.exclude_paths, &implementations);
     classifier.validate().map_err(|why| EngineError::new(ErrorCode::InvalidRequest, why))?;
     let runtime = configuration.runtime_module.as_deref().unwrap_or("crate::runtime");
-    let lowering = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: "" };
+    let lowering = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: "", vector_helpers: configuration.vector_helpers };
     let (items, summary) = classified(&functions, &renderer, &lowering, &manifest.decisions);
     if items != manifest.items {
         return Err(EngineError::new(ErrorCode::StaleManifest, "the manifest items differ from a fresh analysis; run analyze first"));
@@ -403,7 +403,7 @@ pub fn generate(request: &GenerateRequest) -> Result<GenerateResult, EngineError
         krate.crate_version.as_deref().unwrap_or("(unversioned)"),
         krate.format_version
     );
-    let context = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: &header };
+    let context = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: &header, vector_helpers: configuration.vector_helpers };
     let facade = facade::emit(&selected, &context)
         .map_err(|(path, why)| EngineError::new(ErrorCode::Internal, format!("cannot emit `{path}`: {why}")))?;
     let written = write_if_changed(&rust_module, &facade.source)?;
@@ -1260,7 +1260,7 @@ impl Repo {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::builder::Options": "owned", "demo::produced::Settings": "owned", "demo::sharing::Token": "shared"}, "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::builder::Options": "owned", "demo::produced::Settings": "owned", "demo::sharing::Token": "shared"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
@@ -1310,7 +1310,11 @@ impl Repo {
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
-        assert!(source.contains("pub fn demo_small_numbers() -> ffi::Result<ffi::Vec<u32>, runtime::Error>"), "smallvec snapshots use vector carriers: {source}");
+        // Generator-owned mode registers all vector helper exports used by the
+        // converted surface. The target deliberately registers none by hand.
+        for element in ["u8", "u16", "u32", "ffi::String"] {
+            assert!(source.contains(&format!(".register(builtins_vec!({element}))")), "missing native helper for {element}: {source}");
+        }        assert!(source.contains("pub fn demo_small_numbers() -> ffi::Result<ffi::Vec<u32>, runtime::Error>"), "smallvec snapshots use vector carriers: {source}");
         assert!(source.contains("pub fn demo_nonzero_count() -> ffi::Result<u32, runtime::Error>"), "nonzero output uses the underlying primitive: {source}");
         assert!(source.contains("pub struct SmallRecord {") && source.contains("pub ranks: ffi::Vec<u16>"), "borrowed smallvec record fields are copied: {source}");
         assert!(source.contains(".get()"), "nonzero values use safe value access: {source}");
@@ -1432,14 +1436,10 @@ pub mod runtime;
 
 // Native exports and managed bindings must use the same vector helper inventory.
 pub fn ffi_inventory() -> interoptopus::inventory::RustInventory {
-    use interoptopus::{builtins_string, builtins_vec, ffi};
+    use interoptopus::builtins_string;
     interoptopus::inventory::RustInventory::new()
         .register(builtins_string!())
-        .register(builtins_vec!(u8))
-        .register(builtins_vec!(u16))
-        .register(builtins_vec!(u32))
-        .register(builtins_vec!(ffi::String))
-        .register(builtins_vec!(ffi::Vec<u8>))
+
         .register(|inventory| { crate::generated::register(inventory); })
         .validate()
 }

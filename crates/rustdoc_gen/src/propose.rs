@@ -176,7 +176,7 @@ fn ranked(
 
 /// The emitter's context for classifying and lowering with `classifier`.
 fn lowering<'a>(classifier: &'a Classifier<'a>, context: &'a Context<'a>) -> facade::Context<'a> {
-    facade::Context { renderer: context.renderer, classifier, runtime: "crate::runtime", provenance: "" }
+    facade::Context { renderer: context.renderer, classifier, runtime: "crate::runtime", provenance: "", vector_helpers: crate::manifest::VectorHelpers::Manual }
 }
 
 /// A keyed mapping for `ty` that classifies and lowers like any keyed handle; it measures a handle
