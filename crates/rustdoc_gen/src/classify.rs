@@ -121,6 +121,9 @@ pub struct Conversion {
 const STD_TYPES: [(&str, Mapping); 3] =
     [("alloc::string::String", Mapping::String), ("std::path::Path", Mapping::Path), ("std::path::PathBuf", Mapping::Path)];
 
+/// The standard library's wall-clock instant.
+pub(crate) const SYSTEM_TIME: &str = "std::time::SystemTime";
+
 /// Primitive integers with a lossless FFI carrier.
 #[must_use]
 pub fn ffi_integer(name: &str) -> bool {
@@ -944,6 +947,13 @@ impl<'a> Classifier<'a> {
         self.types.get(canonical).cloned()
     }
 
+    /// Whether a record, enum or owned service already claims a generated type name.
+    pub(crate) fn claims_type_name(&self, name: &str) -> bool {
+        self.implementations.mirrors.values().any(|existing| existing == name)
+            || self.types.iter().any(|(path, mapping)| matches!(mapping, Mapping::Owned | Mapping::Shared)
+                && mirror_name(path).as_deref() == Some(name))
+    }
+
     /// The paths the type map maps as keyed, keyless types included.
     pub fn keyed_types(&self) -> impl Iterator<Item = &str> {
         self.types.iter().filter(|(_, mapping)| matches!(mapping, Mapping::Keyed(_))).map(|(path, _)| path.as_str())
@@ -1212,6 +1222,7 @@ impl<'a> Classifier<'a> {
             ("core::option::Option" | "alloc::boxed::Box", [inner]) => self.value(inner, function, position),
             ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(()),
             ("alloc::vec::Vec", [inner]) => self.value(inner, function, position),
+            (SYSTEM_TIME, []) if !self.types.contains_key(SYSTEM_TIME) => Ok(()),
             // A half-open integer range is exactly two FFI-safe integer bounds.
             // No normalization or start/end comparison is performed in either direction.
             ("core::ops::range::Range", [Type::Primitive(integer)])
@@ -1257,6 +1268,7 @@ impl<'a> Classifier<'a> {
             Type::Slice(element) if is_byte(element) => Ok(()),
             // A slice parameter crosses as a slice of its items.
             Type::Slice(element) if position == Position::Input => self.value(element, function, position),
+            Type::ResolvedPath(path) if self.renderer.path(path) == SYSTEM_TIME && !self.types.contains_key(SYSTEM_TIME) => Ok(()),
             Type::ResolvedPath(path) if self.renderer.path(path) == "core::ops::range::Range"
                 && !self.types.contains_key(&self.renderer.path(path))
                 && matches!(type_args(path).as_slice(), [Type::Primitive(integer)] if ffi_integer(integer)) => Ok(()),

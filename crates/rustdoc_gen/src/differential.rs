@@ -41,6 +41,15 @@ fn main() {
     for mode in [demo::mode::Mode::Read, demo::mode::Mode::Write, demo::mode::Mode::Admin()] {
         println!("mode_label={}", mode.label());
     }
+    for nanos in [-1_000_000_000_i64, -250_000_000, -100, 0, 100, 2_123_456_700] {
+        let time = demo::time_from_nanos(nanos);
+        let record = demo::file_times(demo::FileTimes { modified: Some(time), samples: vec![time] });
+        let modified = demo::nanos_from_time(record.modified).unwrap();
+        let sample = demo::nanos_from_time(record.samples.first().copied()).unwrap();
+        println!("time={},{}|{modified}|{sample}", nanos.div_euclid(1_000_000_000), nanos.rem_euclid(1_000_000_000));
+    }
+    let empty = demo::file_times(demo::FileTimes { modified: None, samples: vec![] });
+    println!("time_none={}", empty.modified.is_none() && demo::nanos_from_time(None).is_none());
     let half_open = repo.differential_range(12..3);
     println!("range={}..{}", half_open.start, half_open.end);
     let envelope = repo.differential_range_envelope_default();
@@ -143,6 +152,22 @@ static class Program
             using var label = Interop.demo_mode_mode_label(ref value).AsOk();
             Console.WriteLine("mode_label=" + label.String);
         }
+
+        foreach (long nanos in new long[] { -1_000_000_000, -250_000_000, -100, 0, 100, 2_123_456_700 })
+        {
+            var time = Interop.demo_time_from_nanos(nanos).AsOk();
+            using var record = new FileTimes { modified = OptionRustSystemTime.Some(time), samples = VecRustSystemTime.From(new[] { time }.AsSpan()) };
+            using var returned = Interop.demo_file_times(record).AsOk();
+            long modified = Interop.demo_nanos_from_time(returned.modified).AsOk().AsSome();
+            long sample = Interop.demo_nanos_from_time(OptionRustSystemTime.Some(returned.samples[0])).AsOk().AsSome();
+            Console.WriteLine($"time={time.seconds},{time.nanoseconds}|{modified}|{sample}");
+        }
+        using (var record = new FileTimes { modified = OptionRustSystemTime.None, samples = VecRustSystemTime.From(Array.Empty<RustSystemTime>().AsSpan()) })
+        using (var empty = Interop.demo_file_times(record).AsOk())
+            Console.WriteLine("time_none=" + (empty.modified.IsNone && Interop.demo_nanos_from_time(OptionRustSystemTime.None).AsOk().IsNone ? "true" : "false"));
+        var invalidTime = new RustSystemTime { seconds = -1, nanoseconds = 1_000_000_000 };
+        if (!Interop.demo_nanos_from_time(OptionRustSystemTime.Some(invalidTime)).IsErr)
+            throw new InvalidOperationException("Invalid timestamp fraction was accepted");
 
         var halfOpen = repo.DifferentialRange(new RustRangeU32 { start = 12, end = 3 });
         Console.WriteLine($"range={halfOpen.start}..{halfOpen.end}");

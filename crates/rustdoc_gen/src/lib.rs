@@ -1212,6 +1212,28 @@ pub fn wide_flags() -> flags::WideModes { flags::WideModes::HIGH }
 pub fn handwritten_flags() -> flags::Handwritten { flags::Handwritten::default() }
 pub fn flag_lookalike() -> flags::Lookalike { flags::Lookalike::default() }
 
+pub struct FileTimes {
+    pub modified: Option<std::time::SystemTime>,
+    pub samples: Vec<std::time::SystemTime>,
+}
+
+pub fn file_times(value: FileTimes) -> FileTimes { value }
+
+pub fn time_from_nanos(nanos: i64) -> std::time::SystemTime {
+    let delta = std::time::Duration::from_nanos(nanos.unsigned_abs());
+    if nanos < 0 { std::time::UNIX_EPOCH - delta } else { std::time::UNIX_EPOCH + delta }
+}
+
+pub fn nanos_from_time(value: Option<std::time::SystemTime>) -> Option<i64> {
+    let nanos = match value?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(delta) => i128::try_from(delta.as_nanos()).ok()?,
+        Err(error) => -i128::try_from(error.duration().as_nanos()).ok()?,
+    };
+    i64::try_from(nanos).ok()
+}
+
+pub fn borrowed_time(value: &std::time::SystemTime) -> &std::time::SystemTime { value }
+
 /// A range stays half-open, even if empty or reversed.
 pub fn range_identity(range: std::ops::Range<u32>) -> std::ops::Range<u32> { range }
 
@@ -1526,7 +1548,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (103, 25),
+            (107, 25),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1631,7 +1653,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (103, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (107, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1737,6 +1759,36 @@ mod tests {
         }
         assert!(matches!(repo.retarget(Target::File(b"config".to_vec().into())), ffi::Ok(())));
         assert!(matches!(repo.retarget(Target::File(vec![0xff].into())), ffi::Err(crate::runtime::Error::Fail)));
+    }
+
+    #[test]
+    fn system_time_accepts_exactly_representable_instants() {
+        use crate::generated::{RustSystemTime, demo_borrowed_time, demo_file_times, FileTimes};
+        use interoptopus::ffi;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        for (seconds, nanoseconds) in [(0, 1), (-1, 999_999_999), (i64::MIN, 0), (i64::MIN, 999_999_900), (i64::MAX, 999_999_999)] {
+            let total = i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds);
+            let magnitude = total.unsigned_abs();
+            let delta = Duration::new((magnitude / 1_000_000_000).try_into().unwrap(), (magnitude % 1_000_000_000).try_into().unwrap());
+            let exact = if total < 0 {
+                UNIX_EPOCH.checked_sub(delta).and_then(|t| UNIX_EPOCH.duration_since(t).ok())
+            } else {
+                UNIX_EPOCH.checked_add(delta).and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            } == Some(delta);
+            let result = demo_borrowed_time(RustSystemTime { seconds, nanoseconds });
+            match result {
+                ffi::Ok(time) if exact => assert_eq!((time.seconds, time.nanoseconds), (seconds, nanoseconds)),
+                ffi::Err(_) if !exact => {}
+                _ => panic!("unexpected conversion for ({seconds}, {nanoseconds}), exact={exact}"),
+            }
+        }
+        for nanoseconds in [1_000_000_000, u32::MAX] {
+            let invalid = RustSystemTime { seconds: 0, nanoseconds };
+            assert!(matches!(demo_borrowed_time(invalid), ffi::Err(_)));
+            let record = FileTimes { modified: ffi::Option::None, samples: vec![invalid].into() };
+            assert!(matches!(demo_file_times(record), ffi::Err(_)));
+        }
     }
 
     #[test]

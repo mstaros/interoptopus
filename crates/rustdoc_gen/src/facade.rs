@@ -100,7 +100,7 @@ use rustdoc_types::{GenericBound, Path, Type};
 
 use crate::classify::{
     AS_REF_BYTES, Carrier, Class, Classifier, Conversion, DISPLAY, EnumDef, FROM_BYTE_VEC, FROM_BYTES, FROM_STR, HANDLE_PLACEHOLDER, KEY_PLACEHOLDER,
-    Keyed, Mapping, Reason, StructDef, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, ffi_integer,
+    Keyed, Mapping, Reason, StructDef, SYSTEM_TIME, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, ffi_integer,
 };
 use crate::forbidden::escaped;
 use crate::render::{Renderer, last_segment, type_args};
@@ -109,6 +109,56 @@ use crate::surface::{Function, Receiver};
 
 /// The std text type, which `string` maps unchanged.
 const STRING: &str = "alloc::string::String";
+
+/// Rust source for the timestamp carrier and its checked conversions.
+const SYSTEM_TIME_DEFINITION: &str = r#"
+/// An instant expressed as whole Unix seconds (rounded down) and nanoseconds into that second.
+#[ffi]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RustSystemTime {
+    pub seconds: i64,
+    pub nanoseconds: u32,
+}
+
+impl RustSystemTime {
+    fn from_native(time: &std::time::SystemTime) -> Result<Self, runtime::Error> {
+        let total = match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(delta) => i128::try_from(delta.as_nanos()).map_err(runtime::error)?,
+            Err(error) => -i128::try_from(error.duration().as_nanos()).map_err(runtime::error)?,
+        };
+        Ok(Self {
+            seconds: i64::try_from(total.div_euclid(1_000_000_000)).map_err(runtime::error)?,
+            nanoseconds: u32::try_from(total.rem_euclid(1_000_000_000)).map_err(runtime::error)?,
+        })
+    }
+}
+
+impl TryFrom<&RustSystemTime> for std::time::SystemTime {
+    type Error = runtime::Error;
+
+    fn try_from(value: &RustSystemTime) -> Result<Self, Self::Error> {
+        let invalid = |message: &'static str| runtime::error(std::io::Error::new(std::io::ErrorKind::InvalidInput, message));
+        if value.nanoseconds >= 1_000_000_000 {
+            return Err(invalid("timestamp nanoseconds must be less than one billion"));
+        }
+        let seconds = value.seconds.unsigned_abs();
+        let delta = if value.seconds < 0 && value.nanoseconds != 0 {
+            std::time::Duration::new(seconds - 1, 1_000_000_000 - value.nanoseconds)
+        } else {
+            std::time::Duration::new(seconds, value.nanoseconds)
+        };
+        let time = if value.seconds < 0 {
+            std::time::UNIX_EPOCH.checked_sub(delta)
+        } else {
+            std::time::UNIX_EPOCH.checked_add(delta)
+        }.ok_or_else(|| invalid("timestamp is outside this platform's SystemTime range"))?;
+        if RustSystemTime::from_native(&time)? != *value {
+            return Err(invalid("timestamp cannot be represented at this platform's SystemTime precision"));
+        }
+        Ok(time)
+    }
+}
+"#;
 
 /// Primitives that cross the boundary unchanged.
 const PRIMITIVES: [&str; 13] = ["bool", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32", "f64"];
@@ -185,6 +235,8 @@ struct ConversionRequirements {
     vectors: BTreeSet<VectorElement>,
     /// Primitive integer types requiring a two-bound half-open FFI range record.
     ranges: BTreeSet<String>,
+    /// Name of the timestamp carrier when used by this member or its mirrors.
+    system_time: Option<String>,
 }
 
 impl ConversionRequirements {
@@ -459,8 +511,7 @@ impl<'a> Emitter<'a> {
     /// Forgets what the previous member used.
     fn reset(&self) {
         self.used.borrow_mut().clear();
-        self.requirements.borrow_mut().vectors.clear();
-        self.requirements.borrow_mut().ranges.clear();
+        self.requirements.take();
         self.used_owned.borrow_mut().clear();
         self.tuples.borrow_mut().clear();
     }
@@ -469,6 +520,24 @@ impl<'a> Emitter<'a> {
 impl Emitter<'_> {
     fn mapping(&self, canonical: &str) -> Option<Mapping> {
         self.context.classifier.mapping(canonical)
+    }
+
+    /// Registers the timestamp carrier under a free name unless the type map overrides it.
+    fn system_time_carrier(&self, canonical: &str) -> Option<String> {
+        if canonical != SYSTEM_TIME || self.mapping(canonical).is_some() {
+            return None;
+        }
+        let mut requirements = self.requirements.borrow_mut();
+        let name = requirements.system_time.get_or_insert_with(|| {
+            let mut name = "RustSystemTime".to_owned();
+            let mut suffix = 2;
+            while name == self.service || self.context.classifier.claims_type_name(&name) {
+                name = format!("RustSystemTime{suffix}");
+                suffix += 1;
+            }
+            name
+        });
+        Some(name.clone())
     }
 
     /// The public primitive-range carrier, registered once per integer type.
@@ -1075,6 +1144,10 @@ impl Emitter<'_> {
     }
 
     fn mapped_output(&self, canonical: &str, value: &str, ty: &Type) -> Result<(String, String), String> {
+        if let Some(name) = self.system_time_carrier(canonical) {
+            let convert = format!("{name}::from_native(&({value}))?");
+            return Ok((name, convert));
+        }
         if self.mapping(canonical).is_none() && let Some((primitive, accessor)) = self.context.classifier.implementations().integer_output(canonical) {
             return Ok((primitive.to_owned(), format!("({value}).{accessor}()")));
         }
@@ -1216,6 +1289,9 @@ impl Emitter<'_> {
     /// fallibly when a payload or field parses; `None` when `canonical` is neither a public enum
     /// nor a struct with public fields.
     fn mirror_input(&self, canonical: &str, borrowed: bool) -> Result<Option<Input>, String> {
+        if let Some(name) = self.system_time_carrier(canonical) {
+            return Ok(Some(Input::new(&name, Conv::Mirror { function: "std::time::SystemTime::try_from".to_owned(), borrowed, fallible: true })));
+        }
         let implementations = self.context.classifier.implementations();
         let (structure, enumeration) = (implementations.struct_def(canonical), implementations.enum_def(canonical));
         if structure.is_none() && enumeration.is_none() {
@@ -1403,16 +1479,22 @@ impl Emitter<'_> {
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("*{binding}"))),
             Type::ResolvedPath(path) => {
                 let canonical = self.context.renderer.path(path);
-                // A mirrored Vec<Range<T>> reconstructs each original half-open
-                // range from two Copy bounds, without changing their order.
+                // Reconstruct the vector in order from its elements' FFI carriers.
                 if canonical == "alloc::vec::Vec"
                     && let [Type::ResolvedPath(inner)] = type_args(path).as_slice()
-                    && let Some(carrier) = self.range_carrier(inner)
                 {
-                    return Ok((
-                        format!("ffi::Vec<{carrier}>"),
-                        format!("{binding}.clone().into_vec().into_iter().map(|item| std::ops::Range {{ start: item.start, end: item.end }}).collect()"),
-                    ));
+                    if let Some(carrier) = self.range_carrier(inner) {
+                        return Ok((
+                            format!("ffi::Vec<{carrier}>"),
+                            format!("{binding}.clone().into_vec().into_iter().map(|item| std::ops::Range {{ start: item.start, end: item.end }}).collect()"),
+                        ));
+                    }
+                    if let Some(carrier) = self.system_time_carrier(&self.context.renderer.path(inner)) {
+                        return Ok((
+                            format!("ffi::Vec<{carrier}>"),
+                            format!("{binding}.clone().into_vec().iter().map(std::time::SystemTime::try_from).collect::<Result<Vec<_>, _>>()?"),
+                        ));
+                    }
                 }
                 match (canonical.as_str(), type_args(path).as_slice()) {
                     ("alloc::string::String", []) => Ok(("ffi::String".to_owned(), format!("{binding}.as_str().to_owned()"))),
@@ -1814,7 +1896,10 @@ impl Emitter<'_> {
         // An `ffi::Vec` of a mirror needs helpers only this module can register.
         let tuples: Vec<&(String, String)> = members.iter().flat_map(|member| member.tuples.iter()).collect();
         // The mirrors come first: writing them collects the records their tuple fields take.
+        self.requirements.take();
         let mirror_items = self.mirror_items(members)?;
+        let system_time = self.requirements.borrow().system_time.clone()
+            .or_else(|| members.iter().find_map(|member| member.requirements.system_time.clone()));
         let mut ranges = self.requirements.borrow().ranges.clone();
         for member in members {
             ranges.extend(member.requirements.ranges.iter().cloned());
@@ -1826,6 +1911,7 @@ impl Emitter<'_> {
             .chain(tuples.iter().map(|(name, _)| name.clone()))
             .chain(self.field_tuples.borrow().keys().cloned())
             .chain(ranges.iter().map(|integer| format!("RustRange{}", pascal(integer))))
+            .chain(system_time.iter().cloned())
             .collect();
         // The member plans and mirrored-field plans together own the helper requirements.
         // Legacy targets own standard helpers; generated mode owns all of them.
@@ -1862,6 +1948,9 @@ impl Emitter<'_> {
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "}}");
         out.push_str(&mirror_items);
+        if let Some(name) = system_time {
+            out.push_str(&SYSTEM_TIME_DEFINITION.replace("RustSystemTime", &name));
+        }
         for integer in &ranges {
             let name = format!("RustRange{}", pascal(integer));
             let _ = writeln!(out);
@@ -2226,6 +2315,23 @@ mod tests {
             [VectorElement("u8".to_owned()), VectorElement("ffi::Vec<u8>".to_owned())].into(),
             "nested vector helpers are deduplicated even through options"
         );
+    }
+
+    #[test]
+    fn system_time_respects_existing_type_names_and_mappings() {
+        let renderer = Renderer::from_paths([(1, SYSTEM_TIME)]);
+        let mappings = BTreeMap::from([("demo::RustSystemTime".to_owned(), Mapping::Owned)]);
+        let facts = Implementations::default();
+        let classifier = Classifier::new(&renderer, &mappings, &[], &facts);
+        let item = function("demo::echo", None, Receiver::None, vec![("time", ty(1))], Some(ty(1)));
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
+        let source = emit(&[&item], &context).unwrap().source;
+        assert!(source.contains("pub struct RustSystemTime2 {") && source.contains("time: RustSystemTime2"));
+        let custom = Custom { ffi: Carrier::U32, into_rust: "decode_time".to_owned(), into_ffi: "encode_time".to_owned() };
+        let mapped = classifier.with(SYSTEM_TIME, Mapping::Custom(custom));
+        let source = emit(&[&item], &Context { classifier: &mapped, ..context }).unwrap().source;
+        assert!(source.contains("runtime::decode_time") && source.contains("runtime::encode_time"));
+        assert!(!source.contains("pub struct RustSystemTime"));
     }
 
     #[test]
