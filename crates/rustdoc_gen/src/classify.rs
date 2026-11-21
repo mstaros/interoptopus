@@ -122,7 +122,7 @@ const STD_TYPES: [(&str, Mapping); 3] =
     [("alloc::string::String", Mapping::String), ("std::path::Path", Mapping::Path), ("std::path::PathBuf", Mapping::Path)];
 
 /// The standard library's wall-clock instant.
-pub(crate) const SYSTEM_TIME: &str = "std::time::SystemTime";
+pub const SYSTEM_TIME: &str = "std::time::SystemTime";
 
 /// Primitive integers with a lossless FFI carrier.
 #[must_use]
