@@ -106,7 +106,7 @@ fn owned_factories(ty: &str, functions: &[Function], context: &Context<'_>) -> V
     let renderer = context.renderer;
     let mut factories: Vec<String> = functions
         .iter()
-        .filter(|function| !function.is_async && !function.is_unsafe)
+        .filter(|function| !function.header.is_async && !function.header.is_unsafe)
         .filter(|function| match function.receiver {
             Receiver::None => function.owner.as_deref().is_none_or(|owner| {
                 owner == ty || context.classifier.mapping(owner) != Some(Mapping::Owned)
@@ -290,8 +290,7 @@ mod tests {
             has_other_bounds: false,
             consts: Vec::new(),
             deprecated: false,
-            is_async: false,
-            is_unsafe: false,
+            header: crate::surface::TEST_HEADER,
         }
     }
 

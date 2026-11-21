@@ -50,11 +50,13 @@ pub struct Function {
     pub consts: Vec<(String, Type)>,
     /// Whether the item is deprecated.
     pub deprecated: bool,
-    /// Whether the function is `async`.
-    pub is_async: bool,
-    /// Whether the function is `unsafe`.
-    pub is_unsafe: bool,
+    /// Rustdoc's function header, including the async and unsafe qualifiers.
+    pub header: rustdoc_types::FunctionHeader,
 }
+
+#[cfg(test)]
+pub(crate) const TEST_HEADER: rustdoc_types::FunctionHeader =
+    rustdoc_types::FunctionHeader { is_const: false, is_unsafe: false, is_async: false, abi: rustdoc_types::Abi::Rust };
 
 impl Function {
     /// The canonical, lifetime-free signature, such as `fn head_id(&self) -> ...`.
@@ -80,7 +82,7 @@ impl Function {
         let params: Vec<String> =
             receiver.into_iter().chain(self.params.iter().map(|(name, ty)| format!("{name}: {}", renderer.ty(ty)))).collect();
         let output = self.output.as_ref().map_or_else(String::new, |ty| format!(" -> {}", renderer.ty(ty)));
-        let qualifiers = match (self.is_async, self.is_unsafe) {
+        let qualifiers = match (self.header.is_async, self.header.is_unsafe) {
             (true, true) => "async unsafe ",
             (true, false) => "async ",
             (false, true) => "unsafe ",
@@ -206,8 +208,7 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
         }) || function.generics.params.iter().any(|p| matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if !outlives.is_empty())),
         consts: const_generics(function),
         deprecated: item.deprecation.is_some(),
-        is_async: function.header.is_async,
-        is_unsafe: function.header.is_unsafe,
+        header: function.header.clone(),
     })
 }
 

@@ -439,8 +439,7 @@ mod tests {
             has_other_bounds: false,
             consts: Vec::new(),
             deprecated: false,
-            is_async: false,
-            is_unsafe: false,
+            header: crate::surface::TEST_HEADER,
         }
     }
 

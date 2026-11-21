@@ -872,7 +872,7 @@ impl<'a> Classifier<'a> {
                 Type::Generic(name) if !function.has_other_bounds => function.generics.get(name).map_or(&[][..], Vec::as_slice),
                 _ => &[],
             };
-            *ty = self.into_option_target(bounds).unwrap_or_else(|| self.implementations.resolve_mapped(ty, self.renderer, &self.types));
+            *ty = self.optional_input_target(bounds).unwrap_or_else(|| self.implementations.resolve_mapped(ty, self.renderer, &self.types));
         }
         function.output = function.output.map(|output| self.implementations.resolve_mapped(&output, self.renderer, &self.types));
         function
@@ -880,7 +880,7 @@ impl<'a> Classifier<'a> {
 
     /// An `Option<T>` satisfies `Into<Option<T>>` by identity. Leave additional bounds to
     /// the generic classifier, which must prove that its chosen argument satisfies them all.
-    fn into_option_target(&self, bounds: &[GenericBound]) -> Option<Type> {
+    fn optional_input_target(&self, bounds: &[GenericBound]) -> Option<Type> {
         let [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }] = bounds else { return None };
         if !generic_params.is_empty() || self.renderer.path(trait_) != INTO {
             return None;
@@ -1059,8 +1059,8 @@ impl<'a> Classifier<'a> {
     /// Every blocker: const generic parameters, which the facade has no value for, the receiver,
     /// then each parameter in order, then the result.
     fn blockers(&self, function: &Function) -> Vec<Reason> {
-        if function.is_async || function.is_unsafe {
-            return vec![Reason::new(Category::Unsupported, if function.is_async { "async" } else { "unsafe" })];
+        if function.header.is_async || function.header.is_unsafe {
+            return vec![Reason::new(Category::Unsupported, if function.header.is_async { "async" } else { "unsafe" })];
         }
         let consts = function.consts.iter().map(|(name, _)| Reason::new(Category::Generic, format!("const generic parameter `{name}`")));
         let receiver = self.receiver(function).err().or_else(|| self.builder(function));
@@ -1707,8 +1707,7 @@ mod tests {
             has_other_bounds: false,
             consts: Vec::new(),
             deprecated: false,
-            is_async: false,
-            is_unsafe: false,
+            header: crate::surface::TEST_HEADER,
         }
     }
 
