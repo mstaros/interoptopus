@@ -862,12 +862,28 @@ impl<'a> Classifier<'a> {
         Verdict { class, reasons }
     }
 
-    /// Resolves aliases, concrete option arguments and the record returned by a `Self` factory.
+    /// Resolves aliases, option arguments and methods whose owner crosses as a value.
     #[must_use]
     pub fn transparent(&self, function: &Function) -> Function {
         let mut function = function.clone();
-        if let Some(owner) = self.factory_record(&function) {
-            function.output = Some(Type::ResolvedPath(Path { path: owner.to_owned(), id: UNKNOWN_ID, args: None }));
+        if let Some(owner) = self.mirror_owner(&function) {
+            let owner = Type::ResolvedPath(Path { path: owner.to_owned(), id: UNKNOWN_ID, args: None });
+            if function.receiver == Receiver::Shared {
+                // Type::method(&value, ...) uses the same conversions as an ordinary borrowed input.
+                let bindings = BTreeMap::from([("Self".to_owned(), owner.clone())]);
+                for ty in function.params.iter_mut().map(|(_, ty)| ty).chain(&mut function.output) {
+                    *ty = substitute(ty, &bindings);
+                }
+                let mut name = "receiver".to_owned();
+                while function.params.iter().any(|(param, _)| *param == name) {
+                    name.push('_');
+                }
+                let receiver = Type::BorrowedRef { lifetime: None, is_mutable: false, type_: Box::new(owner) };
+                function.params.insert(0, (name, receiver));
+                function.receiver = Receiver::None;
+            } else {
+                function.output = Some(owner);
+            }
         }
         for (_, ty) in &mut function.params {
             let bounds = match &*ty {
@@ -881,19 +897,19 @@ impl<'a> Classifier<'a> {
         function
     }
 
-    /// The record declaring an inherent factory whose result is written as bare `Self`.
-    pub(crate) fn factory_record<'f>(&self, function: &'f Function) -> Option<&'f str> {
+    /// The value type of a shared receiver or a record factory returning bare `Self`.
+    pub(crate) fn mirror_owner<'f>(&self, function: &'f Function) -> Option<&'f str> {
         let owner = function.owner.as_deref()?;
-        if function.receiver != Receiver::None
-            || !matches!(&function.output, Some(Type::Generic(name)) if name == "Self")
-            || self.owner_mapping(function).is_some()
-            || function.has_other_bounds
-        {
+        if self.owner_mapping(function).is_some() || function.has_other_bounds {
             return None;
         }
-        self.implementations.struct_def(owner)?;
-        // Calling the factory without a turbofish requires its type parameters to be
-        // determined by inputs the facade can lower.
+        let record = self.implementations.struct_def(owner).is_some();
+        match function.receiver {
+            Receiver::None if record && matches!(&function.output, Some(Type::Generic(name)) if name == "Self") => {}
+            Receiver::Shared if record || self.implementations.enum_def(owner).is_some() => {}
+            _ => return None,
+        }
+        // The call's input types must determine every declared type parameter.
         function.generics.keys()
             .all(|param| function.params.iter().any(|(_, ty)| matches!(ty, Type::Generic(name) if name == param)))
             .then_some(owner)
@@ -1169,6 +1185,9 @@ impl<'a> Classifier<'a> {
             Type::Tuple(types) if position == Position::Output => types.iter().try_for_each(|ty| self.value(ty, function, position)),
             Type::Generic(name) if name == "Self" => self.owner_value(function),
             Type::ResolvedPath(path) => self.resolved(path, function, position),
+            Type::BorrowedRef { lifetime: Some(lifetime), .. } if position == Position::Input && lifetime == "'static" => {
+                Err(Reason::new(Category::Borrowed, "the input must live for 'static"))
+            }
             Type::BorrowedRef { is_mutable: false, type_, .. } => self.borrowed(type_, function, position),
             // The runtime handle a `&mut self` method returns stays in its holder.
             Type::BorrowedRef { type_, .. }
@@ -1514,7 +1533,7 @@ fn struct_def(krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struc
     let fields = fields
         .iter()
         .map(|id| {
-            let field = krate.index.get(id)?;
+            let field = krate.index.get(id).filter(|field| matches!(field.visibility, rustdoc_types::Visibility::Public))?;
             let ItemEnum::StructField(ty) = &field.inner else { return None };
             Some((field.name.clone()?, portable(ty, renderer)))
         })
@@ -1859,7 +1878,13 @@ mod tests {
         };
         assert_eq!(classifier.classify(&factory("demo::Stats", Receiver::None)).class, Class::Automatic);
         assert_eq!(classifier.classify(&factory("demo::Holder", Receiver::None)).class, Class::Decision);
-        assert_eq!(classifier.classify(&factory("demo::Stats", Receiver::Shared)).class, Class::Decision);
+        assert_eq!(classifier.classify(&factory("demo::Stats", Receiver::Shared)).class, Class::Automatic);
+        for owner in ["demo::Holder", "demo::Label", "demo::Open"] {
+            assert_eq!(classifier.classify(&factory(owner, Receiver::Shared)).class, Class::Decision);
+        }
+        for receiver in [Receiver::Exclusive, Receiver::Value] {
+            assert_eq!(classifier.classify(&factory("demo::Stats", receiver)).class, Class::Decision);
+        }
         let mappings = BTreeMap::from([("demo::Stats".to_owned(), Mapping::Owned)]);
         let classifier = Classifier::new(&renderer, &mappings, &[], &implementations);
         let mapped = factory("demo::Stats", Receiver::None);

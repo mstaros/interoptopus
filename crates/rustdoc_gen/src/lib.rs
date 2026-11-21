@@ -1062,9 +1062,22 @@ impl PathOptions {
         Self { base_path: directory.to_owned(), index_output: Some(directory.join("index")) }
     }
 
+    pub fn index_or_base<'a>(&'a self, receiver: bool, fallback: &'a Self) -> &'a std::path::Path {
+        if receiver { self.index_output.as_deref().unwrap_or(&fallback.base_path) } else { &self.base_path }
+    }
+
+    pub fn permanent(&'static self) -> bool { self.index_output.is_some() }
+    pub fn permanent_name(&self, name: Option<&'static str>) -> bool { name.is_some() }
+
     pub fn typed_default<T: Default>() -> Self {
         let _ = T::default();
         Self::temporary()
+    }
+}
+
+impl mode::Mode {
+    pub fn label(&self) -> &'static str {
+        match self { Self::Read => "read", Self::Write => "write", Self::Admin() => "admin" }
     }
 }
 
@@ -1287,10 +1300,15 @@ pub fn maybe_nonzero() -> Option<std::num::NonZeroU8> {
 pub fn require_small_words(_: smallvec::SmallVec<[String; 2]>) {}
 pub fn require_nonzero(_: std::num::NonZeroU32) {}
 
-#[allow(dead_code)]
-pub struct OpaqueSmallValue(u32);
+pub struct OpaqueSmallValue {
+    pub count: u32,
+    offset: u32,
+}
+impl OpaqueSmallValue {
+    pub fn total(&self) -> u32 { self.count + self.offset }
+}
 pub fn unsupported_small() -> smallvec::SmallVec<[OpaqueSmallValue; 1]> {
-    smallvec::smallvec![OpaqueSmallValue(7)]
+    smallvec::smallvec![OpaqueSmallValue { count: 5, offset: 2 }]
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
@@ -1440,6 +1458,16 @@ impl Repo {
         let typed_default = manifest.items.iter().find(|item| item.path == "demo::PathOptions::typed_default").expect("generic factory");
         assert_eq!(typed_default.status, Status::Unresolved, "the caller has to choose T");
 
+        for path in ["demo::PathOptions::index_or_base", "demo::mode::Mode::label"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect("value method");
+            assert_eq!(item.status, Status::Ready, "{path}: {:?}", item.reasons);
+            assert!(item.signature.contains("(&self"), "the manifest keeps the declared receiver");
+        }
+        for path in ["demo::OpaqueSmallValue::total", "demo::PathOptions::permanent", "demo::PathOptions::permanent_name"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect("ineligible value method");
+            assert_eq!(item.status, Status::Unresolved, "{path} cannot be called on reconstructed inputs");
+        }
+
         let paths = manifest.items.iter().find(|item| item.path == "demo::Repo::differential_paths").expect("path record method");
         assert_eq!(paths.status, Status::Ready, "path record input should be automatic: {:?}", paths.reasons);
         for path in ["demo::constrained_option", "demo::higher_ranked_option", "demo::static_option_alias"] {
@@ -1498,7 +1526,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (101, 22),
+            (103, 25),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1603,7 +1631,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (101, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (103, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };

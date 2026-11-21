@@ -31,9 +31,15 @@ fn main() {
         println!("optional_path={}", path.map_or_else(|| "none".to_owned(), |p| format!("some({})", p.display())));
     }
     for options in [demo::PathOptions::temporary(), demo::PathOptions::indexed("café")] {
+        for prefer_index in [false, true] {
+            println!("chosen_path={}", options.index_or_base(prefer_index, &options).display());
+        }
         let options = repo.differential_paths(options);
         let index = options.index_output.map_or_else(|| "none".to_owned(), |p| p.display().to_string());
         println!("factory={}|{index}", options.base_path.display());
+    }
+    for mode in [demo::mode::Mode::Read, demo::mode::Mode::Write, demo::mode::Mode::Admin()] {
+        println!("mode_label={}", mode.label());
     }
     let half_open = repo.differential_range(12..3);
     println!("range={}..{}", half_open.start, half_open.end);
@@ -120,10 +126,22 @@ static class Program
         {
             foreach (var preset in new[] { temporary, indexed })
             {
+                foreach (bool preferIndex in new[] { false, true })
+                {
+                    using var chosen = Interop.demo_path_options_index_or_base(in preset, preferIndex, in preset).AsOk();
+                    Console.WriteLine("chosen_path=" + Encoding.UTF8.GetString(chosen.ToArray()));
+                }
                 using var options = repo.DifferentialPaths(preset);
                 var index = options.index_output.IsNone ? "none" : Encoding.UTF8.GetString(options.index_output.AsSome().ToArray());
                 Console.WriteLine($"factory={Encoding.UTF8.GetString(options.base_path.ToArray())}|{index}");
             }
+        }
+
+        foreach (var mode in new[] { ModeMode.Read, ModeMode.Write, ModeMode.Admin })
+        {
+            var value = mode;
+            using var label = Interop.demo_mode_mode_label(ref value).AsOk();
+            Console.WriteLine("mode_label=" + label.String);
         }
 
         var halfOpen = repo.DifferentialRange(new RustRangeU32 { start = 12, end = 3 });
