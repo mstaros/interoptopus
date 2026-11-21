@@ -522,6 +522,26 @@ and the C# shape (a plain enum, a union or a struct) are interoptopus'.
 - Writes to repositories happen only in transactions.
 - Machine requirements: rustup with the pinned nightly and MSVC build tools.
 
+### Cross-language differential validation
+
+The ignored pinned-nightly generator integration test also validates behavior by
+running **two separate programs** in a disposable workspace: one calls the original
+Rust APIs, and a .NET console app calls the generated C# bindings against the
+compiled native facade. They produce keyed, normalized transcripts and the test
+compares every line, reporting the original and managed values at a mismatch.
+The fixture covers `SmallVec`, `BTreeSet`, `NonZero`, optional and nested record
+outputs, opaque OS-string bytes, the expected error variant, and Arc reference
+counts before and after disposing an independently cloned owner. It also checks
+that the native vector create/destroy exports are backed by the **same inventory**
+used for C# generation; compiling the binding alone does not prove that.
+
+Run with `cargo +nightly-2026-07-18 test -p interoptopus_rustdoc_gen_mps
+generate_emits_a_facade_that_builds_and_registers -- --ignored`.
+The differential .NET execution requires an installed .NET 11 SDK and runtime;
+if `dotnet` is unavailable the test reports an explicit skip of the managed
+comparison, while the native and binding-generation tests still execute.
+All generated assets and native binaries stay inside the disposable fixture
+workspace; neither GixSharp nor any target repository is modified.
 ## Open decisions
 
 - Keyed handles as C# objects. Keyed members take and return keys on the runtime handle's

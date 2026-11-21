@@ -1,0 +1,188 @@
+//! Checks observable behavior of original Rust APIs against generated C# bindings.
+//! This is test-only and runs in the isolated neutral fixture workspace.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+const RUST_ORACLE: &str = r#"
+use std::fmt::Display;
+
+fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
+    items.into_iter().map(|value| value.to_string()).collect::<Vec<_>>().join(",")
+}
+fn main() {
+    let repo = demo::open(".").expect("native Repo");
+    println!("smallvec={}", csv(repo.differential_small_numbers()));
+    println!("btree={}", csv(repo.differential_sorted_numbers()));
+    println!("nonzero={}", repo.differential_nonzero_count().get());
+    println!("optional={}", repo.differential_maybe_nonzero().map_or_else(|| "none".to_owned(), |value| value.get().to_string()));
+    let record = repo.differential_small_record();
+    println!("record={}|{}|{}", record.count.get(), csv(record.ranks.into_iter().map(|value| value.get())), csv(record.words));
+    println!("osbytes={}", repo.differential_native_name().as_encoded_bytes().iter().map(|byte| format!("{byte:02X}")).collect::<String>());
+    println!("error={}", if repo.differential_failure().is_err() { "expected" } else { "missing" });
+    let original = repo.shared_token();
+    let copy = std::sync::Arc::clone(&original);
+    println!("shared_before={}", repo.differential_token_count(&copy));
+    drop(original);
+    println!("shared_after={}", repo.differential_token_count(&copy));
+}
+"#;
+
+const CSHARP_RUNNER: &str = r#"
+using System;
+using System.Globalization;
+using System.Text;
+using Facade;
+
+static class Program
+{
+    static string Csv<T>(T[] values) => string.Join(",", values);
+
+    static void Main()
+    {
+        using var path = Encoding.UTF8.GetBytes(".").Slice();
+        using var repo = Repo.Open(path);
+        using (var numbers = repo.DifferentialSmallNumbers())
+            Console.WriteLine("smallvec=" + Csv(numbers.ToArray()));
+        using (var numbers = repo.DifferentialSortedNumbers())
+            Console.WriteLine("btree=" + Csv(numbers.ToArray()));
+
+        Console.WriteLine("nonzero=" + repo.DifferentialNonzeroCount().ToString(CultureInfo.InvariantCulture));
+        var optional = repo.DifferentialMaybeNonzero();
+        Console.WriteLine("optional=" + optional.AsSome().ToString(CultureInfo.InvariantCulture));
+
+        using (var record = repo.DifferentialSmallRecord())
+        {
+            string[] words = new string[record.words.Count];
+            for (int i = 0; i < words.Length; i++)
+            {
+                using var word = record.words[i];
+                words[i] = word.String;
+            }
+            Console.WriteLine("record=" + record.count.ToString(CultureInfo.InvariantCulture)
+                + "|" + Csv(record.ranks.ToArray()) + "|" + Csv(words));
+        }
+        using (var name = repo.DifferentialNativeName())
+            Console.WriteLine("osbytes=" + Convert.ToHexString(name.ToArray()));
+
+        try
+        {
+            _ = repo.DifferentialFailure();
+            Console.WriteLine("error=missing");
+        }
+        catch (EnumException<Error>)
+        {
+            Console.WriteLine("error=expected");
+        }
+
+        var original = SharingToken.RepoSharedToken(repo);
+        var copy = SharingToken.CloneShared(original);
+        Console.WriteLine("shared_before=" + repo.DifferentialTokenCount(copy).ToString(CultureInfo.InvariantCulture));
+        original.Dispose();
+        Console.WriteLine("shared_after=" + repo.DifferentialTokenCount(copy).ToString(CultureInfo.InvariantCulture));
+        copy.Dispose();
+    }
+}
+"#;
+
+const PROJECT: &str = r#"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>preview</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnablePreviewFeatures>true</EnablePreviewFeatures>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+</Project>
+"#;
+
+fn run(mut command: Command, label: &str) -> String {
+    let output: Output = command.output().unwrap_or_else(|error| panic!("{label}: could not start: {error}"));
+    assert!(
+        output.status.success(),
+        "{label} failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("differential transcript must be UTF-8")
+}
+
+fn normalized(text: &str) -> Vec<&str> {
+    text.lines().map(|line| line.trim_end_matches('\r')).filter(|line| !line.is_empty()).collect()
+}
+
+fn compare(original: &str, managed: &str) -> Result<(), String> {
+    let expected = normalized(original);
+    let actual = normalized(managed);
+    if expected == actual {
+        return Ok(());
+    }
+    let differences = (0..expected.len().max(actual.len()))
+        .filter_map(|index| {
+            let rust = expected.get(index).copied().unwrap_or("<missing>");
+            let csharp = actual.get(index).copied().unwrap_or("<missing>");
+            (rust != csharp).then(|| format!("line {}: original Rust {rust:?} versus generated C# {csharp:?}", index + 1))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(format!("Differential validation failed:\n{differences}"))
+}
+
+/// Runs when dotnet is installed, in the same disposable fixture workspace as
+/// the pinned nightly Rust end-to-end test. Native compilation is always tested.
+pub(super) fn verify(workspace: &Path) {
+    if !Command::new("dotnet").arg("--version").output().is_ok_and(|output| output.status.success()) {
+        eprintln!("Skipping C# differential comparison: dotnet SDK unavailable");
+        return;
+    }
+    let reference = workspace.join("demo/src/bin/differential_reference.rs");
+    fs::create_dir_all(reference.parent().expect("binary parent")).expect("create native reference source directory");
+    fs::write(&reference, RUST_ORACLE).expect("write native baseline");
+    let mut native = Command::new("cargo");
+    native.args(["+nightly-2026-07-18", "run", "--offline", "-q", "-p", "demo", "--bin", "differential_reference"]);
+    native.arg("--manifest-path").arg(workspace.join("Cargo.toml"));
+    let expected = run(native, "original Rust");
+
+    let mut build_native = Command::new("cargo");
+    build_native.args(["+nightly-2026-07-18", "build", "--offline", "-q", "-p", "facade"]);
+    build_native.arg("--manifest-path").arg(workspace.join("Cargo.toml"));
+    run(build_native, "native generated facade");
+
+    let project = workspace.join("differential");
+    assert!(project.is_dir(), "generated C# bindings were not staged");
+    assert!(
+        fs::read_dir(&project).expect("generated C# sources").flatten().any(|entry| entry.path().extension().is_some_and(|ext| ext == "cs")),
+        "generated C# binding source is absent"
+    );
+    fs::write(project.join("Differential.csproj"), PROJECT).expect("write C# project");
+    fs::write(project.join("Program.cs"), CSHARP_RUNNER).expect("write C# comparison program");
+
+    let mut build_csharp = Command::new("dotnet");
+    build_csharp.args(["build", "--nologo", "--verbosity", "quiet"]).arg(project.join("Differential.csproj"));
+    run(build_csharp, "generated C# build");
+    let native_library = format!("{}facade.{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_EXTENSION);
+    fs::copy(workspace.join("target/debug").join(&native_library), project.join("bin/Debug/net11.0").join(&native_library))
+        .unwrap_or_else(|error| panic!("could not stage compiled native library {native_library}: {error}"));
+    let mut managed = Command::new("dotnet");
+    managed.args(["run", "--no-build", "--project"]).arg(project.join("Differential.csproj"));
+    let actual = run(managed, "generated C#");
+    compare(&expected, &actual).unwrap_or_else(|error| panic!("{error}\nOriginal Rust:\n{expected}\nGenerated C#:\n{actual}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare;
+
+    #[test]
+    fn comparator_pinpoints_the_mismatched_conversion() {
+        let difference = compare("smallvec=2,3,5\nnonzero=42\n", "smallvec=2,5\nnonzero=42\n").unwrap_err();
+        assert!(difference.contains("line 1: original Rust \"smallvec=2,3,5\" versus generated C# \"smallvec=2,5\""), "{difference}");
+        assert!(compare("a=1\r\nb=2\n", "a=1\nb=2\r\n").is_ok());
+        assert!(compare("label=space \n", "label=space\n").is_err(), "trailing spaces must be observable");
+    }
+}

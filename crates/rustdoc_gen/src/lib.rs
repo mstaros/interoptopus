@@ -579,6 +579,9 @@ pub fn load_crate(json: &str) -> Result<Crate, EngineError> {
 }
 
 #[cfg(test)]
+mod differential;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1194,6 +1197,20 @@ impl Repo {
     pub fn settings(&self) -> std::io::Result<produced::Settings> {
         Ok(produced::Settings::from_repo())
     }
+
+    /// Differential fixture APIs exercise public generated C# service methods.
+    pub fn differential_small_numbers(&self) -> smallvec::SmallVec<[u32; 3]> { small_numbers() }
+    pub fn differential_sorted_numbers(&self) -> std::collections::BTreeSet<u32> { sorted_numbers() }
+    pub fn differential_nonzero_count(&self) -> std::num::NonZeroU32 { nonzero_count() }
+    pub fn differential_native_name(&self) -> std::ffi::OsString { native_name() }
+    pub fn differential_maybe_nonzero(&self) -> Option<std::num::NonZeroU8> { maybe_nonzero() }
+    pub fn differential_small_record(&self) -> SmallRecord<'static> { small_record() }
+    pub fn differential_failure(&self) -> std::io::Result<u32> {
+        Err(std::io::Error::other("expected differential failure"))
+    }
+    pub fn differential_token_count(&self, token: &sharing::Token) -> usize {
+        std::sync::Arc::strong_count(token)
+    }
 }
 "#;
     #[test]
@@ -1204,7 +1221,7 @@ impl Repo {
         let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../core");
         let csharp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../backend_csharp");
         let facade_manifest = format!(
-            "[package]\nname = \"facade\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndemo = {{ path = \"../demo\" }}\ninteroptopus = {{ package = \"interoptopus_mps\", path = {:?} }}\n\n[dev-dependencies]\ninteroptopus_csharp = {{ package = \"interoptopus_csharp_mps\", path = {:?} }}\ntempfile = \"3\"\n",
+            "[package]\nname = \"facade\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"rlib\", \"cdylib\"]\n\n[dependencies]\ndemo = {{ path = \"../demo\" }}\ninteroptopus = {{ package = \"interoptopus_mps\", path = {:?} }}\n\n[dev-dependencies]\ninteroptopus_csharp = {{ package = \"interoptopus_csharp_mps\", path = {:?} }}\ntempfile = \"3\"\n",
             core.display().to_string(),
             csharp.display().to_string()
         );
@@ -1289,7 +1306,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (67, 10),
+            (75, 10),
             "demo::open and demo::version, twenty-seven Repo methods (one decided `collect`, two `&mut self` in the holder), two keyless Config methods (one decided `rebuilt`) and a constructor from Config; four items await decisions, one of them a name clash"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1364,6 +1381,7 @@ impl Repo {
             .status()
             .expect("cargo runs");
         assert!(clippy.success(), "the generated facade passes clippy");
+        crate::differential::verify(root);
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let generated = std::mem::take(&mut manifest.decisions);
@@ -1383,7 +1401,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (67, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (75, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1411,6 +1429,20 @@ impl Repo {
     const FACADE_LIB: &str = r#"
 pub mod generated;
 pub mod runtime;
+
+// Native exports and managed bindings must use the same vector helper inventory.
+pub fn ffi_inventory() -> interoptopus::inventory::RustInventory {
+    use interoptopus::{builtins_string, builtins_vec, ffi};
+    interoptopus::inventory::RustInventory::new()
+        .register(builtins_string!())
+        .register(builtins_vec!(u8))
+        .register(builtins_vec!(u16))
+        .register(builtins_vec!(u32))
+        .register(builtins_vec!(ffi::String))
+        .register(builtins_vec!(ffi::Vec<u8>))
+        .register(|inventory| { crate::generated::register(inventory); })
+        .validate()
+}
 
 #[cfg(test)]
 mod tests {
@@ -1535,20 +1567,9 @@ mod tests {
     }
     #[test]
     fn csharp_bindings_generate() -> Result<(), Box<dyn std::error::Error>> {
-        use interoptopus::{builtins_string, builtins_vec, ffi};
         // The backend refuses an `ffi::Vec` whose helpers are not registered: the generated
         // `register` adds those of mirrors, and a target those of std element types.
-        let inventory = interoptopus::inventory::RustInventory::new()
-            .register(builtins_string!())
-            .register(builtins_vec!(u8))
-            .register(builtins_vec!(u32))
-            .register(builtins_vec!(u16))
-            .register(builtins_vec!(ffi::String))
-            .register(builtins_vec!(ffi::Vec<u8>))
-            .register(|inventory| {
-                crate::generated::register(inventory);
-            })
-            .validate();
+        let inventory = crate::ffi_inventory();
         let generated = interoptopus_csharp::RustLibrary::builder(inventory)
             .dll_name("facade")
             .dispatch(interoptopus_csharp::dispatch::Dispatch::single_file("Facade"))
@@ -1556,6 +1577,11 @@ mod tests {
             .process()?;
         let temp = tempfile::tempdir()?;
         generated.write_buffers_to(temp.path())?;
+        // Stage the generated C# source for semantic comparison in this temp workspace.
+        let differential = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent().expect("fixture workspace").join("differential");
+        std::fs::create_dir_all(&differential)?;
+        generated.write_buffers_to(&differential)?;
         let source = std::fs::read_dir(temp.path())?
             .filter_map(|entry| entry.ok())
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "cs"))
