@@ -873,7 +873,9 @@ impl<'a> Classifier<'a> {
         let mut function = function.clone();
         if let Some(owner) = self.mirror_owner(&function) {
             let owner = Type::ResolvedPath(Path { path: owner.to_owned(), id: UNKNOWN_ID, args: None });
-            if function.receiver != Receiver::None {
+            if function.receiver == Receiver::None {
+                function.output = Some(owner);
+            } else {
                 // Type::method(value, ...) uses the same conversions as an ordinary input.
                 let bindings = BTreeMap::from([("Self".to_owned(), owner.clone())]);
                 for ty in function.params.iter_mut().map(|(_, ty)| ty).chain(&mut function.output) {
@@ -891,8 +893,6 @@ impl<'a> Classifier<'a> {
                 function.params.insert(0, (name, receiver));
                 function.independent_inputs.insert(0, false);
                 function.receiver = Receiver::None;
-            } else {
-                function.output = Some(owner);
             }
         }
         for (index, (_, ty)) in function.params.iter_mut().enumerate() {
