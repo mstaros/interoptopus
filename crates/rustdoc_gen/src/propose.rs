@@ -114,9 +114,9 @@ fn owned_factories(ty: &str, functions: &[Function], context: &Context<'_>) -> V
             Receiver::Shared => function.owner.as_deref().is_some_and(|owner| context.classifier.mapping(owner) == Some(Mapping::Handle)),
             _ => false,
         })
-        .filter(|function| function.output.as_ref().is_some_and(|output| match output {
-            Type::Generic(name) if name == "Self" => function.owner.as_deref() == Some(ty),
-            _ => returns_owned(output, ty, renderer),
+        .filter(|function| function.output.as_ref().is_some_and(|output| {
+            let resolved = context.implementations.resolve(output, renderer);
+            facade::owned_target(&resolved, function.owner.as_deref(), renderer).is_some_and(|(target, _)| target == ty)
         }))
         .map(|function| function.path.clone())
         .collect();
@@ -125,13 +125,6 @@ fn owned_factories(ty: &str, functions: &[Function], context: &Context<'_>) -> V
     factories
 }
 
-/// Only a direct owned result, or Result<T, E> thereof, can be a service factory.
-/// Option<T>, borrowed T and other wrappers do not imply a constructible service.
-fn returns_owned(output: &Type, ty: &str, renderer: &Renderer) -> bool {
-    let Type::ResolvedPath(path) = output else { return false };
-    let canonical = renderer.path(path);
-    canonical == ty || (canonical == "core::result::Result" && type_args(path).first().is_some_and(|inner| returns_owned(inner, ty, renderer)))
-}
 /// The proposal for `ty`, measured by re-classifying the items it blocks with `mapping` applied.
 fn ranked(
     blocked: &[(&Function, Vec<Reason>)],

@@ -424,7 +424,7 @@ pub fn verdict(function: &Function, context: &Context<'_>) -> Verdict {
 
 /// A concrete value or `Self`, optionally inside one `Result`. Borrowed and nested results cannot
 /// construct an independent service.
-fn owned_target(output: &Type, owner: Option<&str>, renderer: &Renderer) -> Option<(String, bool)> {
+pub(crate) fn owned_target(output: &Type, owner: Option<&str>, renderer: &Renderer) -> Option<(String, bool)> {
     let (value, fallible) = match output {
         Type::ResolvedPath(path) if renderer.path(path) == "core::result::Result" => {
             let args = type_args(path);
