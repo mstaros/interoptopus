@@ -424,14 +424,16 @@ pub struct Implementations {
     deref_targets: BTreeMap<String, String>,
     /// The concrete primitive `Flags::Bits` type of a bitflags implementation.
     flag_bits: BTreeMap<String, String>,
-    /// Types declared with a lifetime parameter.
-    with_lifetime: BTreeSet<String>,
+    /// Types declared with generic parameters, and whether any of those are lifetimes.
+    generic_types: BTreeMap<String, bool>,
     /// The crates whose rustdoc JSON was added, so their trait implementations are known.
     crates: BTreeSet<String>,
     /// Public enums by canonical path.
     enums: BTreeMap<String, EnumDef>,
     /// Public structs whose named fields are all public, by canonical path.
     structs: BTreeMap<String, StructDef>,
+    /// Public paths of concrete structs with hidden state and unconditional `Send` and `Sync` impls.
+    opaque_services: BTreeMap<String, String>,
     /// The root crate's name.
     root: Option<String>,
     /// For each crate, the crates it re-exports as modules, with the shortest path in the
@@ -474,6 +476,8 @@ impl Implementations {
                 (ItemEnum::Struct(structure), Some((summary, public))) => {
                     if let Some(def) = struct_def(krate, &renderer, item, structure, public) {
                         self.structs.insert(summary.path.join("::"), def);
+                    } else if opaque_service(krate, &renderer, structure) {
+                        self.opaque_services.insert(summary.path.join("::"), public.clone());
                     }
                 }
                 (ItemEnum::TypeAlias(alias), Some((summary, _))) => {
@@ -493,10 +497,9 @@ impl Implementations {
             match &item.inner {
                 ItemEnum::Impl(implementation) => self.implementation(krate, &renderer, implementation),
                 ItemEnum::Struct(Struct { generics, .. }) | ItemEnum::Enum(Enum { generics, .. }) | ItemEnum::Union(Union { generics, .. }) => {
-                    if generics.params.iter().any(|param| matches!(param.kind, GenericParamDefKind::Lifetime { .. }))
-                        && let Some(summary) = krate.paths.get(&item.id)
-                    {
-                        self.with_lifetime.insert(summary.path.join("::"));
+                    if !generics.params.is_empty() && let Some(summary) = krate.paths.get(&item.id) {
+                        let borrows = generics.params.iter().any(|param| matches!(param.kind, GenericParamDefKind::Lifetime { .. }));
+                        self.generic_types.insert(summary.path.join("::"), borrows);
                     }
                 }
                 _ => {}
@@ -583,7 +586,11 @@ impl Implementations {
     /// Whether the type at `path` is declared with a lifetime parameter.
     #[must_use]
     pub fn has_lifetime(&self, path: &str) -> bool {
-        self.with_lifetime.contains(path)
+        self.generic_types.get(path) == Some(&true)
+    }
+
+    pub(crate) fn is_generic(&self, path: &str) -> bool {
+        self.generic_types.contains_key(path)
     }
 
     /// Adds the root crate: what `add` collects, plus its name, through which other crates' types
@@ -598,6 +605,8 @@ impl Implementations {
     pub fn finish(&mut self) {
         self.resolve_fields();
         self.crate_paths = self.crate_prefixes();
+        self.opaque_services = std::mem::take(&mut self.opaque_services).into_iter()
+            .filter_map(|(canonical, public)| Some((canonical, self.path_from_root(&public)?))).collect();
         let mut claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for canonical in self.enums.keys().chain(self.structs.keys()) {
             if let Some(name) = self.nameable(canonical).as_deref().and_then(mirror_name) {
@@ -739,9 +748,13 @@ impl Implementations {
     #[must_use]
     pub fn nameable(&self, canonical: &str) -> Option<String> {
         let public = self.enums.get(canonical).map(|def| &def.public).or_else(|| self.structs.get(canonical).map(|def| &def.public))?;
+        self.path_from_root(public)
+    }
+
+    fn path_from_root(&self, public: &str) -> Option<String> {
         let (krate, rest) = public.split_once("::")?;
         if Some(krate) == self.root.as_deref() {
-            return Some(public.clone());
+            return Some(public.to_owned());
         }
         self.crate_paths.get(krate).map(|prefix| format!("{prefix}::{rest}"))
     }
@@ -762,7 +775,7 @@ impl Implementations {
     #[cfg(test)]
     pub(crate) fn with_facts<'p>(mut self, derefs: impl IntoIterator<Item = (&'p str, &'p str)>, lifetimes: &[&str]) -> Self {
         self.deref_targets.extend(derefs.into_iter().map(|(path, target)| (path.to_owned(), target.to_owned())));
-        self.with_lifetime.extend(lifetimes.iter().map(|path| (*path).to_owned()));
+        self.generic_types.extend(lifetimes.iter().map(|path| ((*path).to_owned(), true)));
         self
     }
 
@@ -816,9 +829,11 @@ impl Implementations {
 }
 
 /// Classifies surface functions against a type map and exclusion rules.
+#[derive(Clone)]
 pub struct Classifier<'a> {
     renderer: &'a Renderer,
     types: BTreeMap<String, Mapping>,
+    inferred_owned: BTreeSet<String>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -836,15 +851,34 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_owned: BTreeSet::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
     #[must_use]
     pub fn with(&self, canonical: &str, mapping: Mapping) -> Self {
-        let mut types = self.types.clone();
-        types.insert(canonical.to_owned(), mapping);
-        Self { renderer: self.renderer, types, exclude_paths: self.exclude_paths, implementations: self.implementations, visiting: RefCell::default() }
+        let mut classifier = self.clone();
+        classifier.types.insert(canonical.to_owned(), mapping);
+        classifier.inferred_owned.remove(canonical);
+        classifier
+    }
+
+    pub(crate) fn owned_candidate(&self, canonical: &str) -> bool {
+        !self.types.contains_key(canonical) && self.implementations.opaque_services.contains_key(canonical)
+    }
+
+    pub(crate) fn infer_owned(&mut self, canonical: &str) {
+        self.types.insert(canonical.to_owned(), Mapping::Owned);
+        self.inferred_owned.insert(canonical.to_owned());
+    }
+
+    /// Use the reachable Rust path even when a private module defines an inferred service.
+    pub(crate) fn inferred_owned_path(&self, canonical: &str) -> Option<&str> {
+        self.inferred_owned.contains(canonical).then(|| self.implementations.opaque_services[canonical].as_str())
+    }
+
+    pub(crate) fn is_inferred_service(&self, name: &str) -> bool {
+        self.inferred_owned.iter().any(|path| mirror_name(path).as_deref() == Some(name))
     }
 
     /// The trait implementations and type facts this classifier reads.
@@ -1641,6 +1675,27 @@ fn struct_def(krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struc
         constructible: !non_exhaustive(&item.attrs),
         generic: params.iter().any(|param| !matches!(param.kind, GenericParamDefKind::Lifetime { .. })),
     })
+}
+
+/// Without type, const or lifetime parameters, an owned instance cannot borrow from its factory.
+fn opaque_service(krate: &Crate, renderer: &Renderer, structure: &Struct) -> bool {
+    let private = |id: &rustdoc_types::Id| krate.index.get(id).is_none_or(|item| !matches!(item.visibility, rustdoc_types::Visibility::Public));
+    let hidden = match &structure.kind {
+        StructKind::Plain { fields, has_stripped_fields } => *has_stripped_fields || fields.iter().any(private),
+        StructKind::Tuple(fields) => fields.iter().any(|field| field.as_ref().is_none_or(private)),
+        StructKind::Unit => false,
+    };
+    if !hidden || !structure.generics.params.is_empty() {
+        return false;
+    }
+    let markers = structure.impls.iter().filter_map(|id| {
+        let ItemEnum::Impl(imp) = &krate.index.get(id)?.inner else { return None };
+        if imp.is_negative || imp.blanket_impl.is_some() || !imp.generics.params.is_empty() || !imp.generics.where_predicates.is_empty() {
+            return None;
+        }
+        imp.trait_.as_ref().map(|path| renderer.path(path))
+    });
+    ["core::marker::Send", "core::marker::Sync"].iter().all(|required| markers.clone().any(|path| path == *required))
 }
 
 fn non_exhaustive(attrs: &[Attribute]) -> bool {

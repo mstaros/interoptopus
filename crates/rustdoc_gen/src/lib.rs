@@ -272,11 +272,9 @@ pub fn analyze(request: &AnalyzeRequest) -> Result<AnalyzeResult, EngineError> {
     let configuration = manifest.as_ref().map(|manifest| manifest.configuration.clone()).unwrap_or_default();
     let renderer = render::Renderer::new(&krate);
     let functions = surface::collect(&krate, &renderer);
-    let type_map = type_map(&krate, &configuration);
     let (implementations, digests) = dependencies(&krate, &request.dependency_json)?;
-    let classifier = classify::Classifier::new(&renderer, &type_map, &configuration.exclude_paths, &implementations);
-    classifier.validate().map_err(|why| EngineError::new(ErrorCode::InvalidRequest, why))?;
     let decisions = manifest.as_ref().map_or(&[][..], |manifest| manifest.decisions.as_slice());
+    let classifier = classifier_for(&krate, &configuration, &renderer, &implementations, &functions, decisions)?;
     let runtime = configuration.runtime_module.as_deref().unwrap_or("crate::runtime");
     let lowering = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: "", vector_helpers: configuration.vector_helpers };
     let (items, summary) = classified(&functions, &renderer, &lowering, decisions);
@@ -369,9 +367,7 @@ pub fn generate(request: &GenerateRequest) -> Result<GenerateResult, EngineError
     }
     let renderer = render::Renderer::new(&krate);
     let functions = surface::collect(&krate, &renderer);
-    let type_map = type_map(&krate, configuration);
-    let classifier = classify::Classifier::new(&renderer, &type_map, &configuration.exclude_paths, &implementations);
-    classifier.validate().map_err(|why| EngineError::new(ErrorCode::InvalidRequest, why))?;
+    let classifier = classifier_for(&krate, configuration, &renderer, &implementations, &functions, &manifest.decisions)?;
     let runtime = configuration.runtime_module.as_deref().unwrap_or("crate::runtime");
     let lowering = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: "", vector_helpers: configuration.vector_helpers };
     let (items, summary) = classified(&functions, &renderer, &lowering, &manifest.decisions);
@@ -477,6 +473,20 @@ fn contained(worktree: &Path, folder: &Path) -> Result<PathBuf, EngineError> {
         }
     }
     Ok(joined)
+}
+
+fn classifier_for<'a>(
+    krate: &Crate,
+    configuration: &'a Configuration,
+    renderer: &'a render::Renderer,
+    implementations: &'a classify::Implementations,
+    functions: &[surface::Function],
+    decisions: &[Decision],
+) -> Result<classify::Classifier<'a>, EngineError> {
+    let mut classifier = classify::Classifier::new(renderer, &type_map(krate, configuration), &configuration.exclude_paths, implementations);
+    classifier.validate().map_err(|why| EngineError::new(ErrorCode::InvalidRequest, why))?;
+    facade::infer_owned_builders(&mut classifier, renderer, functions, decisions);
+    Ok(classifier)
 }
 
 /// The manifest's type map keyed by canonical paths.
@@ -1322,7 +1332,7 @@ pub fn require_inclusive_range(_: std::ops::RangeInclusive<u32>) {}
 pub fn unsupported_range(_: std::ops::Range<String>) {}
 
 pub fn unsupported_map() -> std::collections::BTreeMap<OpaqueSortedValue, String> {
-    std::collections::BTreeMap::from([(OpaqueSortedValue(4), "unsupported".to_owned())])
+    std::collections::BTreeMap::from([(OpaqueSortedValue::new(4), "unsupported".to_owned())])
 }
 
 /// Borrowed SmallVec fields are copied into an owned FFI record.
@@ -1388,10 +1398,14 @@ pub fn unsupported_small() -> smallvec::SmallVec<[OpaqueSmallValue; 1]> {
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
-pub struct OpaqueSortedValue(u32);
+pub struct OpaqueSortedValue(std::rc::Rc<u32>);
+impl OpaqueSortedValue {
+    pub fn new(value: u32) -> Self { Self(value.into()) }
+    pub fn increment(self) -> Self { Self::new(*self.0 + 1) }
+}
 
 pub fn unsupported_sorted_values() -> std::collections::BTreeSet<OpaqueSortedValue> {
-    std::collections::BTreeSet::from([OpaqueSortedValue(2), OpaqueSortedValue(1)])
+    std::collections::BTreeSet::from([OpaqueSortedValue::new(2), OpaqueSortedValue::new(1)])
 }
 pub mod sharing {
     /// Explicit shared ownership: no copying of the atomic pointee.
@@ -1419,8 +1433,8 @@ impl Repo {
         create_shared_token()
     }
 }
-pub mod produced {
-    /// A persistent object without any public associated constructor or Default impl.
+mod produced {
+    /// Only the repository factory can create the first instance.
     pub struct Settings { active: bool }
 
     impl Settings {
@@ -1428,13 +1442,20 @@ pub mod produced {
 
         pub fn enable(mut self, active: bool) -> Self { self.active = active; self }
         pub fn active(&self) -> bool { self.active }
+        pub fn selected(&mut self) -> &mut Self { self }
+        pub fn from_prior(prior: Settings, accept: bool) -> std::io::Result<Self> {
+            if accept { Ok(prior) } else { Err(std::io::Error::other("rejected")) }
+        }
+        pub fn empty_repo() -> crate::Repo { crate::Repo }
     }
 }
+pub use produced::Settings;
 
 impl Repo {
     pub fn settings(&self) -> std::io::Result<produced::Settings> {
         Ok(produced::Settings::from_repo())
     }
+    pub fn typed_settings<T: Default>(&self) -> std::io::Result<Settings> { self.settings() }
 
     /// Differential fixture APIs exercise public generated C# service methods.
     pub fn differential_optional_size(&mut self, size: impl Into<Option<usize>>) -> Option<usize> { size.into() }
@@ -1520,12 +1541,31 @@ impl Repo {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned", "demo::produced::Settings": "owned", "demo::sharing::Token": "shared"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned", "demo::sharing::Token": "shared"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        let status = |path: &str| manifest.items.iter().find(|item| item.path == path).unwrap().status;
+        assert_eq!(status("demo::Settings::enable"), Status::Ready);
+        assert_eq!(status("demo::Settings::empty_repo"), Status::Ready);
+        assert_eq!(status("demo::Settings::selected"), Status::Unresolved);
+        assert_eq!(status("demo::Repo::typed_settings"), Status::Unresolved);
+        assert_eq!(status("demo::OpaqueSortedValue::new"), Status::Unresolved);
+        assert_eq!(status("demo::OpaqueSortedValue::increment"), Status::Unresolved);
+        assert_eq!(status("demo::builder::Options::enable"), Status::Ready);
+        {
+            let excluded_factory = root.join("excluded-factory.json");
+            let mut excluded = Manifest::read(&manifest_path).unwrap();
+            let factory = excluded.items.iter().find(|item| item.path == "demo::Repo::settings").unwrap();
+            excluded.decisions.push(Decision { path: factory.path.clone(), signature_hash: factory.signature_hash.clone(), kind: DecisionKind::Exclude, details: BTreeMap::new() });
+            excluded.write(&excluded_factory).unwrap();
+            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(excluded_factory.clone()), dependency_json: Vec::new(), probe: None }).unwrap();
+            let excluded = Manifest::read(&excluded_factory).unwrap();
+            let builder = excluded.items.iter().find(|item| item.path == "demo::Settings::enable").unwrap();
+            assert_eq!(builder.status, Status::Unresolved, "a factory requiring a prior instance cannot create the first one");
+        }
         for path in ["demo::PathOptions::temporary", "demo::PathOptions::indexed", "demo::PathOptions::from_item"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("record factory");
             assert_eq!(item.status, Status::Ready, "{path}: {:?}", item.reasons);
@@ -1618,13 +1658,13 @@ impl Repo {
             dependency_json: Vec::new(),
         };
         let complete = GenerateRequest { partial: false, ..request.clone() };
-        assert_eq!(generate(&complete).unwrap_err().code, ErrorCode::NotReady, "five items await decisions");
+        assert_eq!(generate(&complete).unwrap_err().code, ErrorCode::NotReady, "items still await decisions");
 
         let generated = generate(&request).expect("the facade is generated");
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (116, 37),
+            (118, 41),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1651,7 +1691,7 @@ impl Repo {
         assert!(source.contains("pub fn demo_native_name_ref() -> ffi::Result<ffi::Vec<u8>, runtime::Error>"), "borrowed native bytes: {source}");
         assert!(source.contains("pub struct NativeRecord {") && source.contains("pub program: ffi::Vec<u8>"), "native bytes nested in a record: {source}");
         assert!(source.contains("as_encoded_bytes().to_vec()"), "OS-native encoding, without UTF-8 assumption: {source}");
-        assert!(source.contains("pub struct ProducedSettings { inner: Option<demo::produced::Settings> }"), "owned type with no public constructor: {source}");
+        assert!(source.contains("inner: Option<demo::Settings>"), "inferred services use the exported Rust path: {source}");
         assert!(source.contains("pub struct SharingToken { inner: Option<demo::sharing::Token> }"), "shared alias owns one Arc reference: {source}");
         assert!(source.contains("pub fn clone_shared(source: &Self) -> ffi::Result<Self, runtime::Error>"), "reference cloning must be explicit: {source}");
         assert!(source.contains("std::sync::Arc::clone(source.inner.as_ref()"), "only Arc is cloned, not its pointee: {source}");
@@ -1712,7 +1752,7 @@ impl Repo {
         crate::differential::verify(root);
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
-        let generated = std::mem::take(&mut manifest.decisions);
+        let previous_decisions = std::mem::take(&mut manifest.decisions);
         manifest.decisions = manifest
             .items
             .iter()
@@ -1720,7 +1760,7 @@ impl Repo {
             .map(|item| Decision { path: item.path.clone(), signature_hash: item.signature_hash.clone(), kind: DecisionKind::Exclude, details: BTreeMap::new() })
             .collect();
         manifest.decisions[0].kind = DecisionKind::Handle;
-        manifest.decisions.extend(generated);
+        manifest.decisions.extend(previous_decisions);
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(!analyze(&analysis).expect("the decisions are analyzed").summary.ready, "a handle decision is not generated yet");
         assert_eq!(generate(&complete).unwrap_err().code, ErrorCode::NotReady, "the handle decision is pending");
@@ -1729,7 +1769,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (116, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (generated.emitted, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };
@@ -1808,6 +1848,9 @@ mod tests {
         let ffi::Ok(false) = options.active() else { panic!("factory starts inactive"); };
         let ffi::Ok(()) = options.enable(true) else { panic!("builder changes persisted state"); };
         let ffi::Ok(true) = options.active() else { panic!("state survived the factory borrow"); };
+        let ffi::Ok(mut next) = ProducedSettings::from_prior(&mut options, true) else { panic!("fallible constructor"); };
+        assert!(matches!(next.active(), ffi::Ok(true)));
+        assert!(matches!(ProducedSettings::from_prior(&mut next, false), ffi::Err(_)));
     }
     #[test]
     fn into_option_inputs_keep_the_inner_conversion() {

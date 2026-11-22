@@ -13,6 +13,9 @@ fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
 }
 fn main() {
     let mut repo = demo::open(".").expect("native Repo");
+    let settings = repo.settings().unwrap();
+    println!("settings={}", settings.active());
+    println!("settings_enabled={}", settings.enable(true).active());
     let item = repo.find(7).expect("first item");
     println!("keyed_sum={}", demo::sum_items(&item, repo.find(13).expect("second item")));
     println!("keyed_missing={}", repo.find(0).is_none());
@@ -106,6 +109,12 @@ static class Program
     {
         using var path = Encoding.UTF8.GetBytes(".").Slice();
         using var repo = Repo.Open(path);
+        using (var settings = ProducedSettings.RepoSettings(repo))
+        {
+            Console.WriteLine("settings=" + (settings.Active() ? "true" : "false"));
+            settings.Enable(true);
+            Console.WriteLine("settings_enabled=" + (settings.Active() ? "true" : "false"));
+        }
         Console.WriteLine("keyed_sum=" + repo.DemoSumItems(7, 13));
         try
         {

@@ -106,7 +106,7 @@ use crate::classify::{
 };
 use crate::forbidden::escaped;
 use crate::render::{Renderer, last_segment, type_args};
-use crate::manifest::VectorHelpers;
+use crate::manifest::{Decision, VectorHelpers};
 use crate::surface::{Function, Receiver};
 
 /// The std text type, which `string` maps unchanged.
@@ -422,6 +422,78 @@ pub fn verdict(function: &Function, context: &Context<'_>) -> Verdict {
     lowered(function, context, context.classifier.classify(function))
 }
 
+/// A concrete value or `Self`, optionally inside one `Result`. Borrowed and nested results cannot
+/// construct an independent service.
+fn owned_target(output: &Type, owner: Option<&str>, renderer: &Renderer) -> Option<(String, bool)> {
+    let (value, fallible) = match output {
+        Type::ResolvedPath(path) if renderer.path(path) == "core::result::Result" => {
+            let args = type_args(path);
+            let [ok, _] = args.as_slice() else { return None };
+            (*ok, true)
+        }
+        ty => (ty, false),
+    };
+    let target = match value {
+        Type::Generic(name) if name == "Self" => owner?.to_owned(),
+        Type::ResolvedPath(path) => renderer.path(path),
+        _ => return None,
+    };
+    Some((target, fallible))
+}
+
+/// Select an owned representation only when the existing emitter can both create the first
+/// instance and apply a consuming builder. Test each type against explicit mappings alone.
+pub(crate) fn infer_owned_builders(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+    let decided: BTreeSet<_> = decisions.iter().map(|decision| decision.path.as_str()).collect();
+    let mut factories = BTreeMap::<String, Vec<&Function>>::new();
+    let mut builders = BTreeMap::<String, Vec<&Function>>::new();
+    for function in functions {
+        if decided.contains(function.path.as_str()) {
+            continue;
+        }
+        let Some(output) = function.output.as_ref() else { continue };
+        let resolved = classifier.implementations().resolve(output, renderer);
+        let owner = function.owner.as_deref();
+        let Some((target, fallible)) = owned_target(&resolved, owner, renderer).filter(|(path, _)| classifier.owned_candidate(path)) else { continue };
+        let on_handle = owner.is_some_and(|path| classifier.mapping(path) == Some(Mapping::Handle));
+        if function.receiver == Receiver::Value && owner == Some(&target) && !fallible {
+            builders.entry(target).or_default().push(function);
+        } else if function.receiver == Receiver::None || (function.receiver == Receiver::Shared && on_handle) {
+            factories.entry(target).or_default().push(function);
+        }
+    }
+    let mut selected = BTreeMap::<String, Vec<String>>::new();
+    for (path, methods) in builders {
+        let Some(factories) = factories.get(&path) else { continue };
+        let mut trial = classifier.clone();
+        trial.infer_owned(&path);
+        let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
+        let emitter = Emitter::new(&context);
+        let Ok(name) = emitter.owned_name(&path) else { continue };
+        if classifier.claims_type_name(&name) {
+            continue;
+        }
+        let usable = |function: &Function| {
+            if trial.classify(function).class == Class::Automatic && let Ok(Planned::Member(member)) = emitter.member(function) {
+                Some(member)
+            } else {
+                None
+            }
+        };
+        if factories.iter().any(|factory| usable(factory).is_some_and(|member|
+            member.owned_type.as_ref().is_some_and(|(service, _)| service == &name) && !member.owned_inputs.contains_key(&name)))
+            && methods.iter().any(|method| usable(method).is_some())
+        {
+            selected.entry(name).or_default().push(path);
+        }
+    }
+    for paths in selected.values() {
+        if let [path] = paths.as_slice() {
+            classifier.infer_owned(path);
+        }
+    }
+}
+
 /// The verdict for an item decided `rebuilt`: a `&mut self` method of a keyed type is no longer
 /// blocked for losing its changes, since it runs on the value rebuilt for the call, and a by-value
 /// method returning the type is no longer blocked as a builder, since it returns the key of the
@@ -571,6 +643,10 @@ impl Emitter<'_> {
         Ok(name)
     }
 
+    fn owned_rust_type(&self, canonical: &str) -> String {
+        rust_path(self.context.classifier.inferred_owned_path(canonical).unwrap_or(canonical))
+    }
+
     fn rendered(&self, ty: &Type) -> String {
         self.context.renderer.ty(ty)
     }
@@ -601,16 +677,9 @@ impl Emitter<'_> {
 
     /// A directly returned owned type (possibly inside Result) becomes a service constructor.
     fn owned_result(&self, ty: &Type) -> Option<(String, String, bool)> {
-        let Type::ResolvedPath(path) = ty else { return None };
-        let canonical = self.context.renderer.path(path);
-        if canonical == "core::result::Result" {
-            let args = type_args(path);
-            let [ok, _] = args.as_slice() else { return None };
-            let (name, rust_type, _) = self.owned_result(ok)?;
-            return Some((name, rust_type, true));
-        }
+        let (canonical, fallible) = owned_target(ty, None, self.context.renderer)?;
         if !matches!(self.mapping(&canonical), Some(Mapping::Owned | Mapping::Shared)) { return None; }
-        Some((self.owned_name(&canonical).ok()?, rust_path(&canonical), false))
+        Some((self.owned_name(&canonical).ok()?, self.owned_rust_type(&canonical), fallible))
     }
 
     /// Moves a source owned service into a constructor of the primary handle service.
@@ -637,7 +706,7 @@ impl Emitter<'_> {
         let source = wrapper(Place::Service, &function.path, &name, &declarations, "Self", &consuming, &setup, &holder);
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         let mut owned_inputs = self.used_owned.take();
-        owned_inputs.insert(source_name, rust_path(path));
+        owned_inputs.insert(source_name, self.owned_rust_type(path));
         Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs, requires_handle: false, name, rank: 0, path: function.path.clone(), source, mirrors, requirements, tuples })))
     }
     /// A shared method on a mapped service may manufacture a separate owned object.
@@ -674,7 +743,7 @@ impl Emitter<'_> {
             source, mirrors, requirements, tuples,
         })))
     }
-    /// An explicitly selected owned Rust type becomes a separate opaque service.
+    /// An owned Rust type becomes a separate opaque service.
     /// Consuming builders returning Self update its owned value in place, without consuming
     /// the pointer that the managed interop layer still owns.
     fn owned_member(&self, function: &Function, path: &str) -> Result<Planned, String> {
@@ -684,21 +753,21 @@ impl Emitter<'_> {
             return self.owned_into_handle(function, path, fallible);
         }
         let service_name = self.owned_name(path)?;
-        let rust_type = rust_path(path);
-        let returns_self = function.output.as_ref().is_some_and(|output| match output {
-            Type::Generic(name) => name == "Self",
-            Type::ResolvedPath(resolved) => self.context.renderer.path(resolved) == path,
-            _ => false,
-        });
+        let rust_type = self.owned_rust_type(path);
+        let self_result = function.output.as_ref().and_then(|ty| owned_target(ty, Some(path), self.context.renderer))
+            .filter(|(target, _)| target == path).map(|(_, fallible)| fallible);
         let returns_mut_self = function.output.as_ref().is_some_and(|output| {
             matches!(output, Type::BorrowedRef { is_mutable: true, type_, .. }
                 if matches!(type_.as_ref(), Type::Generic(name) if name == "Self"))
         });
+        if returns_mut_self && self.context.classifier.inferred_owned_path(path).is_some() {
+            return Err("the returned mutable reference may identify another instance".to_owned());
+        }
         let (receiver, constructor, builder) = match &function.receiver {
-            Receiver::None if returns_self => ("", true, false),
+            Receiver::None if self_result.is_some() => ("", true, false),
             Receiver::Shared => ("&self", false, false),
             Receiver::Exclusive => ("&mut self", false, false),
-            Receiver::Value if returns_self => ("&mut self", false, true),
+            Receiver::Value if self_result == Some(false) => ("&mut self", false, true),
             Receiver::Value => return Err("an owned service cannot consume its value without returning Self".to_owned()),
             Receiver::None => return Err("not an owned-service constructor".to_owned()),
             Receiver::Other(_) => return Err("an owned service has a wrapped receiver".to_owned()),
@@ -722,7 +791,8 @@ impl Emitter<'_> {
         let method = raw(&function.name);
         let call = format!("{}({})", method, arguments.join(", "));
         let (returns, value) = if constructor {
-            ("Self".to_owned(), format!("Self {{ inner: Some({rust_type}::{call}) }}"))
+            let checked = if self_result == Some(true) { ".map_err(runtime::error)?" } else { "" };
+            ("Self".to_owned(), format!("Self {{ inner: Some({rust_type}::{call}{checked}) }}"))
         } else if builder {
             ("()".to_owned(), format!(
                 "{{ let previous = self.inner.take().expect(\"owned Rust object already consumed\"); self.inner = Some(previous.{call}); }}"
@@ -759,12 +829,37 @@ impl Emitter<'_> {
             tuples,
         })))
     }
-    #[allow(clippy::too_many_lines)]
     fn member(&self, declared: &Function) -> Result<Planned, String> {
+        let mut plan = self.plan_member(declared)?;
+        if let Planned::Member(member) = &mut plan
+            && member.owned_type.iter().map(|(name, _)| name).chain(member.owned_inputs.keys())
+                .any(|name| self.context.classifier.is_inferred_service(name))
+        {
+            let generic_owner = declared.receiver == Receiver::None
+                && declared.owner.as_deref().is_some_and(|owner| self.context.classifier.implementations().is_generic(owner));
+            if generic_owner || declared.has_other_bounds || (!declared.generics.is_empty() && !declared.independent_inputs.contains(&true)) {
+                return Err("cannot infer the call's generic or lifetime requirements from its inputs".to_owned());
+            }
+            // Previously generated symbols on the primary service or at module scope take precedence.
+            if member.place != Place::Owned {
+                member.rank = 7;
+            }
+        }
+        Ok(plan)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn plan_member(&self, declared: &Function) -> Result<Planned, String> {
         let function = &self.context.classifier.transparent(declared);
         self.reset();
         if let Some(path) = [&function.owner, &function.owner_public].into_iter().flatten().find(|path| self.mapping(path) == Some(Mapping::Owned)) {
-            return self.owned_member(function, path);
+            let inferred = self.context.classifier.inferred_owned_path(path).is_some();
+            // An unrelated associated function keeps its ordinary free-function lowering.
+            if !inferred || function.receiver != Receiver::None
+                || function.output.as_ref().and_then(|ty| owned_target(ty, Some(path), self.context.renderer)).is_some_and(|(target, _)| target == *path)
+            {
+                return self.owned_member(function, path);
+            }
         }
         let owner = self.handle_owner(function);
         if function.receiver == Receiver::Shared
@@ -1141,7 +1236,7 @@ impl Emitter<'_> {
             Some(Mapping::Keyed(keyed)) => return self.keyed_input(&keyed, borrowed).map(Some),
             Some(Mapping::Owned | Mapping::Shared) => {
                 let name = self.owned_name(canonical)?;
-                self.used_owned.borrow_mut().insert(name.clone(), rust_path(canonical));
+                self.used_owned.borrow_mut().insert(name.clone(), self.owned_rust_type(canonical));
                 if borrowed {
                     Input::new(&format!("&{name}"), Conv::OwnedBorrow)
                 } else {
