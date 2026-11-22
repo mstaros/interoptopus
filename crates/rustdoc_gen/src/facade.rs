@@ -424,7 +424,8 @@ pub fn verdict(function: &Function, context: &Context<'_>) -> Verdict {
 
 /// A concrete value or `Self`, optionally inside one `Result`. Borrowed and nested results cannot
 /// construct an independent service.
-pub(crate) fn owned_target(output: &Type, owner: Option<&str>, renderer: &Renderer) -> Option<(String, bool)> {
+#[must_use]
+pub fn owned_target(output: &Type, owner: Option<&str>, renderer: &Renderer) -> Option<(String, bool)> {
     let (value, fallible) = match output {
         Type::ResolvedPath(path) if renderer.path(path) == "core::result::Result" => {
             let args = type_args(path);
@@ -443,7 +444,7 @@ pub(crate) fn owned_target(output: &Type, owner: Option<&str>, renderer: &Render
 
 /// Select an owned representation only when the existing emitter can both create the first
 /// instance and apply a consuming builder. Test each type against explicit mappings alone.
-pub(crate) fn infer_owned_builders(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+pub fn infer_owned_builders(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
     let decided: BTreeSet<_> = decisions.iter().map(|decision| decision.path.as_str()).collect();
     let mut factories = BTreeMap::<String, Vec<&Function>>::new();
     let mut builders = BTreeMap::<String, Vec<&Function>>::new();
