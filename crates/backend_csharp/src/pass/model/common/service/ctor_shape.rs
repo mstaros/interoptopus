@@ -1,14 +1,13 @@
 //! Classifies each service constructor by the shape of its FFI return value.
 //!
-//! Two shapes are supported:
 //! - `Bare`: the constructor returns `*const Service` directly (bare `Self`).
 //! - `ResultWrapped`: the constructor returns `ffi::Result<*const Service, _>`.
+//! - `OptionalResult`: the successful result carries an optional owned pointer.
 //!
-//! This classification is derived purely from the function's rval `TypeKind` and
-//! is consumed by output passes (e.g. wrapper rendering) to choose between the
-//! `.AsOk()`-suffixed and direct assignment shapes.
+//! The C# wrapper uses the return type and the registered service to unwrap the
+//! result and adopt a handle when one is present.
 
-use crate::lang::FunctionId;
+use crate::lang::{FunctionId, TypeId};
 use crate::lang::types::kind::{TypeKind, TypePattern};
 use crate::pass::Outcome::Unchanged;
 use crate::pass::{ModelResult, PassInfo, model};
@@ -20,6 +19,16 @@ pub enum CtorShape {
     Bare,
     /// Constructor returns `ffi::Result<*const Service, _>`.
     ResultWrapped,
+    /// Constructor returns `ffi::Result<ffi::Option<*const Service>, E>`.
+    OptionalResult,
+}
+
+/// Only a registered constructor can transfer ownership of its own service pointer.
+pub(crate) fn optional_result_error(rval: TypeId, owner: TypeId, types: &model::common::types::all::Pass) -> Option<TypeId> {
+    let TypeKind::TypePattern(TypePattern::Result(ok, error, _)) = &types.get(rval)?.kind else { return None };
+    let TypeKind::TypePattern(TypePattern::Option(inner, _)) = &types.get(*ok)?.kind else { return None };
+    let TypeKind::Pointer(pointer) = &types.get(*inner)?.kind else { return None };
+    (pointer.target == owner).then_some(*error)
 }
 
 #[derive(Default)]
@@ -55,6 +64,7 @@ impl Pass {
                 let Some(rval_ty) = types.get(ctor_fn.signature.rval) else { continue };
 
                 let shape = match &rval_ty.kind {
+                    _ if optional_result_error(ctor_fn.signature.rval, service.ty, types).is_some() => CtorShape::OptionalResult,
                     TypeKind::Pointer(p) => {
                         let Some(target) = types.get(p.target) else { continue };
                         if matches!(&target.kind, TypeKind::Service) { CtorShape::Bare } else { continue }

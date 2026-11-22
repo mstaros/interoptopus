@@ -39,7 +39,14 @@ pub fn validate(
                 }
             }
             if Some(id) != wire_create {
-                check(function.signature.rval, types, &function.name, "return", owner, &mut HashSet::new())?;
+                let rval = function.signature.rval;
+                if let Some(error) = owner.and_then(|service| model::common::service::ctor_shape::optional_result_error(rval, service, types)) {
+                    // The optional success pointer is adopted by the constructor. Its error
+                    // payload still has to satisfy the ordinary result ownership checks.
+                    check(error, types, &function.name, "return.Err", None, &mut HashSet::new())?;
+                } else {
+                    check(rval, types, &function.name, "return", owner, &mut HashSet::new())?;
+                }
             }
             // Async exports return task plumbing at the ABI level; their actual result
             // arrives through the completion callback, including async constructors.

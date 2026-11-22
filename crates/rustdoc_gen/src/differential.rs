@@ -92,6 +92,14 @@ fn main() {
     println!("shared_before={}", repo.differential_token_count(&copy));
     drop(original);
     println!("shared_after={}", repo.differential_token_count(&copy));
+    for mode in 0..3 {
+        let outcome = match repo.optional_token(mode) {
+            Ok(Some(token)) => demo::shared_token_count(&token).to_string(),
+            Ok(None) => "none".to_owned(),
+            Err(_) => "error".to_owned(),
+        };
+        println!("optional_service={outcome}");
+    }
     drop(repo);
     let retained = std::sync::Arc::clone(&copy);
     drop(copy);
@@ -280,6 +288,18 @@ static class Program
         Console.WriteLine("shared_before=" + repo.DifferentialTokenCount(copy).ToString(CultureInfo.InvariantCulture));
         original.Dispose();
         Console.WriteLine("shared_after=" + repo.DifferentialTokenCount(copy).ToString(CultureInfo.InvariantCulture));
+        for (byte mode = 0; mode < 3; mode++)
+        {
+            try
+            {
+                using var token = SharingToken.RepoOptionalToken(repo, mode);
+                Console.WriteLine("optional_service=" + (token is null ? "none" : repo.DifferentialTokenCount(token).ToString(CultureInfo.InvariantCulture)));
+            }
+            catch (EnumException<Error>)
+            {
+                Console.WriteLine("optional_service=error");
+            }
+        }
         repo.Dispose();
         using var retained = SharingToken.CloneShared(copy);
         copy.Dispose();

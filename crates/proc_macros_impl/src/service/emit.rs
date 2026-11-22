@@ -4,6 +4,15 @@ use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::{Error, Generics, Lifetime, ReturnType, Type};
 
+fn type_argument<'a>(ty: &'a Type, wrapper: &str, index: usize) -> Option<&'a Type> {
+    let Type::Path(path) = ty else { return None };
+    let segment = path.path.segments.last()?;
+    if segment.ident != wrapper { return None; }
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else { return None };
+    let syn::GenericArgument::Type(arg) = args.args.iter().nth(index)? else { return None };
+    Some(arg)
+}
+
 impl ServiceModel {
     pub fn emit_ffi_functions(&self) -> TokenStream {
         let mut functions = Vec::new();
@@ -252,15 +261,23 @@ impl ServiceModel {
 
         // Extract error type from the constructor's return type
         let error_type = Self::extract_error_type_from_constructor(ctor);
+        let (ok_type, ok_value) = if self.is_optional_self_ctor(ctor) {
+            (
+                quote! { ::interoptopus::ffi::Option<*const #service_type> },
+                quote! { ::interoptopus::ffi::Option::from(::interoptopus::ffi::Option::into_option(service_instance).map(|service_instance| -> *const #service_type { #into_raw_call })) },
+            )
+        } else {
+            (quote! { *const #service_type }, into_raw_call)
+        };
 
         quote_spanned! { ctor.name.span() =>
             #docs
             #ffi_attr
-            unsafe fn #function_name #generics(#params) -> <::interoptopus::ffi::Result<(), #error_type> as ::interoptopus::pattern::result::ResultAs>::AsT<*const #service_type> {
+            unsafe fn #function_name #generics(#params) -> <::interoptopus::ffi::Result<(), #error_type> as ::interoptopus::pattern::result::ResultAs>::AsT<#ok_type> {
                 let result = #service_call(#param_names);
                 match result {
                     ::interoptopus::ffi::Ok(service_instance) => {
-                        ::interoptopus::ffi::Ok(#into_raw_call)
+                        ::interoptopus::ffi::Ok(#ok_value)
                     }
                     ::interoptopus::ffi::Err(err) => ::interoptopus::ffi::Err(err),
                     ::interoptopus::ffi::Result::Panic => ::interoptopus::ffi::Result::Panic,
@@ -711,23 +728,17 @@ impl ServiceModel {
     }
 
     fn extract_error_type_from_constructor(ctor: &ServiceMethod) -> TokenStream {
-        match &ctor.output {
-            ReturnType::Type(_, ty) => {
-                // Try to extract E from ffi::Result<T, E>
-                if let Type::Path(path) = ty.as_ref()
-                    && let Some(segment) = path.path.segments.last()
-                    && segment.ident == "Result"
-                    && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
-                    && let Some(syn::GenericArgument::Type(_)) = args.args.first()
-                    && let Some(syn::GenericArgument::Type(error_type)) = args.args.iter().nth(1)
-                {
-                    return quote_spanned! { ctor.name.span() => #error_type };
-                }
-                // Fallback - if we can't extract it, just use the Error type that should be in scope
-                quote_spanned! { ctor.name.span() => Error }
-            }
-            ReturnType::Default => quote_spanned! { ctor.name.span() => Error },
+        if let ReturnType::Type(_, ty) = &ctor.output && let Some(error_type) = type_argument(ty, "Result", 1) {
+            quote_spanned! { ctor.name.span() => #error_type }
+        } else {
+            quote_spanned! { ctor.name.span() => Error }
         }
+    }
+
+    fn is_optional_self_ctor(&self, ctor: &ServiceMethod) -> bool {
+        let ReturnType::Type(_, ty) = &ctor.output else { return false };
+        !ctor.is_async && type_argument(ty, "Result", 0).and_then(|ok| type_argument(ok, "Option", 0))
+            .is_some_and(|inner| self.is_service_type(inner))
     }
 
     /// Returns `true` if the constructor's return type is bare `Self` (or the service
@@ -735,13 +746,12 @@ impl ServiceModel {
     /// FFI body that returns `*const ServiceType` directly without Result wrapping.
     fn is_bare_self_ctor(&self, ctor: &ServiceMethod) -> bool {
         let ReturnType::Type(_, ty) = &ctor.output else { return false };
-        let Type::Path(p) = ty.as_ref() else { return false };
-        // Single-segment path matching `Self` or the service name.
-        if p.path.segments.len() != 1 {
-            return false;
-        }
-        let Some(seg) = p.path.segments.last() else { return false };
-        seg.ident == "Self" || seg.ident == self.service_name
+        self.is_service_type(ty)
+    }
+
+    fn is_service_type(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Path(p) if p.path.segments.len() == 1
+            && p.path.segments.first().is_some_and(|s| s.ident == "Self" || s.ident == self.service_name))
     }
 
     pub fn emit_service_info_impl(&self) -> TokenStream {
@@ -860,7 +870,15 @@ impl ServiceModel {
             .iter()
             .map(|ctor| match &ctor.output {
                 ReturnType::Type(_, return_type) => {
-                    let return_type_resolved = self.replace_self_with_service_type(return_type);
+                    // The optional constructor boxes only a present service. Keep ordinary
+                    // Option values subject to their existing FFI safety checks.
+                    let return_type_resolved = if self.is_optional_self_ctor(ctor) {
+                        let service = &self.service_type;
+                        let error = Self::extract_error_type_from_constructor(ctor);
+                        quote! { ::interoptopus::ffi::Result<#service, #error> }
+                    } else {
+                        self.replace_self_with_service_type(return_type).to_token_stream()
+                    };
                     let ctor_span = ctor.name.span();
                     Ok(quote::quote_spanned! { ctor_span =>
                         ::interoptopus::lang::types::assert_service_ctor_safe::<#return_type_resolved>();

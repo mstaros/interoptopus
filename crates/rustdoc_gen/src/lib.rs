@@ -1016,6 +1016,9 @@ pub mod builder {
             Self::default()
         }
 
+        pub fn optional(result: bool) -> Option<Self> { result.then(Self::default) }
+        pub fn keep_if(self, retain: bool) -> Option<Self> { retain.then_some(self) }
+
         pub fn toggle(mut self, value: bool) -> Self {
             self.value = value;
             self
@@ -1424,7 +1427,7 @@ pub fn create_shared_token() -> sharing::Token {
 pub fn local_snapshot() -> LocalSnapshot { sharing::share(OpaqueSortedValue::new(1)) }
 pub fn borrowed_snapshot(value: &u32) -> BorrowedSnapshot<'_> { sharing::share(value) }
 pub fn already_shared(prior: ExistingOnly) -> ExistingOnly { prior }
-pub fn optional_token() -> Option<Token> { Some(create_shared_token()) }
+pub fn optional_token(present: bool) -> Option<Token> { present.then(create_shared_token) }
 pub fn colliding_token() -> ProducedSettings { sharing::share(1) }
 
 pub fn shared_token_count(value: &sharing::Token) -> usize {
@@ -1442,6 +1445,12 @@ pub fn consume_shared_token(token: sharing::Token) -> usize {
 impl Repo {
     pub fn shared_token(&self) -> sharing::Token {
         create_shared_token()
+    }
+    pub fn optional_token(&self, result: u8) -> std::io::Result<Option<Token>> {
+        match result {
+            0 | 1 => Ok(optional_token(result == 1)),
+            _ => Err(std::io::Error::other("rejected")),
+        }
     }
 }
 mod produced {
@@ -1568,19 +1577,27 @@ impl Repo {
         assert_eq!(status("demo::builder::Options::enable"), Status::Ready);
         let shared_factory = manifest.items.iter().find(|item| item.path == "demo::Repo::shared_token").unwrap();
         assert_eq!(shared_factory.status, Status::Ready, "{:?}", shared_factory.reasons);
-        for path in ["demo::local_snapshot", "demo::borrowed_snapshot", "demo::already_shared", "demo::optional_token", "demo::colliding_token"] {
+        assert_eq!(status("demo::optional_token"), Status::Ready);
+        assert_eq!(status("demo::Repo::optional_token"), Status::Ready);
+        assert_eq!(status("demo::builder::Options::optional"), Status::Ready);
+        assert_eq!(status("demo::builder::Options::keep_if"), Status::Unresolved);
+        for path in ["demo::local_snapshot", "demo::borrowed_snapshot", "demo::already_shared", "demo::colliding_token"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
         }
         {
             let excluded_factory = root.join("excluded-factory.json");
             let mut excluded = Manifest::read(&manifest_path).unwrap();
-            let factory = excluded.items.iter().find(|item| item.path == "demo::Repo::settings").unwrap();
-            excluded.decisions.push(Decision { path: factory.path.clone(), signature_hash: factory.signature_hash.clone(), kind: DecisionKind::Exclude, details: BTreeMap::new() });
+            for path in ["demo::Repo::settings", "demo::create_shared_token", "demo::Repo::shared_token"] {
+                let factory = excluded.items.iter().find(|item| item.path == path).unwrap();
+                excluded.decisions.push(Decision { path: factory.path.clone(), signature_hash: factory.signature_hash.clone(), kind: DecisionKind::Exclude, details: BTreeMap::new() });
+            }
             excluded.write(&excluded_factory).unwrap();
             analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(excluded_factory.clone()), dependency_json: Vec::new(), probe: None }).unwrap();
             let excluded = Manifest::read(&excluded_factory).unwrap();
             let builder = excluded.items.iter().find(|item| item.path == "demo::Settings::enable").unwrap();
             assert_eq!(builder.status, Status::Unresolved, "a factory requiring a prior instance cannot create the first one");
+            let optional = excluded.items.iter().find(|item| item.path == "demo::Repo::optional_token").unwrap();
+            assert_eq!(optional.status, Status::Ready, "an optional factory can create the first shared handle");
         }
         for path in ["demo::PathOptions::temporary", "demo::PathOptions::indexed", "demo::PathOptions::from_item"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("record factory");
@@ -1680,7 +1697,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (118, 46),
+            (121, 46),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1838,6 +1855,8 @@ mod tests {
         use crate::generated::{BuilderOptions, demo_options_enabled};
         use interoptopus::ffi;
         let ffi::Ok(mut first) = BuilderOptions::new_() else { panic!("first constructor"); };
+        assert!(matches!(BuilderOptions::optional(false), ffi::Ok(ffi::None)));
+        assert!(matches!(BuilderOptions::optional(true), ffi::Ok(ffi::Some(_))));
         let ffi::Ok(second) = BuilderOptions::new_() else { panic!("second constructor"); };
         let ffi::Ok(false) = demo_options_enabled(&first) else { panic!("initial value"); };
         let ffi::Ok(()) = first.toggle(true) else { panic!("consuming builder"); };
@@ -2013,6 +2032,10 @@ mod tests {
         let ffi::Ok(repo) = Repo::open(ffi::Slice::from_slice(b".")) else { panic!("runtime service"); };
         let ffi::Ok(from_repo) = SharingToken::repo_shared_token(&repo) else { panic!("shared factory from service"); };
         let ffi::Ok(1) = demo_shared_token_count(&from_repo) else { panic!("independent shared result"); };
+        assert!(matches!(SharingToken::demo_optional_token(false), ffi::Ok(ffi::Option::None)));
+        assert!(matches!(SharingToken::demo_optional_token(true), ffi::Ok(ffi::Option::Some(_))));
+        assert!(matches!(SharingToken::repo_optional_token(&repo, 0), ffi::Ok(ffi::Option::None)));
+        assert!(matches!(SharingToken::repo_optional_token(&repo, 2), ffi::Err(_)));
     }
     #[test]
     fn smallvec_and_nonzero_outputs_are_lossless() {

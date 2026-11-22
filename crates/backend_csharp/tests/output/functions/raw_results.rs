@@ -101,6 +101,20 @@ fn constructor_error_payloads_are_not_exempt() {
 }
 
 #[test]
+fn optional_service_pointer_ownership_is_limited_to_constructor_success() {
+    #[ffi(service)]
+    struct OptionalService;
+    #[ffi(export = unique)]
+    impl OptionalService {
+        pub fn create() -> ffi::Result<ffi::Option<Self>, *const u8> { ffi::Ok(ffi::None) }
+    }
+    rejected(service!(OptionalService), "create", "return.Err");
+    #[ffi(export = unique)]
+    fn borrowed_option() -> ffi::Result<ffi::Option<*const OptionalService>, u32> { ffi::Ok(ffi::None) }
+    rejected(function!(borrowed_option), "borrowed_option", "return.Ok.Some.0");
+}
+
+#[test]
 fn owned_service_constructors_and_typed_results_still_generate() {
     #[ffi]
     pub enum Error { Failed }
@@ -110,10 +124,13 @@ fn owned_service_constructors_and_typed_results_still_generate() {
     impl OwnedService {
         pub fn create() -> Self { Self }
         pub fn try_create() -> ffi::Result<Self, Error> { ffi::Ok(Self) }
+        pub fn try_find(present: bool) -> ffi::Result<ffi::Option<Self>, Error> { ffi::Ok(present.then_some(Self).into()) }
         pub fn read_number(&self) -> u32 { 42 }
     }
     let inventory = RustInventory::new().register(service!(OwnedService)).validate();
     let output = RustLibrary::builder(inventory).build().process().unwrap().to_string();
     assert!(output.contains(": SafeHandle"));
     assert!(output.contains("OwnedService"));
+    let factories: Vec<_> = output.lines().filter(|line| line.contains("public static OwnedService")).collect();
+    assert!(factories.iter().any(|line| line.contains("OwnedService?") && line.contains("TryFind")), "{factories:?}");
 }

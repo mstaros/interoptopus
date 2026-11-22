@@ -4,9 +4,8 @@
 //! argument) are rendered via `service/body_ctors_async.cs` instead, using the async
 //! overload from the central overload registry.
 //!
-//! Whether to apply `.AsOk()` on the FFI return value is determined by the
-//! `service_ctor_shape` model pass: bare-`Self` ctors return `*const Service`
-//! directly and skip `.AsOk()`, Result-wrapped ctors apply it.
+//! Bare constructors return the service pointer directly. Result constructors
+//! unwrap it with `.AsOk()`. An optional constructor returns a nullable service.
 
 use crate::lang::ServiceId;
 use crate::lang::functions::FunctionKind;
@@ -50,7 +49,8 @@ impl Pass {
             for ctor_fn_id in &service.sources.ctors {
                 let Some(ctor_fn) = fns.get(*ctor_fn_id) else { continue };
                 let Some(method_name) = method_names.get(*ctor_fn_id) else { continue };
-                let needs_asok = matches!(ctor_shapes.get(*ctor_fn_id), Some(CtorShape::ResultWrapped));
+                let shape = ctor_shapes.get(*ctor_fn_id);
+                let needs_asok = matches!(shape, Some(CtorShape::ResultWrapped | CtorShape::OptionalResult));
 
                 let async_overload = fns.overloads_for(*ctor_fn_id).find_map(|(overload_id, func)| {
                     if let FunctionKind::Overload(o) = &func.kind
@@ -91,6 +91,13 @@ impl Pass {
                 context.insert("docs", &docs);
                 context.insert("visibility", "public");
                 context.insert("needs_asok", &needs_asok);
+                if shape == Some(CtorShape::OptionalResult) {
+                    let mut local = String::from("result");
+                    while interop_fn.signature.arguments.iter().any(|arg| arg.name.trim_start_matches('@') == local) {
+                        local.push('_');
+                    }
+                    context.insert("optional_result", &local);
+                }
                 context.insert("is_value_task", &matches!(types.get(interop_fn.signature.rval).map(|ty| &ty.kind), Some(crate::lang::types::kind::TypeKind::Task(task)) if task.value_task));
 
                 let rendered = templates.render(template, &context)?;
