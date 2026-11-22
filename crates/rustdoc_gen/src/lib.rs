@@ -1446,7 +1446,22 @@ impl Config<'_> {
     pub fn settings(&self, config: bool) -> Settings { produced::Settings::from_repo().enable(config) }
 }
 
+pub fn repo(present: bool) -> Option<Repo> { present.then_some(Repo) }
+pub fn nested_repo() -> Option<Option<Repo>> { Some(None) }
+
+impl builder::Options {
+    pub fn into_optional_repo(self, fail: bool) -> std::io::Result<Option<Repo>> {
+        if fail { return Err(std::io::Error::other("rejected")); }
+        Ok(repo(self.value()))
+    }
+}
+
 impl<'repo> Item<'repo> {
+    pub fn open_repo(&self, item_key: u32, repo: u32) -> std::io::Result<Option<Repo>> {
+        if self.id != item_key || repo != 4 { return Err(std::io::Error::other("wrong item")); }
+        Ok(crate::repo(self.id == 1))
+    }
+    pub fn static_repo(&'static self) -> Option<Repo> { Some(Repo) }
     pub fn optional_token(&self, source_: u32, source__: u32, item_key: u32, repo: u32) -> std::io::Result<Option<Token>> {
         if (source_, source__, item_key, repo) != (self.id, 2, 3, 4) { return Err(std::io::Error::other("wrong item")); }
         Ok(optional_token(self.id == 1))
@@ -1464,6 +1479,9 @@ impl Item<'static> {
 }
 
 impl Repo {
+    pub fn optional_reopen(&self, repo: bool) -> Option<Self> { crate::repo(repo) }
+    pub fn borrowed_repo(&self) -> Option<&Self> { Some(self) }
+    pub fn uninferred_repo<T>(&self) -> Option<Self> { Some(Repo) }
     pub fn shared_token(&self) -> sharing::Token {
         create_shared_token()
     }
@@ -1604,6 +1622,12 @@ impl Repo {
         assert_eq!(status("demo::builder::Options::keep_if"), Status::Unresolved);
         assert_eq!(status("demo::Config::settings"), Status::Ready);
         assert_eq!(status("demo::Item::optional_token"), Status::Ready);
+        for path in ["demo::repo", "demo::Repo::optional_reopen", "demo::Item::open_repo", "demo::builder::Options::into_optional_repo"] {
+            assert_eq!(status(path), Status::Ready, "{path}");
+        }
+        for path in ["demo::nested_repo", "demo::Repo::borrowed_repo", "demo::Repo::uninferred_repo", "demo::Item::static_repo"] {
+            assert_eq!(status(path), Status::Unresolved, "{path}");
+        }
         for path in ["demo::Item::fixed_token", "demo::Item::static_token", "demo::Item::tied_token", "demo::Item::constrained_token",
             "demo::Item::mut_token", "demo::Item::into_token", "demo::Item::with_item"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
@@ -1734,7 +1758,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (123, 53),
+            (127, 57),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");

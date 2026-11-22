@@ -111,7 +111,21 @@ fn main() {
         };
         println!("item_token={outcome}");
     }
+    for (key, arg) in [(0, 0), (1, 1), (2, 2), (1, 9)] {
+        let result = repo.find(key).ok_or_else(|| std::io::Error::other("unknown item"))
+            .and_then(|item| item.open_repo(arg, 4));
+        let state = match result { Ok(Some(_)) => "some", Ok(None) => "none", Err(_) => "error" };
+        println!("item_repo={state}");
+    }
+    for (present, fail) in [(false, false), (true, false), (true, true)] {
+        let result = demo::builder::Options::new().toggle(present).into_optional_repo(fail);
+        let state = match result { Ok(Some(_)) => "some", Ok(None) => "none", Err(_) => "error" };
+        println!("moved_repo={state}");
+        println!("free_repo={}", demo::repo(present).is_some());
+    }
+    let detached = repo.optional_reopen(true).unwrap();
     drop(repo);
+    println!("reopened={}", detached.differential_nonzero_count().get());
     println!("config_settings={}", from_config.active());
     let retained = std::sync::Arc::clone(&copy);
     drop(copy);
@@ -322,7 +336,33 @@ static class Program
             }
             catch (EnumException<Error>) { Console.WriteLine("item_token=error"); }
         }
+        foreach (var (key, arg) in new (uint, uint)[] { (0, 0), (1, 1), (2, 2), (1, 9) })
+        {
+            try
+            {
+                using var child = Repo.ItemOpenRepo(repo, key, arg, 4);
+                Console.WriteLine("item_repo=" + (child is null ? "none" : "some"));
+            }
+            catch (EnumException<Error>) { Console.WriteLine("item_repo=error"); }
+        }
+        foreach (var (present, fail) in new[] { (false, false), (true, false), (true, true) })
+        {
+            using var options = BuilderOptions.New();
+            options.Toggle(present);
+            try
+            {
+                using var child = Repo.BuilderOptionsIntoOptionalRepo(options, fail);
+                Console.WriteLine("moved_repo=" + (child is null ? "none" : "some"));
+            }
+            catch (EnumException<Error>) { Console.WriteLine("moved_repo=error"); }
+            try { options.Value(); throw new InvalidOperationException("consumed service remained live"); }
+            catch (ObjectDisposedException) { }
+            using var made = Repo.FromRepo(present);
+            Console.WriteLine("free_repo=" + (made is null ? "false" : "true"));
+        }
+        using var detached = Repo.OptionalReopen(repo, true) ?? throw new InvalidOperationException("missing handle");
         repo.Dispose();
+        Console.WriteLine("reopened=" + detached.DifferentialNonzeroCount().ToString(CultureInfo.InvariantCulture));
         Console.WriteLine("config_settings=" + (fromConfig.Active() ? "true" : "false"));
         using var retained = SharingToken.CloneShared(copy);
         copy.Dispose();

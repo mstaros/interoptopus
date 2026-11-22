@@ -1298,7 +1298,7 @@ impl<'a> Classifier<'a> {
     fn returns_handle(&self, ty: &Type) -> bool {
         let Type::ResolvedPath(path) = ty else { return false };
         let canonical = self.renderer.path(path);
-        if canonical == "core::result::Result" {
+        if matches!(canonical.as_str(), "core::result::Result" | "core::option::Option") {
             return type_args(path).first().is_some_and(|inner| self.returns_handle(inner));
         }
         self.types.get(&canonical) == Some(&Mapping::Handle)
@@ -1753,7 +1753,8 @@ fn has_hidden_state(krate: &Crate, structure: &Struct) -> bool {
     }
 }
 
-fn plain_args(path: &Path) -> Option<&[GenericArg]> {
+/// Generic arguments on a type path without associated-type constraints.
+pub(super) fn plain_args(path: &Path) -> Option<&[GenericArg]> {
     match path.args.as_deref() {
         None => Some(&[]),
         Some(GenericArgs::AngleBracketed { args, constraints }) if constraints.is_empty() => Some(args),

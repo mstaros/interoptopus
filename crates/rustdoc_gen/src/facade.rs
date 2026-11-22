@@ -79,7 +79,8 @@
 //! `verdict` runs the emitter on every function the classifier passes and turns what it does not
 //! generate into a decision, so an automatic item is a generated one by construction.
 //!
-//! An owned or shared service factory can return `Option<T>` or `Result<Option<T>, E>`.
+//! A service factory can return `Option<T>` or `Result<Option<T>, E>` for a runtime handle,
+//! an owned service or a shared service.
 //! Only a present value becomes an owned handle. Absence crosses as `ffi::Option::None`.
 //! A read-only factory on a keyed type borrows the source service, rebuilds the receiver
 //! with its configured recipe, and transfers its detached result to the destination service.
@@ -107,7 +108,7 @@ use rustdoc_types::{GenericArg, GenericArgs, GenericBound, Path, Type};
 
 use crate::classify::{
     AS_REF_BYTES, Carrier, Class, Classifier, Conversion, DISPLAY, EnumDef, FROM_BYTE_VEC, FROM_BYTES, FROM_STR, HANDLE_PLACEHOLDER, KEY_PLACEHOLDER,
-    Keyed, Mapping, Reason, StructDef, SYSTEM_TIME, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, ffi_integer,
+    Keyed, Mapping, Reason, StructDef, SYSTEM_TIME, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, ffi_integer, plain_args,
 };
 use crate::forbidden::escaped;
 use crate::render::{Renderer, last_segment, type_args};
@@ -435,12 +436,12 @@ pub struct FactoryResult {
 }
 
 impl FactoryResult {
-    fn wrap(self, call: &str) -> (&'static str, String) {
+    fn wrap(self, call: &str, store: &str) -> (&'static str, String) {
         let value = if self.fallible { format!("{call}.map_err(runtime::error)?") } else { call.to_owned() };
         if self.optional {
-            ("ffi::Option<Self>", format!("ffi::Option::from(({value}).map(|value| Self {{ inner: Some(value) }}))"))
+            ("ffi::Option<Self>", format!("ffi::Option::from(({value}).map(|value| Self {{ inner: {store}(value) }}))"))
         } else {
-            ("Self", format!("Self {{ inner: Some({value}) }}"))
+            ("Self", format!("Self {{ inner: {store}({value}) }}"))
         }
     }
 }
@@ -448,6 +449,17 @@ impl FactoryResult {
 /// An owned value or `Self`, optionally inside one `Option` and one outer `Result`.
 #[must_use]
 pub fn owned_target(output: &Type, owner: Option<&str>, renderer: &Renderer) -> Option<(String, FactoryResult)> {
+    let (value, result) = factory_value(output, renderer)?;
+    let target = match value {
+        Type::Generic(name) if name == "Self" => owner?.to_owned(),
+        Type::ResolvedPath(path) => renderer.path(path),
+        _ => return None,
+    };
+    Some((target, result))
+}
+
+/// The value transferred to a new service, with the outer error and absence cases.
+fn factory_value<'a>(output: &'a Type, renderer: &Renderer) -> Option<(&'a Type, FactoryResult)> {
     let (value, fallible) = match output {
         Type::ResolvedPath(path) if renderer.path(path) == "core::result::Result" => {
             let args = type_args(path);
@@ -464,12 +476,7 @@ pub fn owned_target(output: &Type, owner: Option<&str>, renderer: &Renderer) -> 
         }
         ty => (ty, false),
     };
-    let target = match value {
-        Type::Generic(name) if name == "Self" => owner?.to_owned(),
-        Type::ResolvedPath(path) => renderer.path(path),
-        _ => return None,
-    };
-    Some((target, FactoryResult { fallible, optional }))
+    Some((value, FactoryResult { fallible, optional }))
 }
 
 /// Each service needs a callable first factory. An owned builder also needs a consuming method.
@@ -706,19 +713,30 @@ impl Emitter<'_> {
             .map(String::as_str)
     }
 
-    /// `Some(fallible)` when `ty` is the handle, or a `Result` of it.
-    fn handle_result(&self, function: &Function, ty: &Type) -> Option<bool> {
-        match ty {
-            Type::Generic(name) if name == "Self" => self.handle_owner(function).map(|_| false),
-            Type::ResolvedPath(path) => {
-                let canonical = self.context.renderer.path(path);
-                match (canonical.as_str(), type_args(path).as_slice()) {
-                    ("core::result::Result", [ok, _]) => self.handle_result(function, ok).filter(|fallible| !fallible).map(|_| true),
-                    _ => (self.mapping(&canonical) == Some(Mapping::Handle)).then_some(false),
-                }
+    /// A factory returning the runtime handle by value, including an optional handle.
+    fn handle_result(&self, function: &Function, ty: &Type) -> Option<FactoryResult> {
+        let (value, result) = factory_value(ty, self.context.renderer)?;
+        let target = match value {
+            Type::Generic(name) if name == "Self" => self.handle_owner(function)?.to_owned(),
+            Type::ResolvedPath(path) if !result.optional || matches!(plain_args(path), Some([])) => self.context.renderer.path(path),
+            _ => return None,
+        };
+        if self.mapping(&target) != Some(Mapping::Handle) { return None; }
+        if result.optional {
+            // A returned handle must be independent of the borrow used to call the factory.
+            let facts = self.context.classifier.implementations();
+            let callable = match function.receiver {
+                Receiver::Shared => function.scoped_receiver,
+                Receiver::None => function.owner.as_deref().is_none_or(|owner| !facts.is_generic(owner)),
+                Receiver::Value => function.owner.as_deref().is_some_and(|owner| self.mapping(owner) == Some(Mapping::Owned) && !facts.is_generic(owner)),
+                _ => false,
+            };
+            if !callable || facts.is_generic(&target) || function.has_other_bounds
+                || (!function.generics.is_empty() && !function.independent_inputs.contains(&true)) {
+                return None;
             }
-            _ => None,
         }
+        Some(result)
     }
 
     /// The detached value returned by a service factory.
@@ -730,9 +748,9 @@ impl Emitter<'_> {
 
     /// Moves a source owned service into a constructor of the primary handle service.
     /// The moved wrapper remains valid for destruction but has no inner Rust value.
-    fn owned_into_handle(&self, function: &Function, path: &str, fallible: bool) -> Result<Planned, String> {
+    fn owned_into_handle(&self, function: &Function, path: &str, result: FactoryResult) -> Result<Planned, String> {
         let source_name = self.owned_name(path)?;
-        let owner_name = if function.params.iter().any(|(n, _)| n == "owner_") { "owner__" } else { "owner_" };
+        let owner_name = fresh_parameter(function, "owner_".to_owned(), &[]);
         let mut declarations = vec![format!("{owner_name}: &mut {source_name}")];
         let mut consuming = vec![owner_name.to_owned()];
         let mut setup = Vec::new();
@@ -743,17 +761,17 @@ impl Emitter<'_> {
             if is_keyed(&input.conv) { return Err("a consumed service cannot reconstruct keyed arguments".to_owned()); }
             if matches!(&input.conv, Conv::OwnedMove) { consuming.push(name.clone()); }
             declarations.push(format!("{name}: {}", input.ffi));
-            arguments.push(argument(&name, &input.conv, owner_name, "", &mut setup));
+            arguments.push(argument(&name, &input.conv, &owner_name, "", &mut setup));
         }
         let call = format!("{owner_name}.inner.take().expect(\"owned Rust object already consumed\").{}({})", raw(&function.name), arguments.join(", "));
-        let value = if fallible { format!("{call}.map_err(runtime::error)?") } else { call };
-        let holder = format!("Self {{ inner: runtime::{}::from({value}) }}", self.service);
+        let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service));
         let name = escaped(&format!("{}_{}", snake(&source_name), function.name));
-        let source = wrapper(Place::Service, &function.path, &name, &declarations, "Self", &consuming, &setup, &holder);
+        let source = wrapper(Place::Service, &function.path, &name, &declarations, returns, &consuming, &setup, &holder);
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         let mut owned_inputs = self.used_owned.take();
         owned_inputs.insert(source_name, self.owned_rust_type(path));
-        Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs, requires_handle: false, name, rank: 0, path: function.path.clone(), source, mirrors, requirements, tuples })))
+        let rank = if result.optional { 8 } else { 0 };
+        Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs, requires_handle: false, name, rank, path: function.path.clone(), source, mirrors, requirements, tuples })))
     }
     /// A shared method on a mapped service may manufacture a separate owned object.
     /// The source service is only borrowed while constructing the detached result.
@@ -778,7 +796,7 @@ impl Emitter<'_> {
         }
         let accessor = snake(last_segment(owner));
         let call = format!("{source_name}.inner.{accessor}().{}({})", raw(&function.name), arguments.join(", "));
-        let (returns, output) = result.wrap(&call);
+        let (returns, output) = result.wrap(&call, "Some");
         let method_name = escaped(&format!("{}_{}", snake(last_segment(owner)), function.name));
         let source = wrapper(Place::Owned, &function.path, &method_name, &declarations, returns, &consuming, &setup, &output);
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
@@ -793,9 +811,9 @@ impl Emitter<'_> {
     /// the pointer that the managed interop layer still owns.
     fn owned_member(&self, function: &Function, path: &str) -> Result<Planned, String> {
         if function.receiver == Receiver::Value
-            && let Some(fallible) = function.output.as_ref().and_then(|output| self.handle_result(function, output))
+            && let Some(result) = function.output.as_ref().and_then(|output| self.handle_result(function, output))
         {
-            return self.owned_into_handle(function, path, fallible);
+            return self.owned_into_handle(function, path, result);
         }
         let service_name = self.owned_name(path)?;
         let rust_type = self.owned_rust_type(path);
@@ -836,7 +854,7 @@ impl Emitter<'_> {
         let method = raw(&function.name);
         let call = format!("{}({})", method, arguments.join(", "));
         let (returns, value) = if let Some(result) = constructor {
-            let (returns, value) = result.wrap(&format!("{rust_type}::{call}"));
+            let (returns, value) = result.wrap(&format!("{rust_type}::{call}"), "Some");
             (returns.to_owned(), value)
         } else if builder {
             ("()".to_owned(), format!(
@@ -892,7 +910,7 @@ impl Emitter<'_> {
             }
             // Previously generated symbols on the primary service or at module scope take precedence.
             if member.place != Place::Owned {
-                member.rank = 7;
+                member.rank = member.rank.max(7);
             }
         }
         Ok(plan)
@@ -932,7 +950,7 @@ impl Emitter<'_> {
             (Some(owner), None) if last_segment(owner) == self.service => 1,
             (Some(_), None) => 2,
         };
-        let constructor = function.output.as_ref().and_then(|output| self.handle_result(function, output));
+        let constructor = function.output.as_ref().and_then(|output| self.handle_result(declared, output));
         let owned_constructor = (function.receiver == Receiver::None || self.context.classifier.rebuilt_factory_receiver(declared))
             .then(|| function.output.as_ref().and_then(|output| self.owned_result(output)))
             .flatten();
@@ -951,7 +969,7 @@ impl Emitter<'_> {
             return Err(format!("receiver {:?}", function.receiver));
         }
         let accessor = owner.map(|owner| snake(last_segment(owner)));
-        let handle_parameter = if rebuilt_factory { fresh_parameter(function, "source_".to_owned(), &[]) } else { snake(&self.service) };
+        let handle_parameter = fresh_parameter(function, if rebuilt_factory { "source_".to_owned() } else { snake(&self.service) }, &[]);
         // Keyed values are rebuilt from the handle the service holds: `self` in methods, the
         // `&Self` parameter in constructors.
         let service = if constructor.is_some() || rebuilt_factory { handle_parameter.as_str() } else { "self" };
@@ -1042,12 +1060,12 @@ impl Emitter<'_> {
             (false, _) => format!("{}({})", rust_path(item_path(&function.path)), arguments.join(", ")),
             }
         };
-        let (place, name, receiver, returns, value) = if let Some(fallible) = constructor {
-            let value = if fallible { format!("{call}.map_err(runtime::error)?") } else { call };
-            let holder = format!("Self {{ inner: runtime::{}::from({value}) }}", self.service);
-            (Place::Service, escaped(&member_name), "", "Self".to_owned(), holder)
+        let (place, name, receiver, returns, value) = if let Some(result) = constructor {
+            let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service));
+            let name = if result.optional && pascal(&member_name) == self.service { format!("from_{member_name}") } else { member_name };
+            (Place::Service, escaped(&name), "", returns.to_owned(), holder)
         } else if let Some((destination, _, result)) = &owned_constructor {
-            let (returns, holder) = result.wrap(&call);
+            let (returns, holder) = result.wrap(&call, "Some");
             let name = if rebuilt_factory {
                 // A factory and its enclosing type must have distinct managed names.
                 if pascal(&member_name) == *destination { format!("from_{member_name}") } else { member_name }
@@ -1077,7 +1095,10 @@ impl Emitter<'_> {
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value);
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if rebuilt_factory { 7 } else if takes_keyed && !method { 6 } else { rank };
+        let rank = if constructor.is_some_and(|result| result.optional) { 8 }
+            else if rebuilt_factory { 7 }
+            else if takes_keyed && !method { 6 }
+            else { rank };
         Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle: rebuilt_factory, name, rank, path: function.path.clone(), source, mirrors, requirements, tuples })))
     }
 
@@ -3220,6 +3241,20 @@ mod tests {
     }
 
     #[test]
+    fn optional_handle_factories_preserve_type_and_lifetime_arguments() {
+        let renderer = renderer();
+        let mappings = types();
+        let facts = Implementations::default();
+        let classifier = Classifier::new(&renderer, &mappings, &[], &facts);
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
+        for argument in [GenericArg::Lifetime("'a".to_owned()), GenericArg::Type(ty(11))] {
+            let handle = resolved(4, vec![argument]);
+            let factory = function("demo::open", None, Receiver::None, Vec::new(), Some(generic(8, vec![handle])));
+            assert_eq!(verdict(&factory, &context).class, Class::Decision);
+        }
+    }
+
+    #[test]
     fn methods_returning_the_handle_become_constructors_taking_it() {
         let main = function("demo::Repo::main", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(generic(3, vec![ty(4), ty(5)])));
         let source = facade(&[main]).source;
@@ -3348,6 +3383,7 @@ mod tests {
         let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let flag = || Some(Type::Primitive("bool".to_owned()));
         let functions = [
+            function("demo::factories::head_id", None, Receiver::None, Vec::new(), Some(generic(8, vec![ty(4)]))),
             function("demo::Repo::head_id", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(ty(11))),
             function("demo::Head::id", Some("demo::Head"), Receiver::Shared, Vec::new(), Some(ty(11))),
             function("demo::Stats::preset", Some("demo::Stats"), Receiver::None, Vec::new(), Some(Type::Generic("Self".to_owned()))),
@@ -3361,6 +3397,7 @@ mod tests {
         ];
         let functions: Vec<&Function> = functions.iter().collect();
         let expected = BTreeMap::from([
+            ("demo::factories::head_id".to_owned(), "its member name `head_id` is taken by `demo::Repo::head_id`".to_owned()),
             ("demo::Head::id".to_owned(), "its member name `head_id` is taken by `demo::Repo::head_id`".to_owned()),
             ("demo::a::b_c".to_owned(), "its member name `demo_a_b_c` is taken by `demo::a_b::c`".to_owned()),
             ("demo::Stats::preset".to_owned(), "its member name `demo_stats_preset` is taken by `demo::stats_preset`".to_owned()),
