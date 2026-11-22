@@ -38,6 +38,8 @@ pub struct Function {
     pub owner_public: Option<String>,
     /// How the method takes `self`.
     pub receiver: Receiver,
+    /// A temporary receiver of the configured type can call this method without a specialization.
+    pub scoped_receiver: bool,
     /// Parameters after the receiver.
     pub params: Vec<(String, Type)>,
     /// The return type, if any.
@@ -110,10 +112,12 @@ pub fn collect(krate: &Crate, renderer: &Renderer) -> Vec<Function> {
         }
         let canonical = renderer.path(owner);
         let public_owner = public.get(&owner.id).cloned().unwrap_or_else(|| canonical.clone());
+        let general = general_receiver(krate, imp, owner);
         for method in imp.items.iter().filter_map(|id| krate.index.get(id)) {
             if let Some(mut function) = function(method, &public_owner, renderer) {
                 function.owner = Some(canonical.clone());
                 function.owner_public = Some(public_owner.clone());
+                function.scoped_receiver &= general;
                 functions.push(function);
             }
         }
@@ -121,6 +125,40 @@ pub fn collect(krate: &Crate, renderer: &Renderer) -> Vec<Function> {
     free_functions(krate, &public, renderer, &mut functions);
     disambiguate(&mut functions, renderer);
     functions
+}
+
+/// A rebuild expression specifies a type path, but does not specify particular type arguments
+/// or extend lifetimes. The method must apply to any instantiation that expression returns.
+fn general_receiver(krate: &Crate, imp: &rustdoc_types::Impl, owner: &Path) -> bool {
+    let Some(item) = krate.index.get(&owner.id) else { return false };
+    let params = match &item.inner {
+        ItemEnum::Struct(s) => &s.generics.params,
+        ItemEnum::Enum(e) => &e.generics.params,
+        ItemEnum::Union(u) => &u.generics.params,
+        ItemEnum::TypeAlias(a) => &a.generics.params,
+        _ => return false,
+    };
+    let args: &[GenericArg] = match owner.args.as_deref() {
+        None => &[],
+        Some(GenericArgs::AngleBracketed { args, constraints }) if constraints.is_empty() => args,
+        _ => return false,
+    };
+    let unbounded = imp.generics.params.iter().all(|p| match &p.kind {
+        GenericParamDefKind::Lifetime { outlives } => outlives.is_empty(),
+        GenericParamDefKind::Type { bounds, .. } => bounds.is_empty(),
+        GenericParamDefKind::Const { .. } => false,
+    });
+    // Omitting a defaulted type argument specializes it. Elided lifetimes stay independent.
+    let arity = params.iter().filter(|p| !matches!(p.kind, GenericParamDefKind::Lifetime { .. })).count();
+    let mut used = HashSet::new();
+    unbounded && imp.generics.where_predicates.is_empty()
+        && args.iter().filter(|arg| !matches!(arg, GenericArg::Lifetime(_))).count() == arity
+        && args.iter().all(|arg| match arg {
+            GenericArg::Lifetime(name) if name == "'_" => true,
+            GenericArg::Lifetime(name) | GenericArg::Type(Type::Generic(name)) =>
+                imp.generics.params.iter().any(|p| p.name == *name) && used.insert(name),
+            _ => false,
+        })
 }
 
 /// Canonical paths of local items keyed by their public paths, so a manifest may name a type
@@ -201,12 +239,19 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
         if name == "self" && lifetime == "'static")
         || function.generics.params.iter().any(|p| matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if !outlives.is_empty()));
     let independent_inputs = if bounded_lifetimes { vec![false; params.len()] } else { independent_inputs(function, params, &generics) };
+    let local_borrow = matches!(function.sig.inputs.first(), Some((name, Type::BorrowedRef { lifetime, is_mutable: false, .. }))
+        if name == "self" && lifetime.as_ref().is_none_or(|lt| lt == "'_" || function.generics.params.iter().any(|p|
+            p.name == *lt && matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty()))));
+    // Bounds on Self or an impl parameter can specialize a method even on a general impl.
+    let scoped_receiver = local_borrow && function.generics.where_predicates.iter().all(|predicate| matches!(predicate,
+        WherePredicate::BoundPredicate { type_: Type::Generic(name), generic_params, .. } if generic_params.is_empty() && generics.contains_key(name)));
     Some(Function {
         path: format!("{prefix}::{name}"),
         name,
         owner: None,
         owner_public: None,
         receiver,
+        scoped_receiver,
         params: params.to_vec(),
         output: function.sig.output.clone(),
         generics,

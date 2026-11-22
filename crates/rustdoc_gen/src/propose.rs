@@ -111,7 +111,8 @@ fn owned_factories(ty: &str, functions: &[Function], context: &Context<'_>) -> V
             Receiver::None => function.owner.as_deref().is_none_or(|owner| {
                 owner == ty || context.classifier.mapping(owner) != Some(Mapping::Owned)
             }),
-            Receiver::Shared => function.owner.as_deref().is_some_and(|owner| context.classifier.mapping(owner) == Some(Mapping::Handle)),
+            Receiver::Shared => function.owner.as_deref().is_some_and(|owner| context.classifier.mapping(owner) == Some(Mapping::Handle))
+                || context.classifier.rebuilt_factory_receiver(function),
             _ => false,
         })
         .filter(|function| function.output.as_ref().is_some_and(|output| {
@@ -276,6 +277,7 @@ mod tests {
             name: path.rsplit("::").next().unwrap_or(path).to_owned(),
             owner: owner.map(str::to_owned),
             owner_public: owner.map(str::to_owned),
+            scoped_receiver: true,
             receiver,
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),
             output,

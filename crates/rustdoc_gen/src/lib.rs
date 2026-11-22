@@ -1442,6 +1442,27 @@ pub fn consume_shared_token(token: sharing::Token) -> usize {
     std::sync::Arc::strong_count(&token)
 }
 
+impl Config<'_> {
+    pub fn settings(&self, config: bool) -> Settings { produced::Settings::from_repo().enable(config) }
+}
+
+impl<'repo> Item<'repo> {
+    pub fn optional_token(&self, source_: u32, source__: u32, item_key: u32, repo: u32) -> std::io::Result<Option<Token>> {
+        if (source_, source__, item_key, repo) != (self.id, 2, 3, 4) { return Err(std::io::Error::other("wrong item")); }
+        Ok(optional_token(self.id == 1))
+    }
+    pub fn static_token(&'static self) -> Token { create_shared_token() }
+    pub fn tied_token(&'repo self) -> Token { create_shared_token() }
+    pub fn constrained_token(&self) -> Token where Self: 'static { create_shared_token() }
+    pub fn mut_token(&mut self) -> Token { create_shared_token() }
+    pub fn into_token(self) -> Token { create_shared_token() }
+    pub fn with_item(&self, _other: Item<'_>) -> Token { create_shared_token() }
+}
+
+impl Item<'static> {
+    pub fn fixed_token(&self) -> Token { create_shared_token() }
+}
+
 impl Repo {
     pub fn shared_token(&self) -> sharing::Token {
         create_shared_token()
@@ -1454,7 +1475,7 @@ impl Repo {
     }
 }
 mod produced {
-    /// Only the repository factory can create the first instance.
+    /// Callers obtain an independent instance through a factory.
     pub struct Settings { active: bool }
 
     impl Settings {
@@ -1581,6 +1602,12 @@ impl Repo {
         assert_eq!(status("demo::Repo::optional_token"), Status::Ready);
         assert_eq!(status("demo::builder::Options::optional"), Status::Ready);
         assert_eq!(status("demo::builder::Options::keep_if"), Status::Unresolved);
+        assert_eq!(status("demo::Config::settings"), Status::Ready);
+        assert_eq!(status("demo::Item::optional_token"), Status::Ready);
+        for path in ["demo::Item::fixed_token", "demo::Item::static_token", "demo::Item::tied_token", "demo::Item::constrained_token",
+            "demo::Item::mut_token", "demo::Item::into_token", "demo::Item::with_item"] {
+            assert_eq!(status(path), Status::Unresolved, "{path}");
+        }
         for path in ["demo::local_snapshot", "demo::borrowed_snapshot", "demo::already_shared", "demo::colliding_token"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
         }
@@ -1598,6 +1625,16 @@ impl Repo {
             assert_eq!(builder.status, Status::Unresolved, "a factory requiring a prior instance cannot create the first one");
             let optional = excluded.items.iter().find(|item| item.path == "demo::Repo::optional_token").unwrap();
             assert_eq!(optional.status, Status::Ready, "an optional factory can create the first shared handle");
+            let mut excluded = excluded;
+            for path in ["demo::optional_token", "demo::Repo::optional_token"] {
+                let factory = excluded.items.iter().find(|item| item.path == path).unwrap();
+                excluded.decisions.push(Decision { path: factory.path.clone(), signature_hash: factory.signature_hash.clone(), kind: DecisionKind::Exclude, details: BTreeMap::new() });
+            }
+            excluded.write(&excluded_factory).unwrap();
+            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(excluded_factory.clone()), dependency_json: Vec::new(), probe: None }).unwrap();
+            let keyed_only = Manifest::read(&excluded_factory).unwrap();
+            assert_eq!(keyed_only.items.iter().find(|item| item.path == "demo::Item::optional_token").unwrap().status, Status::Ready,
+                "a reconstructed receiver can create the first shared handle");
         }
         for path in ["demo::PathOptions::temporary", "demo::PathOptions::indexed", "demo::PathOptions::from_item"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("record factory");
@@ -1697,7 +1734,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (121, 46),
+            (123, 53),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");

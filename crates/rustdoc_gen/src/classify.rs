@@ -1308,6 +1308,13 @@ impl<'a> Classifier<'a> {
         [&function.owner, &function.owner_public].into_iter().flatten().find_map(|path| self.types.get(path).cloned())
     }
 
+    /// A detached result may outlive a receiver rebuilt for this one call.
+    pub(crate) fn rebuilt_factory_receiver(&self, function: &Function) -> bool {
+        function.receiver == Receiver::Shared && function.scoped_receiver && !function.has_other_bounds
+            && (function.generics.is_empty() || function.independent_inputs.contains(&true))
+            && matches!(self.owner_mapping(function), Some(Mapping::Keyed(_)))
+    }
+
     fn receiver(&self, function: &Function) -> Result<(), Reason> {
         match (&function.receiver, self.owner_mapping(function)) {
             // `&mut self` on the runtime handle runs in the runtime's `update`, which keeps the change.
@@ -1977,6 +1984,7 @@ mod tests {
             name: "method".to_owned(),
             owner: Some(REPO.to_owned()),
             owner_public: Some("demo::Repo".to_owned()),
+            scoped_receiver: true,
             receiver,
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),
             output,

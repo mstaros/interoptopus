@@ -433,6 +433,7 @@ mod tests {
             owner: Some("demo::Repo".to_owned()),
             owner_public: None,
             receiver,
+            scoped_receiver: true,
             params: Vec::new(),
             output: Some(Type::Primitive("bool".to_owned())),
             generics: BTreeMap::new(),

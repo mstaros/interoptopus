@@ -100,7 +100,19 @@ fn main() {
         };
         println!("optional_service={outcome}");
     }
+    let from_config = repo.config().settings(true);
+    for (key, arg) in [(0, 0), (1, 1), (2, 2), (1, 9)] {
+        let result = repo.find(key).ok_or_else(|| std::io::Error::other("unknown item"))
+            .and_then(|item| item.optional_token(arg, 2, 3, 4));
+        let outcome = match result {
+            Ok(Some(token)) => demo::shared_token_count(&token).to_string(),
+            Ok(None) => "none".to_owned(),
+            Err(_) => "error".to_owned(),
+        };
+        println!("item_token={outcome}");
+    }
     drop(repo);
+    println!("config_settings={}", from_config.active());
     let retained = std::sync::Arc::clone(&copy);
     drop(copy);
     println!("shared_detached={}", demo::shared_token_count(&retained));
@@ -300,7 +312,18 @@ static class Program
                 Console.WriteLine("optional_service=error");
             }
         }
+        using var fromConfig = ProducedSettings.ConfigSettings(repo, true);
+        foreach (var (key, arg) in new (uint, uint)[] { (0, 0), (1, 1), (2, 2), (1, 9) })
+        {
+            try
+            {
+                using var token = SharingToken.ItemOptionalToken(repo, key, arg, 2, 3, 4);
+                Console.WriteLine("item_token=" + (token is null ? "none" : repo.DifferentialTokenCount(token).ToString(CultureInfo.InvariantCulture)));
+            }
+            catch (EnumException<Error>) { Console.WriteLine("item_token=error"); }
+        }
         repo.Dispose();
+        Console.WriteLine("config_settings=" + (fromConfig.Active() ? "true" : "false"));
         using var retained = SharingToken.CloneShared(copy);
         copy.Dispose();
         Console.WriteLine("shared_detached=" + Interop.demo_shared_token_count(retained).AsOk().ToString(CultureInfo.InvariantCulture));
