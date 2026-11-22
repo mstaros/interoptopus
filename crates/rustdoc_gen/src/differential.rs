@@ -86,6 +86,32 @@ fn main() {
     let record = repo.differential_small_record();
     println!("record={}|{}|{}", record.count.get(), csv(record.ranks.into_iter().map(|value| value.get())), csv(record.words));
     println!("osbytes={}", repo.differential_native_name().as_encoded_bytes().iter().map(|byte| format!("{byte:02X}")).collect::<String>());
+    #[cfg(windows)]
+    let native_names = {
+        use std::os::windows::ffi::OsStringExt;
+        [vec![], vec![0, 0x41, 0xFEFF], vec![0xD83D, 0xDE80], vec![0xD800, 0x61, 0xDC00]].map(|w| std::ffi::OsString::from_wide(&w))
+    };
+    #[cfg(not(windows))]
+    let samples = [vec![], vec![0, 65, 0xFF], "🚀".as_bytes().to_vec(), vec![0xED, 0xA0, 0x80]];
+    #[cfg(any(unix, target_os = "wasi"))]
+    let native_names = {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStringExt;
+        #[cfg(target_os = "wasi")]
+        use std::os::wasi::ffi::OsStringExt;
+        samples.map(std::ffi::OsString::from_vec)
+    };
+    #[cfg(any(unix, windows, target_os = "wasi"))]
+    for name in &native_names {
+        println!("native_units={}", repo.native_units(name).iter().map(|byte| format!("{byte:02X}")).collect::<String>());
+    }
+    #[cfg(not(any(unix, windows, target_os = "wasi")))]
+    for bytes in samples {
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => println!("native_units={}", repo.native_units(std::ffi::OsStr::new(text)).iter().map(|byte| format!("{byte:02X}")).collect::<String>()),
+            Err(_) => println!("native_units=error"),
+        }
+    }
     println!("error={}", if repo.differential_failure().is_err() { "expected" } else { "missing" });
     let original = repo.shared_token();
     let copy = std::sync::Arc::clone(&original);
@@ -307,6 +333,24 @@ static class Program
         using (var name = repo.DifferentialNativeName())
             Console.WriteLine("osbytes=" + Convert.ToHexString(name.ToArray()));
 
+        byte[][] names = OperatingSystem.IsWindows()
+            ? new byte[][] { [], [0, 0, 65, 0, 255, 254], [61, 216, 128, 222], [0, 216, 97, 0, 0, 220] }
+            : new byte[][] { [], [0, 65, 255], [240, 159, 154, 128], [237, 160, 128] };
+        foreach (var data in names)
+        {
+            try
+            {
+                using var encoded = repo.NativeUnits(data.AsSpan());
+                Array.Fill(data, (byte)42);
+                Console.WriteLine("native_units=" + Convert.ToHexString(encoded.ToArray()));
+            }
+            catch (EnumException<Error>) { Console.WriteLine("native_units=error"); }
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            try { using var invalid = repo.NativeUnits(new byte[] { 65 }.AsSpan()); throw new Exception("accepted half a code unit"); }
+            catch (EnumException<Error>) {}
+        }
         try
         {
             _ = repo.DifferentialFailure();

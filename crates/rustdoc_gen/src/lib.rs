@@ -1141,6 +1141,27 @@ pub fn native_record() -> NativeRecord {
 }
 
 pub fn require_native_name(_: std::ffi::OsString) {}
+pub type NativeStr = std::ffi::OsStr;
+pub type NativeRef<'a> = &'a std::ffi::OsStr;
+
+impl Repo {
+    pub fn open(_: &NativeStr) -> Self { Self }
+    pub fn native_units<'a>(&self, value: &'a NativeStr) -> &'a [u8] { value.as_encoded_bytes() }
+}
+pub fn os_settings(_: &std::ffi::OsStr) -> Settings { produced::Settings::from_repo() }
+pub fn static_os_name(_: &'static NativeStr) {}
+pub fn permanent_os_alias(_: NativeRef<'static>) {}
+pub fn bounded_os_name<'a: 'static>(_: &'a NativeStr) {}
+pub fn mutable_os_name(_: &mut NativeStr) {}
+pub fn optional_os_name(_: Option<&NativeStr>) {}
+pub fn uninferred_os_name<T>(_: &NativeStr) {}
+impl<'repo> Item<'repo> {
+    pub fn tied_os_name(&self, _: &'repo NativeStr) {}
+}
+impl Item<'static> {
+    pub fn fixed_os_name(&self, _: &NativeStr) {}
+}
+
 
 /// A set return is a sorted snapshot, not a C# set.
 pub fn sorted_numbers() -> std::collections::BTreeSet<u32> {
@@ -1656,12 +1677,14 @@ impl Repo {
         assert_eq!(status("demo::builder::Options::keep_if"), Status::Unresolved);
         assert_eq!(status("demo::Config::settings"), Status::Ready);
         assert_eq!(status("demo::Item::optional_token"), Status::Ready);
-        for path in ["demo::view_octets", "demo::Repo::join_octets", "demo::octet_settings", "demo::open"] {
+        for path in ["demo::view_octets", "demo::Repo::join_octets", "demo::octet_settings", "demo::open", "demo::Repo::native_units", "demo::os_settings"] {
             assert_eq!(status(path), Status::Ready, "{path}");
         }
         for path in ["demo::sized_octets", "demo::mutable_octets", "demo::static_octets", "demo::bounded_octets",
             "demo::container_only", "demo::combined_octets", "demo::uninferred_octets", "demo::constrained_octets",
-            "demo::return_generic_octets", "demo::Item::tied_octets", "demo::Item::fixed_octets", "demo::builder::open"] {
+            "demo::return_generic_octets", "demo::Item::tied_octets", "demo::Item::fixed_octets", "demo::builder::open", "demo::Repo::open",
+            "demo::static_os_name", "demo::permanent_os_alias", "demo::bounded_os_name", "demo::mutable_os_name", "demo::optional_os_name",
+            "demo::uninferred_os_name", "demo::Item::tied_os_name", "demo::Item::fixed_os_name"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
         }
         for path in ["demo::repo", "demo::Repo::optional_reopen", "demo::Item::open_repo", "demo::builder::Options::into_optional_repo"] {
@@ -1812,7 +1835,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (130, 69),
+            (132, 78),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");

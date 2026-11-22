@@ -1018,7 +1018,8 @@ impl<'a> Classifier<'a> {
             } else {
                 let resolved = self.resolve_type(ty);
                 // Alias expansion substitutes types but can lose a lifetime specialization.
-                if self.borrowed_record(&resolved).is_none() || resolved == *ty {
+                if (self.borrowed_record(&resolved).is_none() || resolved == *ty)
+                    && (!self.is_os_str_borrow(&resolved) || matches!(ty, Type::BorrowedRef { .. })) {
                     *ty = resolved;
                 }
             }
@@ -1394,6 +1395,11 @@ impl<'a> Classifier<'a> {
     }
 
     fn input(&self, ty: &Type, function: &Function, independent: bool) -> Result<(), Reason> {
+        if self.is_os_str_borrow(ty) {
+            return if self.can_borrow_os_str(ty, function) { Ok(()) } else {
+                Err(Reason::new(Category::Borrowed, "cannot prove the OS string is borrowed only for this call"))
+            };
+        }
         if let Some((path, def)) = self.borrowed_record(ty) && self.can_borrow_record(def) {
             let canonical = self.renderer.path(path);
             let fresh_lifetime = |name: &str| name == "'_" || (name != "'static"
@@ -1416,6 +1422,27 @@ impl<'a> Classifier<'a> {
             }
             _ => self.value(ty, function, Position::Input),
         }
+    }
+
+    /// A direct shared OS-string parameter without an explicit manifest mapping.
+    pub(crate) fn is_os_str_borrow(&self, ty: &Type) -> bool {
+        const OS_STR: &str = "std::ffi::os_str::OsStr";
+        matches!(ty, Type::BorrowedRef { is_mutable: false, type_, .. }
+            if matches!(type_.as_ref(), Type::ResolvedPath(path) if self.renderer.path(path) == OS_STR && matches!(plain_args(path), Some([]))))
+            && !self.types.contains_key(OS_STR)
+    }
+
+    /// The converted value lives until the native call and its result conversion finish.
+    pub(crate) fn can_borrow_os_str(&self, ty: &Type, function: &Function) -> bool {
+        let Type::BorrowedRef { lifetime, .. } = ty else { return false };
+        let owner = function.owner.as_deref();
+        let local = lifetime.as_ref().is_none_or(|lt| lt == "'_" || (lt != "'static" && !owner.is_some_and(|p| self.implementations.has_lifetime(p))));
+        let callable = if function.receiver == Receiver::Shared {
+            function.scoped_receiver
+        } else {
+            !owner.is_some_and(|p| self.implementations.is_generic(p))
+        };
+        local && callable && !function.has_other_bounds && (function.generics.is_empty() || function.independent_inputs.contains(&true))
     }
 
     fn value(&self, ty: &Type, function: &Function, position: Position) -> Result<(), Reason> {
