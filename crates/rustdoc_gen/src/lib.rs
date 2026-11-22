@@ -1006,6 +1006,8 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
 
     const OWNED_DEMO: &str = r#"
 pub mod builder {
+    pub fn open(_: &(impl crate::Octets + ?Sized)) -> crate::Repo { crate::Repo }
+
     #[derive(Default)]
     pub struct Options {
         value: bool,
@@ -1449,6 +1451,38 @@ impl Config<'_> {
 pub fn repo(present: bool) -> Option<Repo> { present.then_some(Repo) }
 pub fn nested_repo() -> Option<Option<Repo>> { Some(None) }
 
+pub trait Octets { fn octets(&self) -> &[u8]; }
+impl Octets for [u8] { fn octets(&self) -> &[u8] { self } }
+pub trait ContainerOnly {}
+impl ContainerOnly for Vec<u8> {}
+impl ContainerOnly for &[u8] {}
+
+pub fn view_octets(input: &(impl Octets + ?Sized)) -> &[u8] { input.octets() }
+pub fn octet_settings(_: &(impl Octets + ?Sized)) -> Settings { produced::Settings::from_repo() }
+
+impl Repo {
+    pub fn join_octets<T>(&self, first: &T, last: &T) -> std::io::Result<Vec<u8>>
+    where T: Octets + ?Sized {
+        if last.octets().is_empty() { return Err(std::io::Error::other("missing suffix")); }
+        Ok([first.octets(), last.octets()].concat())
+    }
+}
+pub fn sized_octets(_: &impl Octets) {}
+pub fn mutable_octets(_: &mut (impl Octets + ?Sized)) {}
+pub fn static_octets(_: &'static (impl Octets + ?Sized)) {}
+pub fn bounded_octets<'a: 'static>(_: &'a (impl Octets + ?Sized)) {}
+pub fn container_only(_: &(impl ContainerOnly + ?Sized)) {}
+pub fn combined_octets(_: &(impl Octets + ContainerOnly + ?Sized)) {}
+pub fn uninferred_octets<T>(_: &(impl Octets + ?Sized)) {}
+pub fn constrained_octets<T: Octets + ?Sized>(_: &T) where for<'a> &'a T: Default {}
+pub fn return_generic_octets<T: Octets + ?Sized>(value: &T) -> &T { value }
+impl<'repo> Item<'repo> {
+    pub fn tied_octets(&self, _: &'repo (impl Octets + ?Sized)) {}
+}
+impl Item<'static> {
+    pub fn fixed_octets(&self, _: &(impl Octets + ?Sized)) {}
+}
+
 impl builder::Options {
     pub fn into_optional_repo(self, fail: bool) -> std::io::Result<Option<Repo>> {
         if fail { return Err(std::io::Error::other("rejected")); }
@@ -1622,6 +1656,14 @@ impl Repo {
         assert_eq!(status("demo::builder::Options::keep_if"), Status::Unresolved);
         assert_eq!(status("demo::Config::settings"), Status::Ready);
         assert_eq!(status("demo::Item::optional_token"), Status::Ready);
+        for path in ["demo::view_octets", "demo::Repo::join_octets", "demo::octet_settings", "demo::open"] {
+            assert_eq!(status(path), Status::Ready, "{path}");
+        }
+        for path in ["demo::sized_octets", "demo::mutable_octets", "demo::static_octets", "demo::bounded_octets",
+            "demo::container_only", "demo::combined_octets", "demo::uninferred_octets", "demo::constrained_octets",
+            "demo::return_generic_octets", "demo::Item::tied_octets", "demo::Item::fixed_octets", "demo::builder::open"] {
+            assert_eq!(status(path), Status::Unresolved, "{path}");
+        }
         for path in ["demo::repo", "demo::Repo::optional_reopen", "demo::Item::open_repo", "demo::builder::Options::into_optional_repo"] {
             assert_eq!(status(path), Status::Ready, "{path}");
         }
@@ -1647,6 +1689,8 @@ impl Repo {
             let excluded = Manifest::read(&excluded_factory).unwrap();
             let builder = excluded.items.iter().find(|item| item.path == "demo::Settings::enable").unwrap();
             assert_eq!(builder.status, Status::Unresolved, "a factory requiring a prior instance cannot create the first one");
+            assert_eq!(excluded.items.iter().find(|item| item.path == "demo::colliding_token").unwrap().status, Status::Ready,
+                "the existing service keeps its name when another factory first becomes callable through a byte slice");
             let optional = excluded.items.iter().find(|item| item.path == "demo::Repo::optional_token").unwrap();
             assert_eq!(optional.status, Status::Ready, "an optional factory can create the first shared handle");
             let mut excluded = excluded;
@@ -1659,6 +1703,16 @@ impl Repo {
             let keyed_only = Manifest::read(&excluded_factory).unwrap();
             assert_eq!(keyed_only.items.iter().find(|item| item.path == "demo::Item::optional_token").unwrap().status, Status::Ready,
                 "a reconstructed receiver can create the first shared handle");
+            let mut slice_only = keyed_only;
+            for path in ["demo::colliding_token", "demo::Config::settings"] {
+                let factory = slice_only.items.iter().find(|item| item.path == path).unwrap();
+                slice_only.decisions.push(Decision { path: factory.path.clone(), signature_hash: factory.signature_hash.clone(), kind: DecisionKind::Exclude, details: BTreeMap::new() });
+            }
+            slice_only.write(&excluded_factory).unwrap();
+            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(excluded_factory.clone()), dependency_json: Vec::new(), probe: None }).unwrap();
+            let slice_only = Manifest::read(&excluded_factory).unwrap();
+            assert_eq!(slice_only.items.iter().find(|item| item.path == "demo::octet_settings").unwrap().status, Status::Ready,
+                "a byte-slice factory can create the first owned service");
         }
         for path in ["demo::PathOptions::temporary", "demo::PathOptions::indexed", "demo::PathOptions::from_item"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("record factory");
@@ -1758,7 +1812,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (127, 57),
+            (130, 69),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");

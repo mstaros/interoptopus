@@ -420,6 +420,8 @@ pub struct Implementations {
     by_trait: BTreeMap<String, BTreeSet<String>>,
     /// Trait references with their arguments, such as `core::convert::AsRef<[u8]>`.
     by_reference: BTreeMap<String, BTreeSet<String>>,
+    /// Unconditional, explicit implementations on the unsized `[u8]` type.
+    byte_slice_traits: BTreeSet<String>,
     /// `Deref` targets by implementing type.
     deref_targets: BTreeMap<String, String>,
     /// The concrete primitive `Flags::Bits` type of a bitflags implementation.
@@ -525,6 +527,14 @@ impl Implementations {
         }
         let implementer = renderer.ty(&implementation.for_);
         let trait_path = renderer.path(trait_);
+        if matches!(&implementation.for_, Type::Slice(element) if is_byte(element))
+            && !implementation.is_synthetic && implementation.blanket_impl.is_none()
+            && implementation.generics.params.is_empty() && implementation.generics.where_predicates.is_empty()
+            && matches!(plain_args(trait_), Some([]))
+            && krate.paths.get(&trait_.id).is_some_and(|item| item.kind == ItemKind::Trait)
+        {
+            self.byte_slice_traits.insert(trait_path.clone());
+        }
         let associated_type = |name: &str| {
             implementation.items.iter().filter_map(|id| krate.index.get(id)).find_map(|item| match &item.inner {
                 ItemEnum::AssocType { type_: Some(ty), .. } if item.name.as_deref() == Some(name) => Some(ty),
@@ -963,8 +973,16 @@ impl<'a> Classifier<'a> {
 
     /// Resolves aliases, arguments using identity conversion and methods whose owner crosses as a value.
     #[must_use]
-    pub fn transparent(&self, function: &Function) -> Function {
-        let mut function = function.clone();
+    pub fn transparent(&self, declared: &Function) -> Function {
+        let mut function = declared.clone();
+        for (index, (_, ty)) in function.params.iter_mut().enumerate() {
+            if let Type::BorrowedRef { is_mutable: false, type_, .. } = ty
+                && declared.independent_inputs.get(index) == Some(&true)
+                && self.accepts_byte_slice(declared, type_)
+            {
+                **type_ = Type::Slice(Box::new(Type::Primitive("u8".to_owned())));
+            }
+        }
         if let Some(owner) = self.mirror_owner(&function) {
             let owner = Type::ResolvedPath(Path { path: owner.to_owned(), id: UNKNOWN_ID, args: None });
             if function.receiver == Receiver::None {
@@ -1007,6 +1025,42 @@ impl<'a> Classifier<'a> {
         }
         function.output = function.output.map(|output| self.resolve_type(&output));
         function
+    }
+
+    /// The native call can choose `[u8]` as the referent of this shared generic input.
+    fn accepts_byte_slice(&self, function: &Function, referent: &Type) -> bool {
+        let bounds = match referent {
+            Type::ImplTrait(bounds) => bounds,
+            Type::Generic(name) => {
+                let Some(bounds) = function.generics.get(name) else { return false };
+                // Other direct borrows of T can choose the same slice. A nested use can fix T
+                // to another caller's type or carry it out of the call.
+                if function.params.iter().any(|(_, ty)| !matches!(ty, Type::BorrowedRef { is_mutable: false, type_, .. } if **type_ == *referent)
+                    && mentions_parameter(ty, name)) || function.output.as_ref().is_some_and(|ty| mentions_parameter(ty, name)) {
+                    return false;
+                }
+                bounds
+            }
+            _ => return false,
+        };
+        let callable = match function.receiver {
+            Receiver::Shared => function.scoped_receiver,
+            _ => function.owner.as_deref().is_none_or(|owner| !self.implementations.is_generic(owner)),
+        };
+        if !callable || function.has_other_bounds { return false; }
+        let mut allows_unsized = false;
+        let mut has_witness = false;
+        for bound in bounds {
+            let GenericBound::TraitBound { trait_, modifier, generic_params } = bound else { return false };
+            if !generic_params.is_empty() || !matches!(plain_args(trait_), Some([])) { return false; }
+            let path = self.renderer.path(trait_);
+            match modifier {
+                TraitBoundModifier::Maybe if path == "core::marker::Sized" => allows_unsized = true,
+                TraitBoundModifier::None if self.implementations.byte_slice_traits.contains(&path) => has_witness = true,
+                _ => return false,
+            }
+        }
+        allows_unsized && has_witness
     }
 
     /// The mirror type for a value method or a record factory returning bare `Self`.
@@ -1494,7 +1548,8 @@ impl<'a> Classifier<'a> {
         if def.variants.iter().any(|variant| variant.fields == VariantFields::Hidden) {
             return blocked(Category::Unsupported, "hidden fields");
         }
-        if self.visiting.borrow().iter().any(|path| path == canonical) || def.variants.iter().flat_map(|variant| variant.fields.types()).any(mentions_self) {
+        if self.visiting.borrow().iter().any(|path| path == canonical)
+            || def.variants.iter().flat_map(|variant| variant.fields.types()).any(|ty| mentions_parameter(ty, "Self")) {
             return blocked(Category::Unsupported, "a recursive enum");
         }
         self.visiting.borrow_mut().push(canonical.to_owned());
@@ -1531,7 +1586,7 @@ impl<'a> Classifier<'a> {
         if position == Position::Input && !def.constructible {
             return blocked(Category::Unmapped, "`#[non_exhaustive]`, so its mirror cannot build it");
         }
-        if self.visiting.borrow().iter().any(|path| path == canonical) || fields.iter().any(|(_, ty)| mentions_self(ty)) {
+        if self.visiting.borrow().iter().any(|path| path == canonical) || fields.iter().any(|(_, ty)| mentions_parameter(ty, "Self")) {
             return blocked(Category::Unsupported, "a recursive struct");
         }
         self.visiting.borrow_mut().push(canonical.to_owned());
@@ -1883,13 +1938,13 @@ fn pascal(segment: &str) -> String {
         .collect()
 }
 
-/// Whether `ty` mentions `Self`, as a recursive enum's payload does.
-fn mentions_self(ty: &Type) -> bool {
+/// Whether a value's type contains the named generic parameter.
+fn mentions_parameter(ty: &Type, parameter: &str) -> bool {
     match ty {
-        Type::Generic(name) => name == "Self",
-        Type::BorrowedRef { type_, .. } | Type::RawPointer { type_, .. } | Type::Slice(type_) | Type::Array { type_, .. } => mentions_self(type_),
-        Type::Tuple(types) => types.iter().any(mentions_self),
-        Type::ResolvedPath(path) => type_args(path).iter().any(|arg| mentions_self(arg)),
+        Type::Generic(name) => name == parameter,
+        Type::BorrowedRef { type_, .. } | Type::RawPointer { type_, .. } | Type::Slice(type_) | Type::Array { type_, .. } => mentions_parameter(type_, parameter),
+        Type::Tuple(types) => types.iter().any(|ty| mentions_parameter(ty, parameter)),
+        Type::ResolvedPath(path) => type_args(path).iter().any(|arg| mentions_parameter(arg, parameter)),
         _ => false,
     }
 }

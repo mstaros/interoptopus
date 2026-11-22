@@ -63,6 +63,13 @@ pub(crate) const TEST_HEADER: rustdoc_types::FunctionHeader =
     rustdoc_types::FunctionHeader { is_const: false, is_unsafe: false, is_async: false, abi: rustdoc_types::Abi::Rust };
 
 impl Function {
+    /// A ready member with this signature uses the borrowed byte-slice trait implementation.
+    #[must_use]
+    pub fn has_borrowed_generic_input(&self) -> bool {
+        self.params.iter().any(|(_, ty)| matches!(ty, Type::BorrowedRef { is_mutable: false, type_, .. }
+            if matches!(type_.as_ref(), Type::ImplTrait(_)) || matches!(type_.as_ref(), Type::Generic(name) if name != "Self")))
+    }
+
     /// The canonical, lifetime-free signature, such as `fn head_id(&self) -> ...`.
     #[must_use]
     pub fn signature(&self, renderer: &Renderer) -> String {
@@ -239,9 +246,7 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
         if name == "self" && lifetime == "'static")
         || function.generics.params.iter().any(|p| matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if !outlives.is_empty()));
     let independent_inputs = if bounded_lifetimes { vec![false; params.len()] } else { independent_inputs(function, params, &generics) };
-    let local_borrow = matches!(function.sig.inputs.first(), Some((name, Type::BorrowedRef { lifetime, is_mutable: false, .. }))
-        if name == "self" && lifetime.as_ref().is_none_or(|lt| lt == "'_" || function.generics.params.iter().any(|p|
-            p.name == *lt && matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty()))));
+    let local_borrow = function.sig.inputs.first().is_some_and(|(name, ty)| name == "self" && local_borrow_target(function, ty).is_some());
     // Bounds on Self or an impl parameter can specialize a method even on a general impl.
     let scoped_receiver = local_borrow && function.generics.where_predicates.iter().all(|predicate| matches!(predicate,
         WherePredicate::BoundPredicate { type_: Type::Generic(name), generic_params, .. } if generic_params.is_empty() && generics.contains_key(name)));
@@ -265,10 +270,19 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
     })
 }
 
+/// A shared reference whose lifetime the caller can choose for this invocation.
+fn local_borrow_target<'a>(function: &rustdoc_types::Function, ty: &'a Type) -> Option<&'a Type> {
+    let Type::BorrowedRef { lifetime, is_mutable: false, type_ } = ty else { return None };
+    let local = lifetime.as_ref().is_none_or(|lt| lt == "'_" || function.generics.params.iter().any(|p|
+        p.name == *lt && matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty())));
+    local.then_some(type_)
+}
+
 /// For each input, whether its type can be chosen independently of the other generic bounds.
 /// A type parameter must be inferred from an argument or from one of its associated type equalities.
 fn independent_inputs(function: &rustdoc_types::Function, params: &[(String, Type)], generics: &BTreeMap<String, Vec<GenericBound>>) -> Vec<bool> {
-    let direct: HashSet<&String> = params.iter().filter_map(|(_, ty)| if let Type::Generic(name) = ty { Some(name) } else { None }).collect();
+    let inputs: Vec<_> = params.iter().map(|(_, ty)| local_borrow_target(function, ty).unwrap_or(ty)).collect();
+    let direct: HashSet<&String> = inputs.iter().filter_map(|ty| if let Type::Generic(name) = ty { Some(name) } else { None }).collect();
     let mut inferred = direct.clone();
     for bounds in direct.iter().filter_map(|name| generics.get(*name)) {
         for bound in bounds {
@@ -284,7 +298,7 @@ fn independent_inputs(function: &rustdoc_types::Function, params: &[(String, Typ
     if !generics.keys().all(|name| inferred.contains(name)) {
         return vec![false; params.len()];
     }
-    params.iter().map(|(_, ty)| {
+    inputs.iter().map(|ty| {
         let subject = match ty {
             Type::ImplTrait(_) => None,
             Type::Generic(name) => Some(name.as_str()),
@@ -300,7 +314,7 @@ fn independent_inputs(function: &rustdoc_types::Function, params: &[(String, Typ
             _ => false,
         });
         // An anonymous parameter may also use this named type as an associated type equality.
-        let anonymous = subject.is_none() || params.iter().all(|(_, ty)| !matches!(ty, Type::ImplTrait(bounds) if !independent(bounds)));
+        let anonymous = subject.is_none() || inputs.iter().all(|ty| !matches!(ty, Type::ImplTrait(bounds) if !independent(bounds)));
         inline && predicates && anonymous
     }).collect()
 }

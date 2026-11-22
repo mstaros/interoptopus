@@ -67,6 +67,9 @@
 //! call, which a slice parameter borrows; items cross as primitives, text, parsed text, custom
 //! values, bytes and paths (as nested slices) and mirrors, and a borrowed path borrows from the
 //! paths converted first.
+//! A call-scoped `&(impl Trait + ?Sized)` or `&T` with equivalent bounds can borrow an
+//! `ffi::Slice<u8>` directly when the traits have no explicit generic arguments and rustdoc
+//! records an unconditional implementation on `[u8]` for each one.
 //!
 //! A `Vec<T>` result crosses as an `ffi::Vec` of `T`'s FFI form, each item converted on its own,
 //! and so does the `impl Iterator<Item = T>` result, also inside an `Option` or a `Result`, of an
@@ -503,8 +506,7 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
             factories.entry(target).or_default().push(function);
         }
     }
-    let mut selected = BTreeMap::<String, Vec<String>>::new();
-    let mut from_rebuilt = BTreeMap::<String, Vec<String>>::new();
+    let mut selected = BTreeMap::<String, BTreeMap<(bool, bool), Vec<String>>>::new();
     for (path, factories) in factories {
         let methods = builders.get(&path);
         let shared = lookup.mapping(&path) == Some(Mapping::Shared);
@@ -524,16 +526,19 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
                 None
             }
         };
-        let mut usable_factories = factories.into_iter().filter(|factory| usable(factory).is_some_and(|member|
-            member.owned_type.as_ref().is_some_and(|(service, _)| service == &name) && !member.owned_inputs.contains_key(&name))).peekable();
-        if usable_factories.peek().is_some() && (shared || methods.is_some_and(|methods| methods.iter().any(|method| usable(method).is_some()))) {
-            let group = if usable_factories.all(|factory| classifier.rebuilt_factory_receiver(factory)) { &mut from_rebuilt } else { &mut selected };
-            group.entry(name).or_default().push(path);
+        // Preserve existing service names. Within each group prefer a factory that can be
+        // called without rebuilding its receiver.
+        let Some((mut needs_slice, rebuilt)) = factories.into_iter().filter(|factory| usable(factory).is_some_and(|member|
+            member.owned_type.as_ref().is_some_and(|(service, _)| service == &name) && !member.owned_inputs.contains_key(&name)))
+            .map(|factory| (factory.has_borrowed_generic_input(), classifier.rebuilt_factory_receiver(factory))).min() else { continue };
+        if !shared {
+            let Some(builder_needs_slice) = methods.into_iter().flatten().filter(|method| usable(method).is_some())
+                .map(|method| method.has_borrowed_generic_input()).min() else { continue };
+            needs_slice |= builder_needs_slice;
         }
+        selected.entry(name).or_default().entry((needs_slice, rebuilt)).or_default().push(path);
     }
-    // An independently creatable service already owns its name.
-    for (name, paths) in from_rebuilt { selected.entry(name).or_insert(paths); }
-    for paths in selected.values() {
+    for paths in selected.values().filter_map(|group| group.values().next()) {
         if let [path] = paths.as_slice() {
             classifier.infer_service(path);
         } else {
@@ -912,6 +917,9 @@ impl Emitter<'_> {
             if member.place != Place::Owned {
                 member.rank = member.rank.max(7);
             }
+        }
+        if let Planned::Member(member) = &mut plan && declared.has_borrowed_generic_input() {
+            member.rank = 9;
         }
         Ok(plan)
     }

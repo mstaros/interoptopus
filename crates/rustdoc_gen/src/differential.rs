@@ -123,6 +123,14 @@ fn main() {
         println!("moved_repo={state}");
         println!("free_repo={}", demo::repo(present).is_some());
     }
+    for sample in [vec![], vec![0, 0xff, 0x80, 1], "café".as_bytes().to_vec()] {
+        let mut input = sample.clone();
+        let copied = demo::view_octets(input.as_slice()).to_vec();
+        input.fill(42);
+        println!("octets={}", copied.iter().map(|b| format!("{b:02X}")).collect::<String>());
+        let result = repo.join_octets(&[9_u8][..], sample.as_slice());
+        println!("join_octets={}", result.map_or_else(|_| "error".to_owned(), |bytes| bytes.iter().map(|b| format!("{b:02X}")).collect()));
+    }
     let detached = repo.optional_reopen(true).unwrap();
     drop(repo);
     println!("reopened={}", detached.differential_nonzero_count().get());
@@ -359,6 +367,23 @@ static class Program
             catch (ObjectDisposedException) { }
             using var made = Repo.FromRepo(present);
             Console.WriteLine("free_repo=" + (made is null ? "false" : "true"));
+        }
+        foreach (var sample in new[] { Array.Empty<byte>(), new byte[] { 0, 255, 128, 1 }, Encoding.UTF8.GetBytes("café") })
+        {
+            var input = (byte[])sample.Clone();
+            using var slice = input.Slice();
+            using var copied = Interop.demo_view_octets(slice).AsOk();
+            slice.Dispose();
+            Array.Fill(input, (byte)42);
+            Console.WriteLine("octets=" + Convert.ToHexString(copied.ToArray()));
+            using var first = new byte[] { 9 }.Slice();
+            using var last = sample.Slice();
+            try
+            {
+                using var joined = repo.JoinOctets(first, last);
+                Console.WriteLine("join_octets=" + Convert.ToHexString(joined.ToArray()));
+            }
+            catch (EnumException<Error>) { Console.WriteLine("join_octets=error"); }
         }
         using var detached = Repo.OptionalReopen(repo, true) ?? throw new InvalidOperationException("missing handle");
         repo.Dispose();
