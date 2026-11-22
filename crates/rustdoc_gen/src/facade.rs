@@ -752,7 +752,7 @@ impl Emitter<'_> {
         let source_name = self.owned_name(path)?;
         let owner_name = fresh_parameter(function, "owner_".to_owned(), &[]);
         let mut declarations = vec![format!("{owner_name}: &mut {source_name}")];
-        let mut consuming = vec![owner_name.to_owned()];
+        let mut consuming = vec![owner_name.clone()];
         let mut setup = Vec::new();
         let mut arguments = Vec::new();
         for (index, (name, ty)) in function.params.iter().enumerate() {

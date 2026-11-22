@@ -1754,7 +1754,7 @@ fn has_hidden_state(krate: &Crate, structure: &Struct) -> bool {
 }
 
 /// Generic arguments on a type path without associated-type constraints.
-pub(super) fn plain_args(path: &Path) -> Option<&[GenericArg]> {
+pub fn plain_args(path: &Path) -> Option<&[GenericArg]> {
     match path.args.as_deref() {
         None => Some(&[]),
         Some(GenericArgs::AngleBracketed { args, constraints }) if constraints.is_empty() => Some(args),
