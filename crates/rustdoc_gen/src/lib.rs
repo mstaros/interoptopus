@@ -1219,6 +1219,34 @@ pub fn bounded_label<'a: 'static>(_: Label<'a>) {}
 pub type LabelAlias<'a> = Label<'a>;
 pub fn permanent_label_alias(_: LabelAlias<'static>) {}
 
+pub fn named_into_label<'a, T>(input: T) -> Label<'a> where T: Into<Label<'a>> { input.into() }
+
+pub fn combine_into_labels<'a, 'b, N, E>(
+    first: impl Into<Label<'a>>, second: impl Into<Label<'b>>, prefix: N,
+) -> Vec<u8>
+where
+    N: TryInto<String, Error = E>,
+    std::convert::Infallible: From<E>,
+{
+    let Ok(prefix) = prefix.try_into().map_err(std::convert::Infallible::from);
+    let mut bytes = prefix.into_bytes();
+    for label in [first.into(), second.into()] {
+        bytes.extend_from_slice(label.text.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(label.data);
+    }
+    bytes
+}
+
+pub fn into_label_static(_: impl Into<Label<'static>>) {}
+pub fn into_label_alias_static(_: impl Into<LabelAlias<'static>>) {}
+pub fn into_label_outlives<'a: 'static>(_: impl Into<Label<'a>>) {}
+pub fn into_label_clone<'a>(_: impl Into<Label<'a>> + Clone) {}
+pub fn into_label_forall<T>(_: T) where for<'a> T: Into<Label<'a>> {}
+pub fn into_label_linked<'a, T, N>(_: T, _: N) where T: Into<Label<'a>>, N: TryInto<String, Error = T> {}
+pub fn into_label_linked_opaque<'a, T>(_: T, _: impl TryInto<String, Error = T>) where T: Into<Label<'a>> {}
+pub fn into_label_uninferred<'a, Unused>(_: impl Into<Label<'a>>) {}
+
 pub struct FileTimes {
     pub modified: Option<std::time::SystemTime>,
     pub samples: Vec<std::time::SystemTime>,
@@ -1487,6 +1515,16 @@ impl Repo {
         let typed_default = manifest.items.iter().find(|item| item.path == "demo::PathOptions::typed_default").expect("generic factory");
         assert_eq!(typed_default.status, Status::Unresolved, "the caller has to choose T");
 
+        for path in ["demo::named_into_label", "demo::combine_into_labels"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect("identity input");
+            assert_eq!(item.status, Status::Ready, "{path}: {:?}", item.reasons);
+        }
+        for suffix in ["static", "alias_static", "outlives", "clone", "forall", "linked", "linked_opaque", "uninferred"] {
+            let path = format!("demo::into_label_{suffix}");
+            let item = manifest.items.iter().find(|item| item.path == path).expect("constrained identity input");
+            assert_eq!(item.status, Status::Unresolved, "{path} cannot use the record by identity");
+        }
+
         for path in ["demo::permanent_label", "demo::bounded_label", "demo::permanent_label_alias"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("constrained borrowed record");
             assert_eq!(item.status, Status::Unresolved, "{path} requires storage beyond the call");
@@ -1560,7 +1598,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (109, 28),
+            (111, 36),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1665,7 +1703,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (109, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (111, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use rustdoc_types::{Crate, GenericBound, GenericParamDefKind, Id, Item, ItemEnum, ItemKind, Type, Visibility, WherePredicate};
+use rustdoc_types::{AssocItemConstraintKind, Crate, GenericArg, GenericArgs, GenericBound, GenericParamDefKind, Id, Item, ItemEnum, ItemKind, Path, Term, Type, Visibility, WherePredicate};
 
 use crate::render::Renderer;
 
@@ -46,6 +46,8 @@ pub struct Function {
     pub generics: BTreeMap<String, Vec<GenericBound>>,
     /// Lifetime requirements, compound bounds or higher-ranked predicates that `generics` cannot express.
     pub has_other_bounds: bool,
+    /// Generic inputs whose concrete type can be chosen independently of the other bounds.
+    pub independent_inputs: Vec<bool>,
     /// Declared const generic parameters and their types; the facade has no value for them.
     pub consts: Vec<(String, Type)>,
     /// Whether the item is deprecated.
@@ -194,6 +196,11 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
         Some(((first, ty), rest)) if first == "self" => (receiver(ty, renderer), rest),
         _ => (Receiver::None, function.sig.inputs.as_slice()),
     };
+    let generics = generic_bounds(function);
+    let bounded_lifetimes = matches!(function.sig.inputs.first(), Some((name, Type::BorrowedRef { lifetime: Some(lifetime), .. }))
+        if name == "self" && lifetime == "'static")
+        || function.generics.params.iter().any(|p| matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if !outlives.is_empty()));
+    let independent_inputs = if bounded_lifetimes { vec![false; params.len()] } else { independent_inputs(function, params, &generics) };
     Some(Function {
         path: format!("{prefix}::{name}"),
         name,
@@ -202,15 +209,78 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
         receiver,
         params: params.to_vec(),
         output: function.sig.output.clone(),
-        generics: generic_bounds(function),
-        has_other_bounds: matches!(function.sig.inputs.first(), Some((name, Type::BorrowedRef { lifetime: Some(lifetime), .. }))
-            if name == "self" && lifetime == "'static") || function.generics.where_predicates.iter().any(|predicate| {
+        generics,
+        has_other_bounds: bounded_lifetimes || function.generics.where_predicates.iter().any(|predicate| {
             !matches!(predicate, WherePredicate::BoundPredicate { type_: Type::Generic(_), generic_params, .. } if generic_params.is_empty())
-        }) || function.generics.params.iter().any(|p| matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if !outlives.is_empty())),
+        }),
+        independent_inputs,
         consts: const_generics(function),
         deprecated: item.deprecation.is_some(),
         header: function.header.clone(),
     })
+}
+
+/// For each input, whether its type can be chosen independently of the other generic bounds.
+/// A type parameter must be inferred from an argument or from one of its associated type equalities.
+fn independent_inputs(function: &rustdoc_types::Function, params: &[(String, Type)], generics: &BTreeMap<String, Vec<GenericBound>>) -> Vec<bool> {
+    let direct: HashSet<&String> = params.iter().filter_map(|(_, ty)| if let Type::Generic(name) = ty { Some(name) } else { None }).collect();
+    let mut inferred = direct.clone();
+    for bounds in direct.iter().filter_map(|name| generics.get(*name)) {
+        for bound in bounds {
+            if let GenericBound::TraitBound { trait_, .. } = bound
+                && let Some(GenericArgs::AngleBracketed { constraints, .. }) = trait_.args.as_deref() {
+                inferred.extend(constraints.iter().filter_map(|c| match &c.binding {
+                    AssocItemConstraintKind::Equality(Term::Type(Type::Generic(name))) if c.args.is_none() => Some(name),
+                    _ => None,
+                }));
+            }
+        }
+    }
+    if !generics.keys().all(|name| inferred.contains(name)) {
+        return vec![false; params.len()];
+    }
+    params.iter().map(|(_, ty)| {
+        let subject = match ty {
+            Type::ImplTrait(_) => None,
+            Type::Generic(name) => Some(name.as_str()),
+            _ => return false,
+        };
+        let independent = |bounds: &[GenericBound]| bounds.iter().all(|bound| matches!(bound,
+            GenericBound::TraitBound { trait_, generic_params, .. } if generic_params.is_empty() && independent_path(trait_, subject)));
+        // A named argument's own bounds are checked together by the classifier.
+        let inline = generics.iter().all(|(name, bounds)| Some(name.as_str()) == subject || independent(bounds));
+        let predicates = function.generics.where_predicates.iter().all(|predicate| match predicate {
+            WherePredicate::BoundPredicate { type_, bounds, generic_params } if generic_params.is_empty() =>
+                matches!(type_, Type::Generic(name) if Some(name.as_str()) == subject) || (independent_type(type_, subject) && independent(bounds)),
+            _ => false,
+        });
+        // An anonymous parameter may also use this named type as an associated type equality.
+        let anonymous = subject.is_none() || params.iter().all(|(_, ty)| !matches!(ty, Type::ImplTrait(bounds) if !independent(bounds)));
+        inline && predicates && anonymous
+    }).collect()
+}
+
+/// A type-only obligation cannot tie an anonymous argument's borrows to the caller.
+/// For a named argument, also reject references to that very type parameter.
+fn independent_type(ty: &Type, subject: Option<&str>) -> bool {
+    match ty {
+        Type::Primitive(_) => true,
+        Type::Generic(name) => Some(name.as_str()) != subject,
+        Type::ResolvedPath(path) => independent_path(path, subject),
+        _ => false,
+    }
+}
+
+fn independent_path(path: &Path, subject: Option<&str>) -> bool {
+    match path.args.as_deref() {
+        None => true,
+        Some(GenericArgs::AngleBracketed { args, constraints }) => {
+            args.iter().all(|arg| matches!(arg, GenericArg::Type(ty) if independent_type(ty, subject)))
+                && constraints.iter().all(|c| c.args.is_none()
+                    && matches!(&c.binding, AssocItemConstraintKind::Equality(Term::Type(ty)) if independent_type(ty, subject)))
+        }
+        _ => false,
+    }
 }
 
 fn receiver(ty: &Type, renderer: &Renderer) -> Receiver {

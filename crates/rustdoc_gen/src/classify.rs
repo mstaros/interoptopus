@@ -867,7 +867,7 @@ impl<'a> Classifier<'a> {
         Verdict { class, reasons }
     }
 
-    /// Resolves aliases, option arguments and methods whose owner crosses as a value.
+    /// Resolves aliases, arguments using identity conversion and methods whose owner crosses as a value.
     #[must_use]
     pub fn transparent(&self, function: &Function) -> Function {
         let mut function = function.clone();
@@ -885,18 +885,19 @@ impl<'a> Classifier<'a> {
                 }
                 let receiver = Type::BorrowedRef { lifetime: None, is_mutable: false, type_: Box::new(owner) };
                 function.params.insert(0, (name, receiver));
+                function.independent_inputs.insert(0, false);
                 function.receiver = Receiver::None;
             } else {
                 function.output = Some(owner);
             }
         }
-        for (_, ty) in &mut function.params {
+        for (index, (_, ty)) in function.params.iter_mut().enumerate() {
             let bounds = match &*ty {
-                Type::ImplTrait(bounds) if !function.has_other_bounds => bounds.as_slice(),
-                Type::Generic(name) if !function.has_other_bounds => function.generics.get(name).map_or(&[][..], Vec::as_slice),
+                Type::ImplTrait(bounds) => bounds.as_slice(),
+                Type::Generic(name) => function.generics.get(name).map_or(&[][..], Vec::as_slice),
                 _ => &[],
             };
-            if let Some(target) = self.optional_input_target(bounds) {
+            if let Some(target) = self.identity_input_target(bounds, !function.has_other_bounds, function.independent_inputs.get(index) == Some(&true)) {
                 *ty = target;
             } else {
                 let resolved = self.implementations.resolve_mapped(ty, self.renderer, &self.types);
@@ -928,9 +929,8 @@ impl<'a> Classifier<'a> {
             .then_some(owner)
     }
 
-    /// An `Option<T>` satisfies `Into<Option<T>>` by identity. Leave additional bounds to
-    /// the generic classifier, which must prove that its chosen argument satisfies them all.
-    fn optional_input_target(&self, bounds: &[GenericBound]) -> Option<Type> {
+    /// An option or a reconstructible record satisfies a sole `Into<T>` bound as `T` itself.
+    fn identity_input_target(&self, bounds: &[GenericBound], allow_option: bool, independent: bool) -> Option<Type> {
         let [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }] = bounds else { return None };
         if !generic_params.is_empty() || self.renderer.path(trait_) != INTO {
             return None;
@@ -940,6 +940,10 @@ impl<'a> Classifier<'a> {
         let target = self.implementations.resolve_mapped(argument, self.renderer, &self.types);
         let Type::ResolvedPath(path) = &target else { return None };
         if self.renderer.path(path) != "core::option::Option" {
+            return (independent && &target == *argument
+                && self.borrowed_record(&target).is_some_and(|(_, def)| self.can_borrow_record(def))).then_some(target);
+        }
+        if !allow_option {
             return None;
         }
         // FFI borrows live for this call. Alias expansion substitutes types but cannot
@@ -1159,8 +1163,9 @@ impl<'a> Classifier<'a> {
         }
         let consts = function.consts.iter().map(|(name, _)| Reason::new(Category::Generic, format!("const generic parameter `{name}`")));
         let receiver = self.receiver(function).err().or_else(|| self.builder(function));
-        let parameters =
-            function.params.iter().filter_map(|(name, ty)| self.input(ty, function).err().map(|reason| reason.in_parameter(name)));
+        let parameters = function.params.iter().enumerate().filter_map(|(index, (name, ty))| {
+            self.input(ty, function, function.independent_inputs.get(index) == Some(&true)).err().map(|reason| reason.in_parameter(name))
+        });
         let result = function.output.as_ref().and_then(|output| self.value(output, function, Position::Output).err());
         consts.chain(receiver).chain(parameters).chain(result).collect()
     }
@@ -1225,7 +1230,7 @@ impl<'a> Classifier<'a> {
         }
     }
 
-    fn input(&self, ty: &Type, function: &Function) -> Result<(), Reason> {
+    fn input(&self, ty: &Type, function: &Function, independent: bool) -> Result<(), Reason> {
         if let Some((path, def)) = self.borrowed_record(ty) && self.can_borrow_record(def) {
             let canonical = self.renderer.path(path);
             let fresh_lifetime = |name: &str| name == "'_" || (name != "'static"
@@ -1235,7 +1240,7 @@ impl<'a> Classifier<'a> {
                 Some(GenericArgs::AngleBracketed { args, .. }) => args.iter().all(|arg| matches!(arg, GenericArg::Lifetime(name) if fresh_lifetime(name))),
                 _ => false,
             };
-            if !call_scoped || function.has_other_bounds {
+            if !call_scoped || (function.has_other_bounds && !independent) {
                 return Err(Reason::new(Category::Borrowed, format!("{canonical}: cannot prove the input lifetime is local to the call")).about(Some(&canonical)));
             }
             // Borrowing uses the same record layout and field conversions as its output mirror.
@@ -1460,7 +1465,7 @@ impl<'a> Classifier<'a> {
     /// Whether some bound can be satisfied from a mapped value, or the bounds take an iterable
     /// of convertible items, which crosses as a slice.
     fn convertible(&self, bounds: &[GenericBound], label: &str, function: &Function) -> Result<(), Reason> {
-        if self.conversion(bounds).is_some() || self.iterable_item(bounds).is_some_and(|item| self.input(item, function).is_ok()) {
+        if self.conversion(bounds).is_some() || self.iterable_item(bounds).is_some_and(|item| self.input(item, function, false).is_ok()) {
             return Ok(());
         }
         let rendered = self.renderer.bounds(bounds);
@@ -1827,6 +1832,7 @@ mod tests {
             output,
             generics: BTreeMap::new(),
             has_other_bounds: false,
+            independent_inputs: Vec::new(),
             consts: Vec::new(),
             deprecated: false,
             header: crate::surface::TEST_HEADER,

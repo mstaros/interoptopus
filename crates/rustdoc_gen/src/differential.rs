@@ -48,6 +48,10 @@ fn main() {
         println!("some_label={}|{}", optional.text, csv(optional.data.iter().copied()));
     }
     println!("absent_label={}", demo::optional_label(None).is_none());
+    let first = demo::Label { text: "naïve", data: &[0, 255] };
+    let second = demo::named_into_label(demo::Label { text: "", data: &[128, 0] });
+    println!("named_label={}|{}", second.text, csv(second.data.iter().copied()));
+    println!("into_labels={}", csv(demo::combine_into_labels(first, second, "prefix")));
     for nanos in [-1_000_000_000_i64, -250_000_000, -100, 0, 100, 2_123_456_700] {
         let time = demo::time_from_nanos(nanos);
         let record = demo::file_times(demo::FileTimes { modified: Some(time), samples: vec![time] });
@@ -171,6 +175,14 @@ static class Program
         }
         using (var absent = Interop.demo_optional_label(OptionLabel.None).AsOk())
             Console.WriteLine("absent_label=" + (absent.IsNone ? "true" : "false"));
+        using (var firstLabel = new Label { text = "naïve".Utf8(), data = VecByte.From(new byte[] { 0, 255 }.AsSpan()) })
+        using (var otherLabel = new Label { text = "".Utf8(), data = VecByte.From(new byte[] { 128, 0 }.AsSpan()) })
+        using (var namedLabel = Interop.demo_named_into_label(otherLabel).AsOk())
+        {
+            Console.WriteLine($"named_label={namedLabel.text.String}|{Csv(namedLabel.data.ToArray())}");
+            using var combined = Interop.demo_combine_into_labels(firstLabel, namedLabel, "prefix".Utf8()).AsOk();
+            Console.WriteLine("into_labels=" + Csv(combined.ToArray()));
+        }
         foreach (long nanos in new long[] { -1_000_000_000, -250_000_000, -100, 0, 100, 2_123_456_700 })
         {
             var time = Interop.demo_time_from_nanos(nanos).AsOk();

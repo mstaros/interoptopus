@@ -437,6 +437,7 @@ mod tests {
             output: Some(Type::Primitive("bool".to_owned())),
             generics: BTreeMap::new(),
             has_other_bounds: false,
+            independent_inputs: Vec::new(),
             consts: Vec::new(),
             deprecated: false,
             header: crate::surface::TEST_HEADER,

@@ -288,6 +288,7 @@ mod tests {
             output,
             generics: BTreeMap::new(),
             has_other_bounds: false,
+            independent_inputs: Vec::new(),
             consts: Vec::new(),
             deprecated: false,
             header: crate::surface::TEST_HEADER,
