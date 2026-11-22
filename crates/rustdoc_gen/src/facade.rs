@@ -425,8 +425,9 @@ pub fn verdict(function: &Function, context: &Context<'_>) -> Verdict {
     lowered(function, context, context.classifier.classify(function))
 }
 
+/// The success and error cases a native service factory can return.
 #[derive(Clone, Copy)]
-pub(crate) struct FactoryResult {
+pub struct FactoryResult {
     fallible: bool,
     optional: bool,
 }
@@ -444,7 +445,7 @@ impl FactoryResult {
 
 /// An owned value or `Self`, optionally inside one `Option` and one outer `Result`.
 #[must_use]
-pub(crate) fn owned_target(output: &Type, owner: Option<&str>, renderer: &Renderer) -> Option<(String, FactoryResult)> {
+pub fn owned_target(output: &Type, owner: Option<&str>, renderer: &Renderer) -> Option<(String, FactoryResult)> {
     let (value, fallible) = match output {
         Type::ResolvedPath(path) if renderer.path(path) == "core::result::Result" => {
             let args = type_args(path);
