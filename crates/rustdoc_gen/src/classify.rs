@@ -873,8 +873,8 @@ impl<'a> Classifier<'a> {
         let mut function = function.clone();
         if let Some(owner) = self.mirror_owner(&function) {
             let owner = Type::ResolvedPath(Path { path: owner.to_owned(), id: UNKNOWN_ID, args: None });
-            if function.receiver == Receiver::Shared {
-                // Type::method(&value, ...) uses the same conversions as an ordinary borrowed input.
+            if function.receiver != Receiver::None {
+                // Type::method(value, ...) uses the same conversions as an ordinary input.
                 let bindings = BTreeMap::from([("Self".to_owned(), owner.clone())]);
                 for ty in function.params.iter_mut().map(|(_, ty)| ty).chain(&mut function.output) {
                     *ty = substitute(ty, &bindings);
@@ -883,7 +883,11 @@ impl<'a> Classifier<'a> {
                 while function.params.iter().any(|(param, _)| *param == name) {
                     name.push('_');
                 }
-                let receiver = Type::BorrowedRef { lifetime: None, is_mutable: false, type_: Box::new(owner) };
+                let receiver = if function.receiver == Receiver::Shared {
+                    Type::BorrowedRef { lifetime: None, is_mutable: false, type_: Box::new(owner) }
+                } else {
+                    owner
+                };
                 function.params.insert(0, (name, receiver));
                 function.independent_inputs.insert(0, false);
                 function.receiver = Receiver::None;
@@ -911,16 +915,20 @@ impl<'a> Classifier<'a> {
         function
     }
 
-    /// The value type of a shared receiver or a record factory returning bare `Self`.
+    /// The mirror type for a value method or a record factory returning bare `Self`.
     pub(crate) fn mirror_owner<'f>(&self, function: &'f Function) -> Option<&'f str> {
         let owner = function.owner.as_deref()?;
         if self.owner_mapping(function).is_some() || function.has_other_bounds {
             return None;
         }
         let record = self.implementations.struct_def(owner).is_some();
+        let enumeration = self.implementations.enum_def(owner);
         match function.receiver {
             Receiver::None if record && matches!(&function.output, Some(Type::Generic(name)) if name == "Self") => {}
-            Receiver::Shared if record || self.implementations.enum_def(owner).is_some() => {}
+            Receiver::Shared if record || enumeration.is_some() => {}
+            Receiver::Value if enumeration.is_some_and(|def| {
+                !def.generic && !def.open && def.variants.iter().all(|variant| variant.constructible && variant.fields.is_empty())
+            }) && self.implementations.implements_exactly(owner, "core::marker::Copy") => {}
             _ => return None,
         }
         // The call's input types must determine every declared type parameter.
@@ -1891,6 +1899,28 @@ mod tests {
         assert_eq!(parameter.class, Class::Automatic);
         assert_eq!(implementations.mirror("demo::Mode"), Some("Mode"));
         assert_eq!(implementations.nameable("demo::Mode").as_deref(), Some("demo::Mode"));
+    }
+
+    #[test]
+    fn consuming_mirror_methods_require_a_closed_fieldless_copy_enum() {
+        let renderer = renderer();
+        let owner = "demo::Mode";
+        let overrides = BTreeMap::new();
+        let function = Function {
+            path: "demo::Mode::method".to_owned(), owner: Some(owner.to_owned()), owner_public: Some(owner.to_owned()),
+            ..method(Receiver::Value, Vec::new(), Some(Type::Generic("Self".to_owned())))
+        };
+        let classify = |def: EnumDef, copy_type: &str| {
+            let facts = Implementations::from_pairs([("core::marker::Copy", copy_type)]).with_root("demo").with_enum(owner, def);
+            Classifier::new(&renderer, &overrides, &[], &facts).classify(&function).class
+        };
+        let closed = enum_def(owner, vec![unit("Read"), unit("Write")]);
+        assert_eq!(classify(closed.clone(), owner), Class::Automatic);
+        assert_eq!(classify(closed.clone(), "&demo::Mode"), Class::Decision);
+        assert_eq!(classify(EnumDef { open: true, ..closed.clone() }, owner), Class::Decision);
+        assert_eq!(classify(EnumDef { generic: true, ..closed }, owner), Class::Decision);
+        let data = VariantDef { fields: VariantFields::Tuple(vec![Type::Primitive("u8".into())]), ..unit("Value") };
+        assert_eq!(classify(enum_def(owner, vec![data]), owner), Class::Decision);
     }
 
     #[test]

@@ -44,6 +44,9 @@ fn main() {
     }
     for mode in [demo::mode::Mode::Read, demo::mode::Mode::Write, demo::mode::Mode::Admin()] {
         println!("mode_label={}", mode.label());
+        for value in [None, Some(false), Some(true)] {
+            println!("mode_enabled={}", mode.enabled(value));
+        }
     }
     for label in [demo::Label { text: "", data: &[] }, demo::Label { text: "café", data: &[0, 0xff, 0x80] }] {
         let direct = demo::echo_label(label);
@@ -178,6 +181,11 @@ static class Program
             var value = mode;
             using var label = Interop.demo_mode_mode_label(ref value).AsOk();
             Console.WriteLine("mode_label=" + label.String);
+            foreach (var option in new[] { OptionBool.None, OptionBool.Some(false), OptionBool.Some(true) })
+            {
+                bool enabled = Interop.demo_mode_mode_enabled(mode, option).AsOk();
+                Console.WriteLine("mode_enabled=" + (enabled ? "true" : "false"));
+            }
         }
 
         foreach (var (text, data) in new[] { ("", Array.Empty<byte>()), ("café", new byte[] { 0, 0xff, 0x80 }) })

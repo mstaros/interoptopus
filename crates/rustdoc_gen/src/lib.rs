@@ -864,6 +864,7 @@ mod inner {
 pub use inner::Repo;
 
 pub mod mode {
+    #[derive(Clone, Copy)]
     #[repr(u8)]
     pub enum Mode {
         Read,
@@ -1090,6 +1091,10 @@ impl PathOptions {
 }
 
 impl mode::Mode {
+    pub fn enabled(self, override_: Option<bool>) -> bool {
+        match self { Self::Read => true, Self::Write => false, Self::Admin() => override_.unwrap_or(true) }
+    }
+
     pub fn label(&self) -> &'static str {
         match self { Self::Read => "read", Self::Write => "write", Self::Admin() => "admin" }
     }
@@ -1553,6 +1558,9 @@ impl Repo {
             assert_eq!(item.status, Status::Ready, "{path}: {:?}", item.reasons);
             assert!(item.signature.contains("(&self"), "the manifest keeps the declared receiver");
         }
+        let enabled = manifest.items.iter().find(|item| item.path == "demo::mode::Mode::enabled").expect("by-value enum method");
+        assert_eq!(enabled.status, Status::Ready, "{:?}", enabled.reasons);
+        assert!(enabled.signature.contains("(self,"));
         for path in ["demo::OpaqueSmallValue::total", "demo::PathOptions::permanent", "demo::PathOptions::permanent_name"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("ineligible value method");
             assert_eq!(item.status, Status::Unresolved, "{path} cannot be called on reconstructed inputs");
@@ -1616,7 +1624,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (115, 37),
+            (116, 37),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1721,7 +1729,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (115, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (116, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };

@@ -776,9 +776,10 @@ impl Emitter<'_> {
         // A receiverless function on a keyed type needs no key for its owner.
         let keyed_owner = self.keyed_owner(function).filter(|_| function.receiver != Receiver::None);
         let mirror_member = self.context.classifier.mirror_owner(declared).is_some();
-        let mirror_receiver = mirror_member && declared.receiver == Receiver::Shared;
+        let mirror_receiver = mirror_member && declared.receiver != Receiver::None;
         let rank = match (owner, &keyed_owner) {
-            // Existing symbols, including record factories, keep precedence over newly flattened value methods.
+            // New by-value methods rank after existing shared methods and record factories.
+            _ if mirror_receiver && declared.receiver == Receiver::Value => 6,
             _ if mirror_receiver => 5,
             _ if mirror_member => 4,
             (_, Some(_)) => 3,
