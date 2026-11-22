@@ -752,9 +752,8 @@ mod inner {
             Ok(self)
         }
 
-        pub fn find(&self, id: u32) -> Option<crate::Item> {
-            let _ = id;
-            None
+        pub fn find(&self, id: u32) -> Option<crate::Item<'_>> {
+            (id != 0).then_some(crate::Item { id, _repo: self })
         }
 
         pub fn mode(&self) -> crate::mode::Mode {
@@ -967,11 +966,14 @@ mod util {
 
 pub use util::version;
 
-pub struct Item;
+pub struct Item<'a> {
+    id: u32,
+    _repo: &'a Repo,
+}
 
-impl Item {
+impl Item<'_> {
     pub fn id(&self) -> u32 {
-        0
+        self.id
     }
 }
 
@@ -1052,7 +1054,19 @@ pub struct PathOptions {
     pub index_output: Option<std::path::PathBuf>,
 }
 
+pub fn sum_items(repo: &Item<'_>, holder_repo: Item<'_>) -> u64 {
+    u64::from(repo.id()) + u64::from(holder_repo.id())
+}
+
+pub fn permanent_item(item: Item<'static>) -> u32 { item.id() }
+pub fn bounded_item<'a: 'static>(item: Item<'a>) -> u32 { item.id() }
+pub fn typed_item<T: Default>(item: Item<'_>) -> u32 { item.id() }
+
 impl PathOptions {
+    pub fn from_item(item: Item<'_>) -> Self {
+        Self { base_path: item.id().to_string().into(), index_output: None }
+    }
+
     pub fn temporary() -> Self {
         Self { base_path: "temp".into(), index_output: None }
     }
@@ -1501,19 +1515,23 @@ impl Repo {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::builder::Options": "owned", "demo::produced::Settings": "owned", "demo::sharing::Token": "shared"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned", "demo::produced::Settings": "owned", "demo::sharing::Token": "shared"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
-        for path in ["demo::PathOptions::temporary", "demo::PathOptions::indexed"] {
+        for path in ["demo::PathOptions::temporary", "demo::PathOptions::indexed", "demo::PathOptions::from_item"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("record factory");
             assert_eq!(item.status, Status::Ready, "{path}: {:?}", item.reasons);
             assert!(item.signature.ends_with(" -> Self"), "the manifest preserves the Rust signature");
         }
         let typed_default = manifest.items.iter().find(|item| item.path == "demo::PathOptions::typed_default").expect("generic factory");
         assert_eq!(typed_default.status, Status::Unresolved, "the caller has to choose T");
+        for path in ["demo::permanent_item", "demo::bounded_item", "demo::typed_item"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect("constrained keyed input");
+            assert_eq!(item.status, Status::Unresolved, "{path} requires more than a reconstructed key");
+        }
 
         for path in ["demo::named_into_label", "demo::combine_into_labels"] {
             let item = manifest.items.iter().find(|item| item.path == path).expect("identity input");
@@ -1598,7 +1616,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (111, 36),
+            (115, 37),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1703,7 +1721,7 @@ impl Repo {
         manifest.write(&manifest_path).expect("the manifest can be written");
         assert!(analyze(&analysis).expect("the decisions are analyzed again").summary.ready, "exclude and manual need no generated code");
         let decided = generate(&complete).expect("a ready manifest generates without partial");
-        assert_eq!((decided.emitted, decided.pending, decided.written), (111, 0, false), "the decided items stay out of the facade");
+        assert_eq!((decided.emitted, decided.pending, decided.written), (115, 0, false), "the decided items stay out of the facade");
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let gone = Decision { path: "demo::gone".to_owned(), signature_hash: "0000000000000000".to_owned(), kind: DecisionKind::Exclude, details: BTreeMap::new() };

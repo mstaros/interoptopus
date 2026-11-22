@@ -2,8 +2,9 @@
 //!
 //! Types mapped to `handle` become one interoptopus service, named after the shortest of
 //! them. Functions that return the handle become its constructors (a `&self` method that does
-//! becomes a constructor taking the service by reference), `&self` methods become its methods, and everything else
-//! becomes a free function named after its module path. When two members take one name and both
+//! becomes a constructor taking the service by reference). Shared methods and functions that need
+//! the service to rebuild an input become its methods. Other functions keep their module-qualified
+//! free-function names. When two members take one name and both
 //! are the service's, wrapping functions of that name at different ranks (the same method of two
 //! handle types, or a free function and a handle constructor of its name), one is the other's
 //! duplicate: a free function wins over a method of the service's own type, which wins over the
@@ -22,9 +23,9 @@
 //! that return the handle become constructors named the same way, taking the service by
 //! reference before the key, and a `&mut self` member decided `rebuilt` runs on a mutable
 //! rebuilt value, whose changes end with the call; a by-value member decided `rebuilt` that
-//! returns the type returns the key of the value it returns. Free functions and constructors taking a
-//! keyed handle are dropped,
-//! since they have no handle to rebuild from. A keyless type (a keyed entry without `key`) is
+//! returns the type returns the key of the value it returns. A receiverless function taking a keyed
+//! input gets its module-qualified name on the service. Constructors taking keyed inputs still
+//! require a decision. A keyless type (a keyed entry without `key`) is
 //! rebuilt from the handle alone: its members become service methods named `{type}_{method}`
 //! without a key, and parameters and results of the type are not generated, since there is no
 //! key to cross.
@@ -97,7 +98,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use rustdoc_types::{GenericBound, Path, Type};
+use rustdoc_types::{GenericArg, GenericArgs, GenericBound, Path, Type};
 
 use crate::classify::{
     AS_REF_BYTES, Carrier, Class, Classifier, Conversion, DISPLAY, EnumDef, FROM_BYTE_VEC, FROM_BYTES, FROM_STR, HANDLE_PLACEHOLDER, KEY_PLACEHOLDER,
@@ -627,7 +628,7 @@ impl Emitter<'_> {
             if is_keyed(&input.conv) { return Err("a consumed service cannot reconstruct keyed arguments".to_owned()); }
             if matches!(&input.conv, Conv::OwnedMove) { consuming.push(name.clone()); }
             declarations.push(format!("{name}: {}", input.ffi));
-            arguments.push(argument(&name, &input.conv, owner_name, &mut setup));
+            arguments.push(argument(&name, &input.conv, owner_name, "", &mut setup));
         }
         let call = format!("{owner_name}.inner.take().expect(\"owned Rust object already consumed\").{}({})", raw(&function.name), arguments.join(", "));
         let value = if fallible { format!("{call}.map_err(runtime::error)?") } else { call };
@@ -658,7 +659,7 @@ impl Emitter<'_> {
             }
             if matches!(&input.conv, Conv::OwnedMove) { consuming.push(param.clone()); }
             declarations.push(format!("{param}: {}", input.ffi));
-            arguments.push(argument(&param, &input.conv, source_name, &mut setup));
+            arguments.push(argument(&param, &input.conv, source_name, "", &mut setup));
         }
         let accessor = snake(last_segment(owner));
         let call = format!("{source_name}.inner.{accessor}().{}({})", raw(&function.name), arguments.join(", "));
@@ -716,7 +717,7 @@ impl Emitter<'_> {
                 consuming.push(name.clone());
             }
             declarations.push(format!("{name}: {}", input.ffi));
-            arguments.push(argument(&name, &input.conv, "self", &mut setup));
+            arguments.push(argument(&name, &input.conv, "self", "", &mut setup));
         }
         let method = raw(&function.name);
         let call = format!("{}({})", method, arguments.join(", "));
@@ -772,7 +773,7 @@ impl Emitter<'_> {
         {
             return self.owned_factory_from_handle(function, owner, name, rust_type, fallible);
         }
-        // Associated functions of a keyed type have no key to rebuild from; they are free functions.
+        // A receiverless function on a keyed type needs no key for its owner.
         let keyed_owner = self.keyed_owner(function).filter(|_| function.receiver != Receiver::None);
         let mirror_member = self.context.classifier.mirror_owner(declared).is_some();
         let mirror_receiver = mirror_member && declared.receiver == Receiver::Shared;
@@ -807,13 +808,21 @@ impl Emitter<'_> {
         // Keyed values are rebuilt from the handle the service holds: `self` in methods, the
         // `&Self` parameter in constructors.
         let service = if constructor.is_some() { handle_parameter.as_str() } else { "self" };
+        // Keep local handle bindings distinct from the public parameters, even across several keys.
+        let mut holder_prefix = String::new();
+        while self.context.classifier.handles().any(|handle| {
+            let binding = format!("{holder_prefix}{}", snake(last_segment(handle)));
+            function.params.iter().enumerate().any(|(i, (name, _))| parameter_name(name, i) == binding)
+        }) {
+            holder_prefix.push_str("holder_");
+        }
         let mut declarations = Vec::new();
         let mut consuming = Vec::new();
         let mut setup = Vec::new();
         let mut arguments = Vec::new();
         let mut takes_keyed = false;
-        for (index, (name, ty)) in function.params.iter().enumerate() {
-            let name = parameter_name(name, index);
+        for (index, (param, ty)) in function.params.iter().enumerate() {
+            let name = parameter_name(param, index);
             let input = self.input(function, ty).map_err(|why| format!("parameter `{name}`: {why}"))?;
             if mirror_receiver && let Conv::Mirror { function: rebuild, borrowed: true, fallible } = &input.conv {
                 // Keep the receiver and any other shared mirror inputs usable by the caller after this call.
@@ -822,15 +831,27 @@ impl Emitter<'_> {
                 arguments.push(format!("&{name}"));
                 continue;
             }
-            takes_keyed |= is_keyed(&input.conv);
+            if is_keyed(&input.conv) {
+                takes_keyed = true;
+                if !method {
+                    // Alias expansion can erase a lifetime specialization from the declared input.
+                    let original = declared.params.iter().find(|(name, _)| name == param).map(|(_, ty)| ty);
+                    if original != Some(ty) || !call_scoped_key(ty, &input.conv) {
+                        return Err(format!("parameter `{name}`: cannot prove the keyed value can be rebuilt for this call"));
+                    }
+                }
+            }
             if matches!(&input.conv, Conv::OwnedMove) {
                 consuming.push(name.clone());
             }
             declarations.push(format!("{name}: {}", input.ffi));
-            arguments.push(argument(&name, &input.conv, service, &mut setup));
+            arguments.push(argument(&name, &input.conv, service, &holder_prefix, &mut setup));
         }
-        if takes_keyed && (!method || constructor.is_some()) {
-            return Ok(Planned::Dropped("takes a keyed handle, which needs the handle to rebuild from".to_owned()));
+        if takes_keyed && (constructor.is_some() || owned_constructor.is_some()) {
+            return Ok(Planned::Dropped("takes a keyed handle and constructs a service".to_owned()));
+        }
+        if takes_keyed && !method && (declared.has_other_bounds || (!declared.generics.is_empty() && !declared.independent_inputs.contains(&true))) {
+            return Err("cannot infer the function's generic or lifetime requirements from its inputs".to_owned());
         }
         if takes_keyed && persistent {
             return Err("takes a keyed handle, rebuilt from the handle `&mut self` changes".to_owned());
@@ -851,7 +872,7 @@ impl Emitter<'_> {
             }
             let mutable = function.receiver == Receiver::Exclusive;
             let conv = Conv::Keyed { keyed: Box::new(keyed.clone()), key, accessor: snake(last_segment(&keyed.handle)), borrowed: false, mutable };
-            let receiver = argument(&parameter, &conv, service, &mut setup);
+            let receiver = argument(&parameter, &conv, service, &holder_prefix, &mut setup);
             format!("{receiver}.{}({})", function.name, arguments.join(", "))
         } else {
             match (method, &accessor) {
@@ -861,8 +882,9 @@ impl Emitter<'_> {
                 format!("{handle_parameter}.inner.{accessor}().{}({})", function.name, arguments.join(", "))
             }
             (true, Some(accessor)) => {
-                let holder = format!("let {accessor} = &self.inner.{accessor}();");
-                let receiver = if setup.contains(&holder) { accessor.clone() } else { format!("self.inner.{accessor}()") };
+                let binding = format!("{holder_prefix}{accessor}");
+                let holder = format!("let {binding} = &self.inner.{accessor}();");
+                let receiver = if setup.contains(&holder) { binding } else { format!("self.inner.{accessor}()") };
                 format!("{receiver}.{}({})", function.name, arguments.join(", "))
             }
             (true, None) => return Err("a method of a type that is not a handle".to_owned()),
@@ -886,7 +908,7 @@ impl Emitter<'_> {
             if persistent {
                 let accessor = accessor.as_deref().unwrap_or_default();
                 (Place::Service, name, "&mut self", returns, format!("self.inner.update(|{accessor}| Ok({value}))?"))
-            } else if method {
+            } else if method || takes_keyed {
                 (Place::Service, name, "&self", returns, value)
             } else {
                 (Place::Free, name, "", returns, value)
@@ -898,6 +920,8 @@ impl Emitter<'_> {
         }
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value);
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
+        // A newly service-bound function yields its name to any pre-existing service member.
+        let rank = if takes_keyed && !method { 6 } else { rank };
         Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle: false, name, rank, path: function.path.clone(), source, mirrors, requirements, tuples })))
     }
 
@@ -2103,7 +2127,7 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
 /// The Rust argument built from the FFI parameter `name`, adding any statements it needs first;
 /// keyed values are rebuilt from the handle `service` holds (`self`, or a constructor's `&Self`
 /// parameter).
-fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> String {
+fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: &mut Vec<String>) -> String {
     match conv {
         Conv::Same => name.to_owned(),
         Conv::Ref => format!("&{name}"),
@@ -2124,13 +2148,14 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
         Conv::OwnedBorrow => format!("{name}.inner.as_ref().expect(\"owned Rust object already consumed\")"),
         Conv::OwnedMove => format!("{name}.inner.take().expect(\"owned Rust object already consumed\")"),
         Conv::Keyed { keyed, key, accessor, borrowed, mutable } => {
-            let key = key.as_ref().map(|key| argument(name, key, service, setup));
+            let key = key.as_ref().map(|key| argument(name, key, service, holder_prefix, setup));
             // A reference to the holder's temporary, kept alive for the body; `{handle}` names it.
-            let holder = format!("let {accessor} = &{service}.inner.{accessor}();");
+            let binding = format!("{holder_prefix}{accessor}");
+            let holder = format!("let {binding} = &{service}.inner.{accessor}();");
             if !setup.contains(&holder) {
                 setup.push(holder);
             }
-            let mut rebuilt = keyed.rebuild.replace(HANDLE_PLACEHOLDER, accessor);
+            let mut rebuilt = keyed.rebuild.replace(HANDLE_PLACEHOLDER, &binding);
             if let Some(key) = key {
                 rebuilt = rebuilt.replace(KEY_PLACEHOLDER, &key);
             }
@@ -2138,8 +2163,8 @@ fn argument(name: &str, conv: &Conv, service: &str, setup: &mut Vec<String>) -> 
             setup.push(format!("let {}{name} = {rebuilt}{fallible};", if *mutable { "mut " } else { "" }));
             if *borrowed { format!("&{name}") } else { name.to_owned() }
         }
-        Conv::Boxed(inner) => format!("Box::new({})", argument(name, inner, service, setup)),
-        Conv::Cow(inner) => format!("std::borrow::Cow::Borrowed({})", argument(name, inner, service, setup)),
+        Conv::Boxed(inner) => format!("Box::new({})", argument(name, inner, service, holder_prefix, setup)),
+        Conv::Cow(inner) => format!("std::borrow::Cow::Borrowed({})", argument(name, inner, service, holder_prefix, setup)),
         Conv::Mirror { function, borrowed, fallible } => format!("{}{function}(&{name}){}", if *borrowed { "&" } else { "" }, if *fallible { "?" } else { "" }),
         Conv::Slice { element, borrowed } => {
             let Some((adapter, fallible)) = element_adapter(element) else { unreachable!("only convertible elements pass lowering") };
@@ -2233,6 +2258,21 @@ fn is_keyed(conv: &Conv) -> bool {
         Conv::Boxed(inner) | Conv::Cow(inner) | Conv::Option(inner) => is_keyed(inner),
         _ => false,
     }
+}
+
+/// Whether the keyed value (possibly inside a known wrapper) can borrow its handle for one call.
+fn call_scoped_key(ty: &Type, conv: &Conv) -> bool {
+    if let Type::BorrowedRef { lifetime, type_, .. } = ty {
+        return lifetime.as_deref() != Some("'static") && call_scoped_key(type_, conv);
+    }
+    let Type::ResolvedPath(path) = ty else { return false };
+    let Some(args) = path.args.as_deref() else { return true };
+    let GenericArgs::AngleBracketed { args, constraints } = args else { return false };
+    constraints.is_empty() && args.iter().all(|arg| match arg {
+        GenericArg::Lifetime(name) => name != "'static",
+        GenericArg::Type(ty) => matches!(conv, Conv::Boxed(inner) | Conv::Cow(inner) | Conv::Option(inner) if call_scoped_key(ty, inner)),
+        _ => false,
+    })
 }
 
 /// A shared borrow of `ty`.
@@ -2815,13 +2855,15 @@ mod tests {
         let head = function("demo::Repo::head_commit", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(generic(8, vec![ty(12)])));
         let describe = function("demo::Repo::describe", Some("demo::Repo"), Receiver::Shared, vec![("commit", shared(ty(12)))], Some(ty(1)));
         let free = function("demo::describe", None, Receiver::None, vec![("commit", shared(ty(12)))], Some(ty(1)));
-        let facade = facade(&[tree, detach, head, describe, free]);
+        let constructor = function("demo::reopen", None, Receiver::None, vec![("commit", ty(12))], Some(ty(4)));
+        let facade = facade(&[tree, detach, head, describe, free, constructor]);
         let source = &facade.source;
         assert!(source.contains("    pub fn commit_tree(&self, commit_key: ffi::String) -> ffi::Result<ffi::String, runtime::Error> {\n        finish(|| {\n            let repo = &self.inner.repo();\n            let commit_key = repo.find_commit(runtime::oid(&commit_key)?).map_err(runtime::error)?;\n            Ok(runtime::oid_out(&(commit_key.tree().map_err(runtime::error)?).id))\n"), "{source}");
         assert!(source.contains("Ok(runtime::oid_out(&commit_key.detach()))"), "by-value methods consume the rebuilt value: {source}");
         assert!(source.contains("Ok(ffi::Option::from(self.inner.repo().head_commit().map(|value| runtime::oid_out(&(value).id))))"), "{source}");
         assert!(source.contains("            let commit = repo.find_commit(runtime::oid(&commit)?).map_err(runtime::error)?;\n            Ok(ffi::String::from_string(repo.describe(&commit).to_string()))\n"), "keyed parameters reuse the handle they were rebuilt from: {source}");
-        assert!(facade.dropped.iter().any(|(path, why)| path == "demo::describe" && why.starts_with("takes a keyed handle")), "{:?}", facade.dropped);
+        assert!(source.contains("pub fn demo_describe(&self, commit: ffi::String)") && source.contains("demo::describe(&commit)"), "{source}");
+        assert!(facade.dropped.iter().any(|(path, why)| path == "demo::reopen" && why.contains("constructs a service")), "{:?}", facade.dropped);
     }
 
     /// `impl IntoIterator<Item = item>`.
@@ -3150,12 +3192,15 @@ mod tests {
             function("demo::a::b_c", None, Receiver::None, Vec::new(), flag()),
             function("demo::Repo::git_dir", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(shared(ty(2)))),
             function("demo::ThreadSafeRepo::git_dir", Some("demo::ThreadSafeRepo"), Receiver::Shared, Vec::new(), Some(shared(ty(2)))),
+            function("demo::describe", None, Receiver::None, vec![("commit", ty(12))], flag()),
+            function("demo::Repo::demo_describe", Some("demo::Repo"), Receiver::Shared, Vec::new(), flag()),
         ];
         let functions: Vec<&Function> = functions.iter().collect();
         let expected = BTreeMap::from([
             ("demo::Head::id".to_owned(), "its member name `head_id` is taken by `demo::Repo::head_id`".to_owned()),
             ("demo::a::b_c".to_owned(), "its member name `demo_a_b_c` is taken by `demo::a_b::c`".to_owned()),
             ("demo::Stats::preset".to_owned(), "its member name `demo_stats_preset` is taken by `demo::stats_preset`".to_owned()),
+            ("demo::describe".to_owned(), "its member name `demo_describe` is taken by `demo::Repo::demo_describe`".to_owned()),
         ]);
         assert_eq!(clashes(&functions, &context), expected, "the same method of another handle type is a duplicate, not a clash");
         assert_eq!(emit(&functions, &context).unwrap_err().0, "demo::Head::id", "generation refuses a clash analysis did not settle");

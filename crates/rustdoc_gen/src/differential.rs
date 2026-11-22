@@ -13,6 +13,10 @@ fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
 }
 fn main() {
     let mut repo = demo::open(".").expect("native Repo");
+    let item = repo.find(7).expect("first item");
+    println!("keyed_sum={}", demo::sum_items(&item, repo.find(13).expect("second item")));
+    println!("keyed_missing={}", repo.find(0).is_none());
+    println!("keyed_path={}", demo::PathOptions::from_item(item).base_path.display());
     println!("smallvec={}", csv(repo.differential_small_numbers()));
     println!("btree={}", csv(repo.differential_sorted_numbers()));
     let map = repo.differential_map_paths();
@@ -99,6 +103,18 @@ static class Program
     {
         using var path = Encoding.UTF8.GetBytes(".").Slice();
         using var repo = Repo.Open(path);
+        Console.WriteLine("keyed_sum=" + repo.DemoSumItems(7, 13));
+        try
+        {
+            _ = repo.DemoSumItems(7, 0);
+            Console.WriteLine("keyed_missing=false");
+        }
+        catch (EnumException<Error>)
+        {
+            Console.WriteLine("keyed_missing=true");
+        }
+        using (var keyedOptions = repo.DemoPathOptionsFromItem(7))
+            Console.WriteLine("keyed_path=" + Encoding.UTF8.GetString(keyedOptions.base_path.ToArray()));
         using (var numbers = repo.DifferentialSmallNumbers())
             Console.WriteLine("smallvec=" + Csv(numbers.ToArray()));
         using (var numbers = repo.DifferentialSortedNumbers())
