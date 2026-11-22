@@ -485,7 +485,7 @@ fn classifier_for<'a>(
 ) -> Result<classify::Classifier<'a>, EngineError> {
     let mut classifier = classify::Classifier::new(renderer, &type_map(krate, configuration), &configuration.exclude_paths, implementations);
     classifier.validate().map_err(|why| EngineError::new(ErrorCode::InvalidRequest, why))?;
-    facade::infer_owned_builders(&mut classifier, renderer, functions, decisions);
+    facade::infer_services(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -1407,14 +1407,25 @@ impl OpaqueSortedValue {
 pub fn unsupported_sorted_values() -> std::collections::BTreeSet<OpaqueSortedValue> {
     std::collections::BTreeSet::from([OpaqueSortedValue::new(2), OpaqueSortedValue::new(1)])
 }
-pub mod sharing {
-    /// Explicit shared ownership: no copying of the atomic pointee.
-    pub type Token = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+mod sharing {
+    pub struct Snapshot<T>(pub T);
+    pub(super) fn share<T>(value: T) -> std::sync::Arc<Snapshot<T>> { std::sync::Arc::new(Snapshot(value)) }
+    pub type Token = std::sync::Arc<Snapshot<super::Settings>>;
+    pub type LocalSnapshot = std::sync::Arc<Snapshot<super::OpaqueSortedValue>>;
+    pub type BorrowedSnapshot<'a> = std::sync::Arc<Snapshot<&'a u32>>;
+    pub type ExistingOnly = std::sync::Arc<u64>;
 }
+pub use sharing::{BorrowedSnapshot, ExistingOnly, LocalSnapshot, Snapshot, Token};
+pub type ProducedSettings = std::sync::Arc<Snapshot<u32>>;
 
 pub fn create_shared_token() -> sharing::Token {
-    std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(7))
+    sharing::share(produced::Settings::from_repo())
 }
+pub fn local_snapshot() -> LocalSnapshot { sharing::share(OpaqueSortedValue::new(1)) }
+pub fn borrowed_snapshot(value: &u32) -> BorrowedSnapshot<'_> { sharing::share(value) }
+pub fn already_shared(prior: ExistingOnly) -> ExistingOnly { prior }
+pub fn optional_token() -> Option<Token> { Some(create_shared_token()) }
+pub fn colliding_token() -> ProducedSettings { sharing::share(1) }
 
 pub fn shared_token_count(value: &sharing::Token) -> usize {
     std::sync::Arc::strong_count(value)
@@ -1541,7 +1552,7 @@ impl Repo {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned", "demo::sharing::Token": "shared"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
@@ -1555,6 +1566,11 @@ impl Repo {
         assert_eq!(status("demo::OpaqueSortedValue::new"), Status::Unresolved);
         assert_eq!(status("demo::OpaqueSortedValue::increment"), Status::Unresolved);
         assert_eq!(status("demo::builder::Options::enable"), Status::Ready);
+        let shared_factory = manifest.items.iter().find(|item| item.path == "demo::Repo::shared_token").unwrap();
+        assert_eq!(shared_factory.status, Status::Ready, "{:?}", shared_factory.reasons);
+        for path in ["demo::local_snapshot", "demo::borrowed_snapshot", "demo::already_shared", "demo::optional_token", "demo::colliding_token"] {
+            assert_eq!(status(path), Status::Unresolved, "{path}");
+        }
         {
             let excluded_factory = root.join("excluded-factory.json");
             let mut excluded = Manifest::read(&manifest_path).unwrap();
@@ -1664,7 +1680,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (118, 41),
+            (118, 46),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -1692,7 +1708,7 @@ impl Repo {
         assert!(source.contains("pub struct NativeRecord {") && source.contains("pub program: ffi::Vec<u8>"), "native bytes nested in a record: {source}");
         assert!(source.contains("as_encoded_bytes().to_vec()"), "OS-native encoding, without UTF-8 assumption: {source}");
         assert!(source.contains("inner: Option<demo::Settings>"), "inferred services use the exported Rust path: {source}");
-        assert!(source.contains("pub struct SharingToken { inner: Option<demo::sharing::Token> }"), "shared alias owns one Arc reference: {source}");
+        assert!(source.contains("pub struct SharingToken { inner: Option<demo::Token> }"), "the shared service uses the reachable alias: {source}");
         assert!(source.contains("pub fn clone_shared(source: &Self) -> ffi::Result<Self, runtime::Error>"), "reference cloning must be explicit: {source}");
         assert!(source.contains("std::sync::Arc::clone(source.inner.as_ref()"), "only Arc is cloned, not its pointee: {source}");
         assert!(source.contains("pub fn repo_shared_token(source_: &Repo) -> ffi::Result<Self, runtime::Error>"), "factory returns shared service: {source}");

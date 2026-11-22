@@ -92,6 +92,10 @@ fn main() {
     println!("shared_before={}", repo.differential_token_count(&copy));
     drop(original);
     println!("shared_after={}", repo.differential_token_count(&copy));
+    drop(repo);
+    let retained = std::sync::Arc::clone(&copy);
+    drop(copy);
+    println!("shared_detached={}", demo::shared_token_count(&retained));
 }
 "#;
 
@@ -276,7 +280,10 @@ static class Program
         Console.WriteLine("shared_before=" + repo.DifferentialTokenCount(copy).ToString(CultureInfo.InvariantCulture));
         original.Dispose();
         Console.WriteLine("shared_after=" + repo.DifferentialTokenCount(copy).ToString(CultureInfo.InvariantCulture));
+        repo.Dispose();
+        using var retained = SharingToken.CloneShared(copy);
         copy.Dispose();
+        Console.WriteLine("shared_detached=" + Interop.demo_shared_token_count(retained).AsOk().ToString(CultureInfo.InvariantCulture));
     }
 }
 "#;

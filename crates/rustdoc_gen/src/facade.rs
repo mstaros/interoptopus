@@ -442,10 +442,11 @@ pub fn owned_target(output: &Type, owner: Option<&str>, renderer: &Renderer) -> 
     Some((target, fallible))
 }
 
-/// Select an owned representation only when the existing emitter can both create the first
-/// instance and apply a consuming builder. Test each type against explicit mappings alone.
-pub fn infer_owned_builders(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+/// Each service needs a callable first factory. An owned builder also needs a consuming method.
+/// Check each candidate independently against the configured mappings.
+pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
     let decided: BTreeSet<_> = decisions.iter().map(|decision| decision.path.as_str()).collect();
+    let lookup = classifier.with_service_candidates();
     let mut factories = BTreeMap::<String, Vec<&Function>>::new();
     let mut builders = BTreeMap::<String, Vec<&Function>>::new();
     for function in functions {
@@ -453,9 +454,9 @@ pub fn infer_owned_builders(classifier: &mut Classifier<'_>, renderer: &Renderer
             continue;
         }
         let Some(output) = function.output.as_ref() else { continue };
-        let resolved = classifier.implementations().resolve(output, renderer);
+        let resolved = lookup.resolve_type(output);
         let owner = function.owner.as_deref();
-        let Some((target, fallible)) = owned_target(&resolved, owner, renderer).filter(|(path, _)| classifier.owned_candidate(path)) else { continue };
+        let Some((target, fallible)) = owned_target(&resolved, owner, renderer).filter(|(path, _)| lookup.inferred_service_path(path).is_some()) else { continue };
         let on_handle = owner.is_some_and(|path| classifier.mapping(path) == Some(Mapping::Handle));
         if function.receiver == Receiver::Value && owner == Some(&target) && !fallible {
             builders.entry(target).or_default().push(function);
@@ -464,10 +465,12 @@ pub fn infer_owned_builders(classifier: &mut Classifier<'_>, renderer: &Renderer
         }
     }
     let mut selected = BTreeMap::<String, Vec<String>>::new();
-    for (path, methods) in builders {
-        let Some(factories) = factories.get(&path) else { continue };
+    for (path, factories) in factories {
+        let methods = builders.get(&path);
+        let shared = lookup.mapping(&path) == Some(Mapping::Shared);
+        if !shared && methods.is_none() { continue; }
         let mut trial = classifier.clone();
-        trial.infer_owned(&path);
+        trial.infer_service(&path);
         let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
         let emitter = Emitter::new(&context);
         let Ok(name) = emitter.owned_name(&path) else { continue };
@@ -483,14 +486,20 @@ pub fn infer_owned_builders(classifier: &mut Classifier<'_>, renderer: &Renderer
         };
         if factories.iter().any(|factory| usable(factory).is_some_and(|member|
             member.owned_type.as_ref().is_some_and(|(service, _)| service == &name) && !member.owned_inputs.contains_key(&name)))
-            && methods.iter().any(|method| usable(method).is_some())
+            && (shared || methods.is_some_and(|methods| methods.iter().any(|method| usable(method).is_some())))
         {
             selected.entry(name).or_default().push(path);
         }
     }
     for paths in selected.values() {
         if let [path] = paths.as_slice() {
-            classifier.infer_owned(path);
+            classifier.infer_service(path);
+        } else {
+            // A new shared alias cannot displace an existing automatic builder with the same name.
+            let mut owned = paths.iter().filter(|path| lookup.mapping(path) == Some(Mapping::Owned));
+            if let Some(path) = owned.next() && owned.next().is_none() {
+                classifier.infer_service(path);
+            }
         }
     }
 }
@@ -637,15 +646,16 @@ impl Emitter<'_> {
 
     /// The opaque service name shared by owned declarations and borrowed parameters.
     fn owned_name(&self, canonical: &str) -> Result<String, String> {
-        let name: String = canonical.split("::").skip(1).map(pascal).collect();
-        if name.is_empty() || name == self.service {
-            return Err(format!("owned service for {canonical} has no distinct name"));
-        }
-        Ok(name)
+        crate::classify::mirror_name(canonical).filter(|name| name != &self.service)
+            .ok_or_else(|| format!("owned service for {canonical} has no distinct name"))
     }
 
     fn owned_rust_type(&self, canonical: &str) -> String {
-        rust_path(self.context.classifier.inferred_owned_path(canonical).unwrap_or(canonical))
+        rust_path(self.context.classifier.inferred_service_path(canonical).unwrap_or(canonical))
+    }
+
+    fn shared_service(&self, rust_type: &str) -> bool {
+        self.context.classifier.shared_types().any(|path| self.owned_rust_type(path) == rust_type)
     }
 
     fn rendered(&self, ty: &Type) -> String {
@@ -761,7 +771,7 @@ impl Emitter<'_> {
             matches!(output, Type::BorrowedRef { is_mutable: true, type_, .. }
                 if matches!(type_.as_ref(), Type::Generic(name) if name == "Self"))
         });
-        if returns_mut_self && self.context.classifier.inferred_owned_path(path).is_some() {
+        if returns_mut_self && self.context.classifier.inferred_service_path(path).is_some() {
             return Err("the returned mutable reference may identify another instance".to_owned());
         }
         let (receiver, constructor, builder) = match &function.receiver {
@@ -832,6 +842,11 @@ impl Emitter<'_> {
     }
     fn member(&self, declared: &Function) -> Result<Planned, String> {
         let mut plan = self.plan_member(declared)?;
+        if let Planned::Member(member) = &plan && member.name == "clone_shared"
+            && member.owned_type.as_ref().is_some_and(|(_, rust_type)| self.shared_service(rust_type))
+        {
+            return Err("the shared service reserves this name for cloning a strong reference".to_owned());
+        }
         if let Planned::Member(member) = &mut plan
             && member.owned_type.iter().map(|(name, _)| name).chain(member.owned_inputs.keys())
                 .any(|name| self.context.classifier.is_inferred_service(name))
@@ -854,7 +869,7 @@ impl Emitter<'_> {
         let function = &self.context.classifier.transparent(declared);
         self.reset();
         if let Some(path) = [&function.owner, &function.owner_public].into_iter().flatten().find(|path| self.mapping(path) == Some(Mapping::Owned)) {
-            let inferred = self.context.classifier.inferred_owned_path(path).is_some();
+            let inferred = self.context.classifier.inferred_service_path(path).is_some();
             // An unrelated associated function keeps its ordinary free-function lowering.
             if !inferred || function.receiver != Receiver::None
                 || function.output.as_ref().and_then(|ty| owned_target(ty, Some(path), self.context.renderer)).is_some_and(|(target, _)| target == *path)
@@ -2127,7 +2142,7 @@ impl Emitter<'_> {
             for member in methods {
                 out.push_str(&member.source);
             }
-            if self.mapping(rust_type) == Some(Mapping::Shared) {
+            if self.shared_service(rust_type) {
                 let _ = writeln!(out);
                 let _ = writeln!(out, "    /// Explicitly duplicates one Arc strong reference; it never clones the pointee.");
                 let _ = writeln!(out, "    pub fn clone_shared(source: &Self) -> ffi::Result<Self, runtime::Error> {{");

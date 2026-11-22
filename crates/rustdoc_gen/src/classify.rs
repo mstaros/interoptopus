@@ -9,7 +9,7 @@ use std::fmt;
 
 use rustdoc_types::{
     AssocItemConstraintKind, Attribute, Crate, Enum, GenericArg, GenericArgs, GenericBound, GenericParamDefKind, Id, Impl, Item, ItemEnum,
-    ItemKind, Path, Struct, StructKind, Term, TraitBoundModifier, Type, Union, VariantKind,
+    ItemKind, Path, Struct, StructKind, Term, TraitBoundModifier, Type, Union, VariantKind, WherePredicate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -432,8 +432,10 @@ pub struct Implementations {
     enums: BTreeMap<String, EnumDef>,
     /// Public structs whose named fields are all public, by canonical path.
     structs: BTreeMap<String, StructDef>,
-    /// Public paths of concrete structs with hidden state and unconditional `Send` and `Sync` impls.
-    opaque_services: BTreeMap<String, String>,
+    /// Candidate service representations and their public Rust paths.
+    services: BTreeMap<String, (Mapping, String)>,
+    /// Documented types that are `Send + Sync + 'static` when all their type arguments are.
+    shareable_types: BTreeMap<String, usize>,
     /// The root crate's name.
     root: Option<String>,
     /// For each crate, the crates it re-exports as modules, with the shortest path in the
@@ -476,11 +478,14 @@ impl Implementations {
                 (ItemEnum::Struct(structure), Some((summary, public))) => {
                     if let Some(def) = struct_def(krate, &renderer, item, structure, public) {
                         self.structs.insert(summary.path.join("::"), def);
-                    } else if opaque_service(krate, &renderer, structure) {
-                        self.opaque_services.insert(summary.path.join("::"), public.clone());
+                    } else if structure.generics.params.is_empty() && has_hidden_state(krate, structure) {
+                        self.services.insert(summary.path.join("::"), (Mapping::Owned, public.clone()));
                     }
                 }
-                (ItemEnum::TypeAlias(alias), Some((summary, _))) => {
+                (ItemEnum::TypeAlias(alias), Some((summary, public))) => {
+                    if alias.generics.params.is_empty() {
+                        self.services.insert(summary.path.join("::"), (Mapping::Shared, public.clone()));
+                    }
                     let params = alias
                         .generics
                         .params
@@ -496,10 +501,16 @@ impl Implementations {
             }
             match &item.inner {
                 ItemEnum::Impl(implementation) => self.implementation(krate, &renderer, implementation),
-                ItemEnum::Struct(Struct { generics, .. }) | ItemEnum::Enum(Enum { generics, .. }) | ItemEnum::Union(Union { generics, .. }) => {
-                    if !generics.params.is_empty() && let Some(summary) = krate.paths.get(&item.id) {
+                ItemEnum::Struct(Struct { generics, impls, .. }) | ItemEnum::Enum(Enum { generics, impls, .. }) | ItemEnum::Union(Union { generics, impls, .. }) => {
+                    let Some(summary) = krate.paths.get(&item.id) else { continue };
+                    if !generics.params.is_empty() {
                         let borrows = generics.params.iter().any(|param| matches!(param.kind, GenericParamDefKind::Lifetime { .. }));
                         self.generic_types.insert(summary.path.join("::"), borrows);
+                    }
+                    if summary.crate_id == 0 && generics.params.iter().all(|p| matches!(p.kind, GenericParamDefKind::Type { .. }))
+                        && thread_safe_definition(krate, &renderer, item.id, impls, generics.params.len())
+                    {
+                        self.shareable_types.insert(summary.path.join("::"), generics.params.len());
                     }
                 }
                 _ => {}
@@ -605,8 +616,15 @@ impl Implementations {
     pub fn finish(&mut self) {
         self.resolve_fields();
         self.crate_paths = self.crate_prefixes();
-        self.opaque_services = std::mem::take(&mut self.opaque_services).into_iter()
-            .filter_map(|(canonical, public)| Some((canonical, self.path_from_root(&public)?))).collect();
+        self.services = std::mem::take(&mut self.services).into_iter().filter_map(|(canonical, (mapping, public))| {
+            let public = self.path_from_root(&public)?;
+            let eligible = match mapping {
+                Mapping::Owned => self.shareable_types.get(&canonical) == Some(&0),
+                Mapping::Shared => self.shared_pointee(&canonical).is_some_and(|pointee| self.shareable(&pointee)),
+                _ => false,
+            };
+            eligible.then_some((canonical, (mapping, public)))
+        }).collect();
         let mut claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for canonical in self.enums.keys().chain(self.structs.keys()) {
             if let Some(name) = self.nameable(canonical).as_deref().and_then(mirror_name) {
@@ -647,10 +665,27 @@ impl Implementations {
     /// The generated service retains an Arc strong reference without copying T.
     #[must_use]
     pub fn is_shared_alias(&self, name: &str) -> bool {
-        let Some(alias) = self.aliases.get(name).filter(|alias| !alias.generic) else { return false };
+        self.shared_pointee(name).is_some()
+    }
+
+    fn shared_pointee(&self, name: &str) -> Option<Type> {
+        let alias = self.aliases.get(name).filter(|alias| !alias.generic)?;
         let expanded = self.resolve(&alias.target, &Renderer::default());
-        matches!(expanded, Type::ResolvedPath(ref path)
-            if Renderer::default().path(path) == "alloc::sync::Arc" && type_args(path).len() == 1)
+        let Type::ResolvedPath(path) = expanded else { return None };
+        let [GenericArg::Type(inner)] = plain_args(&path)? else { return None };
+        (path.path == "alloc::sync::Arc").then(|| inner.clone())
+    }
+
+    fn shareable(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Primitive(_) => true,
+            Type::Tuple(fields) => fields.iter().all(|field| self.shareable(field)),
+            Type::ResolvedPath(path) => plain_args(path).is_some_and(|args| {
+                self.shareable_types.get(&path.path) == Some(&args.len())
+                    && args.iter().all(|arg| matches!(arg, GenericArg::Type(inner) if self.shareable(inner)))
+            }),
+            _ => false,
+        }
     }
 
     /// Keep aliases selected as `shared`, but resolve every other alias as usual,
@@ -833,7 +868,7 @@ impl Implementations {
 pub struct Classifier<'a> {
     renderer: &'a Renderer,
     types: BTreeMap<String, Mapping>,
-    inferred_owned: BTreeSet<String>,
+    inferred_services: BTreeSet<String>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -851,7 +886,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_owned: BTreeSet::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeSet::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -859,26 +894,51 @@ impl<'a> Classifier<'a> {
     pub fn with(&self, canonical: &str, mapping: Mapping) -> Self {
         let mut classifier = self.clone();
         classifier.types.insert(canonical.to_owned(), mapping);
-        classifier.inferred_owned.remove(canonical);
+        classifier.inferred_services.remove(canonical);
         classifier
     }
 
-    pub(crate) fn owned_candidate(&self, canonical: &str) -> bool {
-        !self.types.contains_key(canonical) && self.implementations.opaque_services.contains_key(canonical)
+    /// Preserve candidate alias names while identifying which service a factory returns.
+    pub(crate) fn with_service_candidates(&self) -> Self {
+        let mut lookup = self.clone();
+        for (path, (mapping, _)) in &self.implementations.services {
+            if self.types.contains_key(path) {
+                continue;
+            }
+            if *mapping == Mapping::Shared {
+                let target = self.resolve_type(&self.implementations.aliases[path].target);
+                // An explicitly shared inner alias or mapped Arc already supplies the representation.
+                if !matches!(target, Type::ResolvedPath(p) if self.renderer.path(&p) == "alloc::sync::Arc")
+                    || self.types.contains_key("alloc::sync::Arc")
+                {
+                    continue;
+                }
+            }
+            lookup.infer_service(path);
+        }
+        lookup
     }
 
-    pub(crate) fn infer_owned(&mut self, canonical: &str) {
-        self.types.insert(canonical.to_owned(), Mapping::Owned);
-        self.inferred_owned.insert(canonical.to_owned());
+    pub(crate) fn resolve_type(&self, ty: &Type) -> Type {
+        self.implementations.resolve_mapped(ty, self.renderer, &self.types)
+    }
+
+    pub(crate) fn infer_service(&mut self, canonical: &str) {
+        self.types.insert(canonical.to_owned(), self.implementations.services[canonical].0.clone());
+        self.inferred_services.insert(canonical.to_owned());
     }
 
     /// Use the reachable Rust path even when a private module defines an inferred service.
-    pub(crate) fn inferred_owned_path(&self, canonical: &str) -> Option<&str> {
-        self.inferred_owned.contains(canonical).then(|| self.implementations.opaque_services[canonical].as_str())
+    pub(crate) fn inferred_service_path(&self, canonical: &str) -> Option<&str> {
+        self.inferred_services.contains(canonical).then(|| self.implementations.services[canonical].1.as_str())
     }
 
     pub(crate) fn is_inferred_service(&self, name: &str) -> bool {
-        self.inferred_owned.iter().any(|path| mirror_name(path).as_deref() == Some(name))
+        self.inferred_services.iter().any(|path| mirror_name(path).as_deref() == Some(name))
+    }
+
+    pub(crate) fn shared_types(&self) -> impl Iterator<Item = &str> {
+        self.types.iter().filter(|(_, mapping)| matches!(mapping, Mapping::Shared)).map(|(path, _)| path.as_str())
     }
 
     /// The trait implementations and type facts this classifier reads.
@@ -938,14 +998,14 @@ impl<'a> Classifier<'a> {
             if let Some(target) = self.identity_input_target(bounds, !function.has_other_bounds, function.independent_inputs.get(index) == Some(&true)) {
                 *ty = target;
             } else {
-                let resolved = self.implementations.resolve_mapped(ty, self.renderer, &self.types);
+                let resolved = self.resolve_type(ty);
                 // Alias expansion substitutes types but can lose a lifetime specialization.
                 if self.borrowed_record(&resolved).is_none() || resolved == *ty {
                     *ty = resolved;
                 }
             }
         }
-        function.output = function.output.map(|output| self.implementations.resolve_mapped(&output, self.renderer, &self.types));
+        function.output = function.output.map(|output| self.resolve_type(&output));
         function
     }
 
@@ -979,7 +1039,7 @@ impl<'a> Classifier<'a> {
         }
         let args = type_args(trait_);
         let [argument] = args.as_slice() else { return None };
-        let target = self.implementations.resolve_mapped(argument, self.renderer, &self.types);
+        let target = self.resolve_type(argument);
         let Type::ResolvedPath(path) = &target else { return None };
         if self.renderer.path(path) != "core::option::Option" {
             return (independent && &target == *argument
@@ -1677,25 +1737,51 @@ fn struct_def(krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struc
     })
 }
 
-/// Without type, const or lifetime parameters, an owned instance cannot borrow from its factory.
-fn opaque_service(krate: &Crate, renderer: &Renderer, structure: &Struct) -> bool {
+fn has_hidden_state(krate: &Crate, structure: &Struct) -> bool {
     let private = |id: &rustdoc_types::Id| krate.index.get(id).is_none_or(|item| !matches!(item.visibility, rustdoc_types::Visibility::Public));
-    let hidden = match &structure.kind {
+    match &structure.kind {
         StructKind::Plain { fields, has_stripped_fields } => *has_stripped_fields || fields.iter().any(private),
         StructKind::Tuple(fields) => fields.iter().any(|field| field.as_ref().is_none_or(private)),
         StructKind::Unit => false,
-    };
-    if !hidden || !structure.generics.params.is_empty() {
-        return false;
     }
-    let markers = structure.impls.iter().filter_map(|id| {
+}
+
+fn plain_args(path: &Path) -> Option<&[GenericArg]> {
+    match path.args.as_deref() {
+        None => Some(&[]),
+        Some(GenericArgs::AngleBracketed { args, constraints }) if constraints.is_empty() => Some(args),
+        _ => None,
+    }
+}
+
+/// An impl for the whole type, with at most `Send` or `Sync` obligations on its type parameters.
+/// The caller checks both markers on every concrete argument before using a conditional impl.
+fn thread_safe_definition(krate: &Crate, renderer: &Renderer, owner: Id, impls: &[Id], arity: usize) -> bool {
+    const MARKERS: [&str; 2] = ["core::marker::Send", "core::marker::Sync"];
+    let marker_bound = |bound: &GenericBound| matches!(bound,
+        GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None }
+        if generic_params.is_empty() && MARKERS.contains(&renderer.path(trait_).as_str()));
+    let markers = impls.iter().filter_map(|id| {
         let ItemEnum::Impl(imp) = &krate.index.get(id)?.inner else { return None };
-        if imp.is_negative || imp.blanket_impl.is_some() || !imp.generics.params.is_empty() || !imp.generics.where_predicates.is_empty() {
+        let marker = renderer.path(imp.trait_.as_ref()?);
+        if !MARKERS.contains(&marker.as_str()) || imp.is_negative || imp.blanket_impl.is_some() {
             return None;
         }
-        imp.trait_.as_ref().map(|path| renderer.path(path))
+        let Type::ResolvedPath(path) = &imp.for_ else { return None };
+        let args = plain_args(path)?;
+        let params = &imp.generics.params;
+        if path.id != owner || args.len() != arity || params.len() != arity {
+            return None;
+        }
+        let general = params.iter().zip(args).all(|(param, arg)|
+            matches!(&param.kind, GenericParamDefKind::Type { bounds, .. } if bounds.iter().all(marker_bound))
+                && matches!(arg, GenericArg::Type(Type::Generic(name)) if *name == param.name));
+        let supported = imp.generics.where_predicates.iter().all(|pred| matches!(pred,
+            WherePredicate::BoundPredicate { type_: Type::Generic(name), bounds, generic_params }
+            if generic_params.is_empty() && params.iter().any(|p| p.name == *name) && bounds.iter().all(marker_bound)));
+        (general && supported).then_some(marker)
     });
-    ["core::marker::Send", "core::marker::Sync"].iter().all(|required| markers.clone().any(|path| path == *required))
+    MARKERS.iter().all(|required| markers.clone().any(|path| path == *required))
 }
 
 fn non_exhaustive(attrs: &[Attribute]) -> bool {
@@ -1768,7 +1854,8 @@ fn io_result(canonical: &str) -> Option<Alias> {
 
 /// The mirror name of a public path through the root crate: `demo::remote::Direction` becomes
 /// `RemoteDirection`.
-fn mirror_name(path: &str) -> Option<String> {
+#[must_use]
+pub fn mirror_name(path: &str) -> Option<String> {
     let mut segments = path.split("::");
     segments.next()?;
     let name: String = segments.map(pascal).collect();
