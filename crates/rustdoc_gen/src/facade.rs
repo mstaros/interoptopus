@@ -94,6 +94,10 @@
 //! Only a present value becomes an owned handle. Absence crosses as `ffi::Option::None`.
 //! An immutable borrow of a concrete owned service or runtime handle can cross as an owned
 //! clone when rustdoc records an unconditional standard `Clone` implementation on the value.
+//! A concrete owned builder with no usable inherent factory can start from its standard
+//! `Default` implementation. A factory-produced value can also become an owned service
+//! when a method on a separate runtime handle takes it as its sole mutable argument.
+//! The mutation acts directly on the owned value, including when the native method fails.
 //! A method on an inferred owned service returning `&mut Self` can similarly clone the actual
 //! referent. Its constructor takes the original service mutably and preserves its mutations.
 //! An opaque result with a unique standard `From` conversion to a mapped byte type can be
@@ -295,6 +299,8 @@ struct ConversionRequirements {
     reader_inputs: Vec<String>,
     /// Parameters parsed from complete byte slices through a concrete standard `TryFrom`.
     parsed_inputs: Vec<(String, String)>,
+    /// A separate service is borrowed mutably for this call.
+    mutable_owned_input: Option<String>,
     /// The returned service owns a clone of the borrowed Rust value.
     cloned_result: bool,
     /// An owned result was moved through a documented conversion into a mapped byte type.
@@ -391,6 +397,8 @@ enum Conv {
     Range { borrowed: bool },
     /// A borrowed opaque owned service passed by reference, without transferring ownership.
     OwnedBorrow,
+    /// An exclusive borrow of a separate, live service.
+    OwnedMut,
     /// Explicit transfer of an owned Rust value while keeping the FFI service pointer valid.
     OwnedMove,
     /// An optional value.
@@ -566,16 +574,20 @@ fn factory_value<'a>(output: &'a Type, renderer: &Renderer) -> Option<(&'a Type,
     Some((value, FactoryResult { fallible, optional, cloned: false }))
 }
 
-/// Each service needs a callable first factory. An owned builder also needs a consuming method.
+/// Infer a service only with a way to obtain it and an operation that can use it.
 /// Check each candidate independently against the configured mappings.
 pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
     let decided: BTreeSet<_> = decisions.iter().map(|decision| decision.path.as_str()).collect();
     let lookup = classifier.with_service_candidates();
     let mut factories = BTreeMap::<String, Vec<&Function>>::new();
     let mut builders = BTreeMap::<String, Vec<&Function>>::new();
+    let mut mutators = BTreeMap::<String, Vec<&Function>>::new();
     for function in functions {
         if decided.contains(function.path.as_str()) {
             continue;
+        }
+        if let Some(target) = lookup.mutable_owned_input(function) {
+            mutators.entry(target).or_default().push(function);
         }
         let Some(output) = function.output.as_ref() else { continue };
         let resolved = lookup.resolve_type(output);
@@ -590,16 +602,18 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
             factories.entry(target).or_default().push(function);
         }
     }
-    let mut selected = BTreeMap::<String, BTreeMap<(u8, bool), Vec<String>>>::new();
-    for (path, factories) in factories {
-        let methods = builders.get(&path);
-        let shared = lookup.mapping(&path) == Some(Mapping::Shared);
-        if !shared && methods.is_none() { continue; }
+    let mut selected = BTreeMap::<String, BTreeMap<(u8, u8, bool), Vec<&str>>>::new();
+    let candidates: BTreeSet<_> = factories.keys().chain(builders.keys()).collect();
+    for path in candidates {
+        let methods = builders.get(path);
+        let consumers = mutators.get(path);
+        let shared = lookup.mapping(path) == Some(Mapping::Shared);
+        if !shared && methods.is_none() && consumers.is_none() { continue; }
         let mut trial = classifier.clone();
-        trial.infer_service(&path);
+        trial.infer_service(path, false);
         let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
         let emitter = Emitter::new(&context);
-        let Ok(name) = emitter.owned_name(&path) else { continue };
+        let Ok(name) = emitter.owned_name(path) else { continue };
         if classifier.claims_type_name(&name) {
             continue;
         }
@@ -612,25 +626,33 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
         };
         // Preserve existing service names. Within each group prefer a factory that can be
         // called without rebuilding its receiver.
-        let Some((mut rank, rebuilt)) = factories.into_iter().filter_map(|factory| {
+        let factory = factories.get(path).into_iter().flatten().filter_map(|factory| {
             let member = usable(factory)?;
             (member.owned_type.as_ref().is_some_and(|(service, _)| service == &name) && !member.owned_inputs.contains_key(&name))
                 .then(|| (member.conversion_rank(), classifier.rebuilt_factory_receiver(factory)))
-        }).min() else { continue };
-        if !shared {
-            let Some(builder_rank) = methods.into_iter().flatten().filter_map(|method| usable(method).map(|member| member.conversion_rank())).min() else { continue };
-            rank = rank.max(builder_rank);
-        }
-        selected.entry(name).or_default().entry((rank, rebuilt)).or_default().push(path);
+        }).min();
+        let builder = methods.into_iter().flatten().filter_map(|method| usable(method).map(|member| member.conversion_rank())).min();
+        // First retain existing factory-backed builders and shared aliases. A mutable consumer
+        // or a trait constructor is a fallback, and cannot replace a working data conversion.
+        let priority = match (factory, builder) {
+            (Some((rank, rebuilt)), Some(builder)) => (0, rank.max(builder), rebuilt),
+            (Some((rank, rebuilt)), None) if shared => (0, rank, rebuilt),
+            _ if classifier.has_opaque_data_conversion(path) => continue,
+            (Some((rank, rebuilt)), None) if consumers.into_iter().flatten().any(|f| usable(f).is_some()) => (1, rank, rebuilt),
+            (None, Some(rank)) if lookup.has_default(path) && name != "Default"
+                && !functions.iter().any(|f| f.owner.as_ref() == Some(path) && pascal(&f.name) == "Default") => (2, rank, false),
+            _ => continue,
+        };
+        selected.entry(name).or_default().entry(priority).or_default().push(path);
     }
-    for paths in selected.values().filter_map(|group| group.values().next()) {
+    for ((priority, _, _), paths) in selected.values().filter_map(|group| group.first_key_value()) {
         if let [path] = paths.as_slice() {
-            classifier.infer_service(path);
+            classifier.infer_service(path, *priority == 2);
         } else {
             // A new shared alias cannot displace an existing automatic builder with the same name.
             let mut owned = paths.iter().filter(|path| lookup.mapping(path) == Some(Mapping::Owned));
             if let Some(path) = owned.next() && owned.next().is_none() {
-                classifier.infer_service(path);
+                classifier.infer_service(path, *priority == 2);
             }
         }
     }
@@ -1040,6 +1062,12 @@ impl Emitter<'_> {
             }
         }
         if let Planned::Member(member) = &mut plan {
+            if member.requirements.mutable_owned_input.is_some() {
+                if self.context.classifier.mutable_owned_input(declared).is_none() {
+                    return Err("cannot prove the exclusive borrow from the declared parameter".to_owned());
+                }
+                member.rank = member.rank.max(19);
+            }
             let parsed = !member.requirements.parsed_inputs.is_empty();
             if (parsed || (declared.receiver == Receiver::Exclusive && member.requirements.cloned_result))
                 && declared.params.iter().any(|(_, ty)| self.context.classifier.resolve_type(ty) != *ty) {
@@ -1261,6 +1289,12 @@ impl Emitter<'_> {
     }
 
     fn parameter(&self, function: &Function, index: usize, name: &str, ty: &Type) -> Result<Input, String> {
+        if let Some(path) = self.context.classifier.mutable_owned_input(function) {
+            let service = self.owned_name(&path)?;
+            self.used_owned.borrow_mut().insert(service.clone(), self.owned_rust_type(&path));
+            self.requirements.borrow_mut().mutable_owned_input = Some(name.to_owned());
+            return Ok(Input::new(&format!("&mut {service}"), Conv::OwnedMut));
+        }
         if self.context.classifier.slice_reader(ty, function, function.independent_inputs.get(index) == Some(&true)) {
             self.requirements.borrow_mut().reader_inputs.push(name.to_owned());
             return Ok(Input::new("ffi::Slice<u8>", Conv::Bytes));
@@ -2415,6 +2449,12 @@ impl Emitter<'_> {
             let _ = writeln!(out, "pub struct {name} {{ inner: Option<{rust_type}> }}");
             let _ = writeln!(out, "#[ffi(unique)]");
             let _ = writeln!(out, "impl {name} {{");
+            if self.context.classifier.uses_default_constructor(name) {
+                let _ = writeln!(out, "    /// Constructs the native value using `Default::default`.");
+                let _ = writeln!(out, "    pub fn default_() -> ffi::Result<Self, runtime::Error> {{");
+                let _ = writeln!(out, "        finish(|| Ok(Self {{ inner: Some(<{rust_type} as std::default::Default>::default()) }}))");
+                let _ = writeln!(out, "    }}");
+            }
             for member in methods {
                 out.push_str(&member.source);
             }
@@ -2498,6 +2538,9 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
     for destination in &requirements.byte_destinations {
         let _ = writeln!(source, "{indent}/// Converts the opaque value into `{destination}` with Rust's `From` implementation before copying its bytes.");
     }
+    if let Some(parameter) = &requirements.mutable_owned_input {
+        let _ = writeln!(source, "{indent}/// Borrows `{parameter}` mutably. Changes made before an error remain in the supplied service.");
+    }
     for (parameter, target) in &requirements.parsed_inputs {
         let _ = writeln!(source, "{indent}/// Parses `{parameter}` into `{target}` with its Rust `TryFrom` implementation for this call.");
     }
@@ -2560,6 +2603,7 @@ fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: 
             "{}std::ops::Range {{ start: {name}.start, end: {name}.end }}",
             if *borrowed { "&" } else { "" }
         ),
+        Conv::OwnedMut => format!("{name}.inner.as_mut().expect(\"owned Rust object already consumed\")"),
         Conv::OwnedBorrow => format!("{name}.inner.as_ref().expect(\"owned Rust object already consumed\")"),
         Conv::OwnedMove => format!("{name}.inner.take().expect(\"owned Rust object already consumed\")"),
         Conv::Keyed { keyed, key, accessor, borrowed, mutable } => {
@@ -2613,7 +2657,7 @@ fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: 
                 Conv::Mirror { function, fallible, .. } => (format!("{function}(value)"), *fallible, ""),
                 Conv::Range { borrowed: false } => ("std::ops::Range { start: value.start, end: value.end }".to_owned(), false, ""),
                 Conv::Option(_) => unreachable!("nested options are rejected when lowering"),
-                Conv::OsStr | Conv::ParsedBytes { .. } | Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::OwnedMove | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } | Conv::Range { borrowed: true } => {
+                Conv::OsStr | Conv::ParsedBytes { .. } | Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::OwnedMut | Conv::OwnedMove | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } | Conv::Range { borrowed: true } => {
                     unreachable!("only simple optional parameters pass lowering")
                 }
             };

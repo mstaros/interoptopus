@@ -1675,6 +1675,33 @@ impl Repo {
         }
     }
 }
+pub struct Level(u8);
+impl Default for Level { fn default() -> Self { Self(37) } }
+impl Level {
+    pub fn increment(mut self, by: u8) -> Self { self.0 += by; self }
+    pub fn current(&self) -> u8 { self.0 }
+}
+#[derive(Default)]
+pub struct ShadowedDefault(u8);
+impl ShadowedDefault {
+    pub fn default_(&self) -> u8 { self.0 }
+    pub fn advance(mut self) -> Self { self.0 += 1; self }
+}
+
+pub struct Ledger(u32);
+impl Ledger { pub fn total(&self) -> u32 { self.0 } }
+pub type PermanentLedger = &'static mut Ledger;
+impl Repo {
+    pub fn ledger(&self) -> Ledger { Ledger(3) }
+    pub fn update_ledger(&self, target: &mut Ledger) -> std::io::Result<()> {
+        target.0 += 1;
+        if target.0 == 5 { Err(std::io::Error::other("updated before failure")) } else { Ok(()) }
+    }
+    pub fn two_ledgers(&self, _: &mut Ledger, _: &Ledger) {}
+    pub fn retained_ledger(&self, _: &'static mut Ledger) {}
+    pub fn aliased_ledger(&self, _: PermanentLedger) {}
+}
+
 #[derive(Clone, Default)]
 pub struct Branch { value: u8, child: Option<Box<Branch>> }
 impl Branch {
@@ -1833,6 +1860,12 @@ impl Repo {
             assert_eq!(status(path), Status::Ready, "{path}");
         }
         for path in ["demo::Branch::retained", "demo::Branch::with_peer", "demo::mut_input", "demo::static_input"] {
+            assert_eq!(status(path), Status::Unresolved, "{path}");
+        }
+        for path in ["demo::Level::increment", "demo::Level::current", "demo::Repo::ledger", "demo::Repo::update_ledger", "demo::Ledger::total"] {
+            assert_eq!(status(path), Status::Ready, "{path}");
+        }
+        for path in ["demo::ShadowedDefault::advance", "demo::ShadowedDefault::default_", "demo::Repo::two_ledgers", "demo::Repo::retained_ledger", "demo::Repo::aliased_ledger"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
         }
         assert_eq!(status("demo::Settings::enable"), Status::Ready);
@@ -2016,7 +2049,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (151, 112),
+            (156, 117),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -2045,6 +2078,9 @@ impl Repo {
         assert!(source.contains("pub fn demo_native_name_ref() -> ffi::Result<ffi::Vec<u8>, runtime::Error>"), "borrowed native bytes: {source}");
         assert!(source.contains("pub struct NativeRecord {") && source.contains("pub program: ffi::Vec<u8>"), "native bytes nested in a record: {source}");
         assert!(source.contains("as_encoded_bytes().to_vec()"), "OS-native encoding, without UTF-8 assumption: {source}");
+        assert!(source.contains("<demo::Level as std::default::Default>::default()"));
+        assert!(!source.contains("<demo::Branch as std::default::Default>"), "an existing factory takes precedence");
+        assert!(source.contains("pub fn update_ledger(&self, target: &mut Ledger)"));
         assert!(source.contains("inner: Option<demo::Settings>"), "inferred services use the exported Rust path: {source}");
         assert!(source.contains("pub struct SharingToken { inner: Option<demo::Token> }"), "the shared service uses the reachable alias: {source}");
         assert!(source.contains("pub fn clone_shared(source: &Self) -> ffi::Result<Self, runtime::Error>"), "reference cloning must be explicit: {source}");

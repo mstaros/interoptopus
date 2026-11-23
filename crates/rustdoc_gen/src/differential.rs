@@ -16,6 +16,14 @@ fn main() {
     let settings = repo.settings().unwrap();
     println!("settings={}", settings.active());
     println!("settings_enabled={}", settings.enable(true).active());
+    let level = demo::Level::default();
+    println!("level={}", level.current());
+    println!("raised={}", level.increment(4).current());
+    let mut ledger = repo.ledger();
+    for _ in 0..3 {
+        let outcome = if repo.update_ledger(&mut ledger).is_ok() { "ok" } else { "error" };
+        println!("ledger={outcome}|{}", ledger.total());
+    }
     let mut branch = demo::Branch::new();
     let first = Clone::clone(branch.select(false));
     let child = Clone::clone(branch.select(true));
@@ -233,6 +241,22 @@ static class Program
             Console.WriteLine("settings=" + (settings.Active() ? "true" : "false"));
             settings.Enable(true);
             Console.WriteLine("settings_enabled=" + (settings.Active() ? "true" : "false"));
+        }
+        using (var level = Level.Default())
+        {
+            Console.WriteLine($"level={level.Current()}");
+            level.Increment(4);
+            Console.WriteLine($"raised={level.Current()}");
+        }
+        using (var ledger = Ledger.RepoLedger(repo))
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                string outcome = "ok";
+                try { repo.UpdateLedger(ledger); }
+                catch (EnumException<Error>) { outcome = "error"; }
+                Console.WriteLine($"ledger={outcome}|{ledger.Total()}");
+            }
         }
         using (var branch = Branch.New())
         using (var firstSelection = Branch.Select(branch, false))

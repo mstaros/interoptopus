@@ -435,6 +435,8 @@ pub struct Implementations {
     byte_slice_traits: BTreeSet<String>,
     /// Concrete value types with a direct, unconditional standard `Clone` implementation.
     cloneable_types: BTreeSet<String>,
+    /// Concrete nominal values with an unconditional standard `Default` implementation.
+    default_types: BTreeSet<String>,
     /// Opaque source values and their concrete `From` destinations, with public Rust paths.
     from_opaque: BTreeMap<String, BTreeMap<String, Option<String>>>,
     /// Sources that can borrow any incoming byte slice through a direct From implementation.
@@ -583,9 +585,13 @@ impl Implementations {
         {
             match &implementation.for_ {
                 Type::Slice(element) if is_byte(element) => { self.byte_slice_traits.insert(trait_path.clone()); }
-                Type::ResolvedPath(path) if trait_path == "core::clone::Clone" && matches!(plain_args(path), Some([]))
+                Type::ResolvedPath(path) if matches!(plain_args(path), Some([]))
                     && krate.paths.get(&path.id).is_some_and(|item| matches!(item.kind, ItemKind::Struct | ItemKind::Enum | ItemKind::Union)) => {
-                    self.cloneable_types.insert(renderer.path(path));
+                    match trait_path.as_str() {
+                        "core::clone::Clone" => { self.cloneable_types.insert(renderer.path(path)); }
+                        "core::default::Default" => { self.default_types.insert(renderer.path(path)); }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
@@ -943,7 +949,8 @@ impl Implementations {
 pub struct Classifier<'a> {
     renderer: &'a Renderer,
     types: BTreeMap<String, Mapping>,
-    inferred_services: BTreeSet<String>,
+    /// Canonical service paths and whether the constructor is supplied by `Default`.
+    inferred_services: BTreeMap<String, bool>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -961,7 +968,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_services: BTreeSet::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -989,7 +996,7 @@ impl<'a> Classifier<'a> {
                     continue;
                 }
             }
-            lookup.infer_service(path);
+            lookup.infer_service(path, false);
         }
         lookup
     }
@@ -998,18 +1005,34 @@ impl<'a> Classifier<'a> {
         self.implementations.resolve_mapped(ty, self.renderer, &self.types)
     }
 
-    pub(crate) fn infer_service(&mut self, canonical: &str) {
+    pub(crate) fn infer_service(&mut self, canonical: &str, use_default: bool) {
         self.types.insert(canonical.to_owned(), self.implementations.services[canonical].0.clone());
-        self.inferred_services.insert(canonical.to_owned());
+        self.inferred_services.insert(canonical.to_owned(), use_default);
+    }
+
+    pub(crate) fn has_default(&self, path: &str) -> bool {
+        self.implementations.default_types.contains(path) && self.implementations.is_concrete_value(path)
+    }
+
+    pub(crate) fn uses_default_constructor(&self, name: &str) -> bool {
+        self.inferred_services.iter().any(|(path, use_default)| *use_default && mirror_name(path).as_deref() == Some(name))
+    }
+
+    /// Preserve conversions for opaque types that already cross as data.
+    pub(crate) fn has_opaque_data_conversion(&self, path: &str) -> bool {
+        let facts = self.implementations;
+        facts.integer_output(path).is_some()
+            || facts.from_opaque.get(path).is_some_and(|choices| choices.keys().any(|ty| self.types.get(ty) == Some(&Mapping::Bytes)))
+            || facts.borrowed_parsers.get(path).is_some_and(|choices| choices.keys().any(|ty| ty == "[u8]" || self.types.get(ty) == Some(&Mapping::Bytes)))
     }
 
     /// Use the reachable Rust path even when a private module defines an inferred service.
     pub(crate) fn inferred_service_path(&self, canonical: &str) -> Option<&str> {
-        self.inferred_services.contains(canonical).then(|| self.implementations.services[canonical].1.as_str())
+        self.inferred_services.contains_key(canonical).then(|| self.implementations.services[canonical].1.as_str())
     }
 
     pub(crate) fn is_inferred_service(&self, name: &str) -> bool {
-        self.inferred_services.iter().any(|path| mirror_name(path).as_deref() == Some(name))
+        self.inferred_services.keys().any(|path| mirror_name(path).as_deref() == Some(name))
     }
 
     pub(crate) fn shared_types(&self) -> impl Iterator<Item = &str> {
@@ -1515,7 +1538,20 @@ impl<'a> Classifier<'a> {
         Some((facts.path_from_root(&parser.target_public)?, public))
     }
 
+    /// A separate owned object can be borrowed mutably by a handle method for one call.
+    /// A single argument and distinct service types prevent aliasing the exclusive borrow.
+    pub(crate) fn mutable_owned_input(&self, function: &Function) -> Option<String> {
+        let [(_, Type::BorrowedRef { lifetime, is_mutable: true, type_ })] = function.params.as_slice() else { return None };
+        let Type::ResolvedPath(path) = type_.as_ref() else { return None };
+        if function.receiver != Receiver::Shared || !function.scoped_receiver || function.has_other_bounds
+            || !function.generics.is_empty() || !function.consts.is_empty() || self.owner_mapping(function) != Some(Mapping::Handle)
+            || lifetime.as_deref().is_some_and(|lt| lt != "'_") || !matches!(plain_args(path), Some([])) { return None; }
+        let canonical = self.renderer.path(path);
+        (self.types.get(&canonical) == Some(&Mapping::Owned) && self.implementations.is_concrete_value(&canonical)).then_some(canonical)
+    }
+
     fn input(&self, ty: &Type, function: &Function, independent: bool) -> Result<(), Reason> {
+        if self.mutable_owned_input(function).is_some() { return Ok(()); }
         if self.byte_parser(ty, function).is_some() { return Ok(()); }
         if self.slice_reader(ty, function, independent) { return Ok(()); }
         if self.is_os_str_borrow(ty) {
