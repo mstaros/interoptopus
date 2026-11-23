@@ -70,6 +70,9 @@
 //! A call-scoped `&(impl Trait + ?Sized)` or `&T` with equivalent bounds can borrow an
 //! `ffi::Slice<u8>` directly when the traits have no explicit generic arguments and rustdoc
 //! records an unconditional implementation on `[u8]` for each one.
+//! A direct borrow of a concrete opaque value can take a byte slice when rustdoc provides
+//! one applicable `TryFrom` from raw or mapped bytes and a concrete displayable error.
+//! The parsed value lives through the call and a conversion failure uses the runtime error.
 //! A by-value `impl std::io::Read` or equivalent named parameter can borrow the full
 //! contents of an `ffi::Slice<u8>` when the call can choose `&[u8]` as its concrete reader.
 //! A direct shared `&OsStr` input uses raw bytes on Unix and WASI, little-endian UTF-16
@@ -91,6 +94,8 @@
 //! Only a present value becomes an owned handle. Absence crosses as `ffi::Option::None`.
 //! An immutable borrow of a concrete owned service or runtime handle can cross as an owned
 //! clone when rustdoc records an unconditional standard `Clone` implementation on the value.
+//! A method on an inferred owned service returning `&mut Self` can similarly clone the actual
+//! referent. Its constructor takes the original service mutably and preserves its mutations.
 //! An opaque result with a unique standard `From` conversion to a mapped byte type can be
 //! moved into that type before its bytes are copied. A returned tuple can transfer such fields.
 //! An immutable borrow can use the same conversion if the concrete source implements `Clone`.
@@ -288,6 +293,8 @@ struct ConversionRequirements {
     os_str_inputs: Vec<String>,
     /// Reader parameters served from a call-scoped slice.
     reader_inputs: Vec<String>,
+    /// Parameters parsed from complete byte slices through a concrete standard TryFrom.
+    parsed_inputs: Vec<(String, String)>,
     /// The returned service owns a clone of the borrowed Rust value.
     cloned_result: bool,
     /// An owned result was moved through a documented conversion into a mapped byte type.
@@ -364,6 +371,8 @@ enum Conv {
     Bytes,
     /// A call-scoped native OS string from the platform's wire bytes.
     OsStr,
+    /// A call-scoped opaque value parsed through its native TryFrom implementation.
+    ParsedBytes { target: String, source: String },
     /// A byte-string type converted from `&[u8]` with `Into`.
     BytesInto,
     /// `Vec<u8>`, which also converts into owned byte strings.
@@ -924,9 +933,13 @@ impl Emitter<'_> {
             matches!(output, Type::BorrowedRef { is_mutable: true, type_, .. }
                 if matches!(type_.as_ref(), Type::Generic(name) if name == "Self"))
         });
-        if returns_mut_self && self.context.classifier.inferred_service_path(path).is_some() {
+        let clone_mut_result = returns_mut_self && self.context.classifier.inferred_service_path(path).is_some();
+        if clone_mut_result && (function.receiver != Receiver::Exclusive || !function.scoped_receiver
+            || !self.context.classifier.concrete_clone(path) || !function.generics.is_empty() || function.has_other_bounds)
+        {
             return Err("the returned mutable reference may identify another instance".to_owned());
         }
+        let source_name = fresh_parameter(function, "source_".to_owned(), &[]);
         let (receiver, constructor, builder) = match &function.receiver {
             Receiver::None if self_result.is_some() => ("", self_result, false),
             Receiver::Shared => ("&self", None, false),
@@ -952,11 +965,19 @@ impl Emitter<'_> {
             declarations.push(format!("{name}: {}", input.ffi));
             arguments.push(argument(&name, &input.conv, "self", "", &mut setup));
         }
+        if clone_mut_result && self.used_owned.borrow().contains_key(&service_name) {
+            return Err("another argument could alias the mutably borrowed source service".to_owned());
+        }
         let method = raw(&function.name);
         let call = format!("{}({})", method, arguments.join(", "));
         let (returns, value) = if let Some(result) = constructor {
             self.requirements.borrow_mut().cloned_result = result.cloned;
             let (returns, value) = result.wrap(&format!("{rust_type}::{call}"), "Some");
+            (returns.to_owned(), value)
+        } else if clone_mut_result {
+            self.requirements.borrow_mut().cloned_result = true;
+            let call = format!("{source_name}.inner.as_mut().expect(\"owned Rust object already consumed\").{call}");
+            let (returns, value) = FactoryResult { fallible: false, optional: false, cloned: true }.wrap(&call, "Some");
             (returns.to_owned(), value)
         } else if builder {
             ("()".to_owned(), format!(
@@ -974,7 +995,10 @@ impl Emitter<'_> {
             }
         };
         let mut parameters = declarations;
-        if !receiver.is_empty() {
+        if clone_mut_result {
+            // A service constructor owns the cloned return. Its source stays live after the call.
+            parameters.insert(0, format!("{source_name}: &mut Self"));
+        } else if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
         let name = escaped(&function.name);
@@ -986,7 +1010,7 @@ impl Emitter<'_> {
             owned_inputs: self.used_owned.take(),
             requires_handle: false,
             name,
-            rank: 0,
+            rank: if clone_mut_result { 17 } else { 0 },
             path: function.path.clone(),
             source,
             mirrors,
@@ -1016,6 +1040,17 @@ impl Emitter<'_> {
             }
         }
         if let Planned::Member(member) = &mut plan {
+            let parsed = !member.requirements.parsed_inputs.is_empty();
+            if (parsed || (declared.receiver == Receiver::Exclusive && member.requirements.cloned_result))
+                && declared.params.iter().any(|(_, ty)| self.context.classifier.resolve_type(ty) != *ty) {
+                return Err("cannot prove a call-scoped input through a specialized alias".to_owned());
+            }
+            if parsed {
+                if !self.context.classifier.can_choose_local_input(declared) || !declared.generics.is_empty() {
+                    return Err("the parsed value must be borrowed only for this call".to_owned());
+                }
+                member.rank = member.rank.max(18);
+            }
             let conversion_rank = if !member.requirements.byte_destinations.is_empty() {
                 let classifier = self.context.classifier;
                 if !classifier.can_choose_local_input(declared)
@@ -1229,6 +1264,10 @@ impl Emitter<'_> {
         if self.context.classifier.slice_reader(ty, function, function.independent_inputs.get(index) == Some(&true)) {
             self.requirements.borrow_mut().reader_inputs.push(name.to_owned());
             return Ok(Input::new("ffi::Slice<u8>", Conv::Bytes));
+        }
+        if let Some((target, source)) = self.context.classifier.byte_parser(ty, function) {
+            self.requirements.borrow_mut().parsed_inputs.push((name.to_owned(), target.clone()));
+            return Ok(Input::new("ffi::Slice<u8>", Conv::ParsedBytes { target: rust_path(&target), source: rust_path(&source) }));
         }
         if self.context.classifier.is_os_str_borrow(ty) {
             if !self.context.classifier.can_borrow_os_str(ty, function) {
@@ -2459,6 +2498,9 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
     for destination in &requirements.byte_destinations {
         let _ = writeln!(source, "{indent}/// Converts the opaque value into `{destination}` with Rust's `From` implementation before copying its bytes.");
     }
+    for (parameter, target) in &requirements.parsed_inputs {
+        let _ = writeln!(source, "{indent}/// Parses `{parameter}` into `{target}` with its Rust `TryFrom` implementation for this call.");
+    }
     for parameter in &requirements.reader_inputs {
         let _ = writeln!(source, "{indent}/// `{parameter}` supplies the reader's entire contents in memory for this call.");
     }
@@ -2502,6 +2544,11 @@ fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: 
         Conv::OsStr => {
             setup.push(format!("let {name} = self::os_str_input::decode({name}.as_slice())?;"));
             format!("{name}.as_ref()")
+        }
+        Conv::ParsedBytes { target, source } => {
+            let bytes = if source == "[u8]" { format!("{name}.as_slice()") } else { format!("{name}.as_slice().into()") };
+            setup.push(format!("let {name} = <{target} as std::convert::TryFrom<&{source}>>::try_from({bytes}).map_err(runtime::error)?;"));
+            format!("&{name}")
         }
         Conv::BytesInto => format!("{name}.as_slice().into()"),
         Conv::BytesOwned => format!("{name}.as_slice().to_vec()"),
@@ -2566,7 +2613,7 @@ fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: 
                 Conv::Mirror { function, fallible, .. } => (format!("{function}(value)"), *fallible, ""),
                 Conv::Range { borrowed: false } => ("std::ops::Range { start: value.start, end: value.end }".to_owned(), false, ""),
                 Conv::Option(_) => unreachable!("nested options are rejected when lowering"),
-                Conv::OsStr | Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::OwnedMove | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } | Conv::Range { borrowed: true } => {
+                Conv::OsStr | Conv::ParsedBytes { .. } | Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::OwnedMove | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } | Conv::Range { borrowed: true } => {
                     unreachable!("only simple optional parameters pass lowering")
                 }
             };

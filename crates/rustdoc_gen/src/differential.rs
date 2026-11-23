@@ -16,6 +16,16 @@ fn main() {
     let settings = repo.settings().unwrap();
     println!("settings={}", settings.active());
     println!("settings_enabled={}", settings.enable(true).active());
+    let mut branch = demo::Branch::new();
+    let first = Clone::clone(branch.select(false));
+    let child = Clone::clone(branch.select(true));
+    println!("selected={}|{}|{}", branch.value(), first.value(), child.value());
+    drop(branch);
+    println!("detached_selection={}", child.with_value(92).value());
+    for bytes in [&[][..], &[0, 255], &[128, 0], &[1]] {
+        let value = demo::OpaqueSmallValue::try_from(bytes).map(|v| demo::parsed_total(&v));
+        println!("parsed={}", value.map_or_else(|_| "error".to_owned(), |v| v.to_string()));
+    }
     let item = repo.find(7).expect("first item");
     println!("keyed_sum={}", demo::sum_items(&item, repo.find(13).expect("second item")));
     println!("keyed_missing={}", repo.find(0).is_none());
@@ -223,6 +233,21 @@ static class Program
             Console.WriteLine("settings=" + (settings.Active() ? "true" : "false"));
             settings.Enable(true);
             Console.WriteLine("settings_enabled=" + (settings.Active() ? "true" : "false"));
+        }
+        using (var branch = Branch.New())
+        using (var firstSelection = Branch.Select(branch, false))
+        using (var child = Branch.Select(branch, true))
+        {
+            Console.WriteLine($"selected={branch.Value()}|{firstSelection.Value()}|{child.Value()}");
+            branch.Dispose();
+            child.WithValue(92);
+            Console.WriteLine($"detached_selection={child.Value()}");
+        }
+        foreach (byte[] bytes in new byte[][] { [], [0, 255], [128, 0], [1] })
+        {
+            using var slice = bytes.Slice();
+            var result = Interop.demo_parsed_total(slice);
+            Console.WriteLine("parsed=" + (result.IsErr ? "error" : result.AsOk().ToString(CultureInfo.InvariantCulture)));
         }
         Console.WriteLine("keyed_sum=" + repo.DemoSumItems(7, 13));
         try

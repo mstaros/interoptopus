@@ -1505,6 +1505,20 @@ pub struct OpaqueSmallValue {
 impl OpaqueSmallValue {
     pub fn total(&self) -> u32 { self.count + self.offset }
 }
+impl<'a> TryFrom<&'a [u8]> for OpaqueSmallValue {
+    type Error = Name;
+    fn try_from(input: &'a [u8]) -> Result<Self, Name> {
+        let [hi, lo] = *input else { return Err(Name("two bytes required".into())) };
+        Ok(Self { count: u32::from(hi) << 8, offset: u32::from(lo) })
+    }
+}
+impl TryFrom<&Name> for OpaqueSmallValue {
+    type Error = Name;
+    fn try_from(_: &Name) -> Result<Self, Name> { Ok(Self { count: 0, offset: 42 }) }
+}
+pub fn parsed_total(value: &OpaqueSmallValue) -> u32 { value.total() }
+pub fn static_input(_: &'static OpaqueSmallValue) {}
+pub fn mut_input(_: &mut OpaqueSmallValue) {}
 impl From<OpaqueSmallValue> for schema::Key {
     fn from(value: OpaqueSmallValue) -> Self { Self(value.total().to_be_bytes().to_vec()) }
 }
@@ -1661,6 +1675,20 @@ impl Repo {
         }
     }
 }
+#[derive(Clone, Default)]
+pub struct Branch { value: u8, child: Option<Box<Branch>> }
+impl Branch {
+    pub fn new() -> Self { Self::default() }
+    pub fn with_value(mut self, value: u8) -> Self { self.value = value; self }
+    pub fn value(&self) -> u8 { self.value }
+    pub fn select(&mut self, child: bool) -> &mut Self {
+        self.value += 1;
+        if child { self.child.get_or_insert_with(|| Box::new(Self::new().with_value(73))) } else { self }
+    }
+    pub fn retained(&'static mut self) -> &'static mut Self { self }
+    pub fn with_peer(&mut self, _: &Self) -> &mut Self { self }
+}
+
 mod produced {
     /// Callers obtain an independent instance through a factory.
     pub struct Settings { active: bool }
@@ -1795,7 +1823,17 @@ impl Repo {
             }
             trial.write(&path).unwrap();
             analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(path.clone()), dependency_json: Vec::new(), probe: None }).unwrap();
-            assert_eq!(Manifest::read(&path).unwrap().items.iter().find(|item| item.path == "demo::Repo::window_pair").unwrap().status, Status::Unresolved, "{label}");
+            let trial = Manifest::read(&path).unwrap();
+            assert_eq!(trial.items.iter().find(|item| item.path == "demo::Repo::window_pair").unwrap().status, Status::Unresolved, "{label}");
+            if !only_static {
+                assert_eq!(trial.items.iter().find(|item| item.path == "demo::parsed_total").unwrap().status, Status::Unresolved, "two byte parsers");
+            }
+        }
+        for path in ["demo::Branch::select", "demo::parsed_total"] {
+            assert_eq!(status(path), Status::Ready, "{path}");
+        }
+        for path in ["demo::Branch::retained", "demo::Branch::with_peer", "demo::mut_input", "demo::static_input"] {
+            assert_eq!(status(path), Status::Unresolved, "{path}");
         }
         assert_eq!(status("demo::Settings::enable"), Status::Ready);
         assert_eq!(status("demo::Settings::empty_repo"), Status::Ready);
@@ -1978,7 +2016,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (146, 108),
+            (151, 112),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");

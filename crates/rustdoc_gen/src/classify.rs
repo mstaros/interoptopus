@@ -4,7 +4,7 @@
 //! implementations rustdoc reports.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use rustdoc_types::{
@@ -414,6 +414,14 @@ const IO_RESULT: [&str; 2] = ["core::io::error::Result", "std::io::error::Result
 /// The standard reader implemented by a shared byte slice.
 const READ: &str = "std::io::Read";
 
+/// A direct TryFrom<&Source> for a concrete opaque target.
+#[derive(Debug)]
+struct BorrowedParser {
+    target_public: String,
+    source_public: Option<String>,
+    error: String,
+}
+
 /// Trait implementations listed in rustdoc JSON, plus the type facts proposals need.
 ///
 /// Each trait keeps its implementing types as the renderer writes them. Blanket and negative
@@ -429,6 +437,10 @@ pub struct Implementations {
     cloneable_types: BTreeSet<String>,
     /// Opaque source values and their concrete `From` destinations, with public Rust paths.
     from_opaque: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    /// Sources that can borrow any incoming byte slice through a direct From implementation.
+    borrowed_byte_views: BTreeSet<String>,
+    /// Opaque targets and their unconditional parsers, indexed by the borrowed source.
+    borrowed_parsers: BTreeMap<String, BTreeMap<String, BorrowedParser>>,
     /// `Deref` targets by implementing type.
     deref_targets: BTreeMap<String, String>,
     /// The concrete primitive `Flags::Bits` type of a bitflags implementation.
@@ -466,6 +478,18 @@ impl Implementations {
     pub fn add(&mut self, krate: &Crate) {
         let renderer = Renderer::new(krate);
         let public_paths = surface::public_paths(krate);
+        let mut type_paths = public_paths.clone();
+        for item in krate.index.values().filter(|item| matches!(item.visibility, rustdoc_types::Visibility::Public)) {
+            match &item.inner {
+                ItemEnum::StructField(ty) => external_type_paths(krate, ty, &mut type_paths),
+                ItemEnum::Function(f) => {
+                    for ty in f.sig.inputs.iter().map(|(_, ty)| ty).chain(&f.sig.output) {
+                        external_type_paths(krate, ty, &mut type_paths);
+                    }
+                }
+                _ => {}
+            }
+        }
         let name = krate.index.get(&krate.root).and_then(|root| root.name.clone()).unwrap_or_default();
         self.crates.insert(name.clone());
         for (id, public) in &public_paths {
@@ -513,17 +537,16 @@ impl Implementations {
             match &item.inner {
                 ItemEnum::Impl(implementation) => {
                     self.implementation(krate, &renderer, implementation);
+                    if let Some(source) = borrowed_byte_view(krate, &renderer, implementation) {
+                        self.borrowed_byte_views.insert(source);
+                    }
+                    if let Some((target, source, parser)) = borrowed_parser(krate, &renderer, implementation, &type_paths) {
+                        self.borrowed_parsers.entry(target).or_default().insert(source, parser);
+                    }
                     if let Some((source, dest)) = from_opaque(krate, &renderer, implementation)
                         && public_paths.contains_key(&source.id)
                     {
-                        let public = public_paths.get(&dest.id).cloned().or_else(|| {
-                            // An external crate may be re-exported without its own JSON. Rustdoc
-                            // spells its public root types as e.g. `dependency::Type`.
-                            let summary = krate.paths.get(&dest.id)?;
-                            let external = krate.external_crates.get(&summary.crate_id)?;
-                            let (prefix, name) = dest.path.split_once("::")?;
-                            (prefix == external.name && summary.path.last()? == name).then(|| dest.path.clone())
-                        });
+                        let public = public_paths.get(&dest.id).cloned().or_else(|| external_root_type(krate, dest));
                         self.from_opaque.entry(renderer.path(source)).or_default().insert(renderer.path(dest), public);
                     }
                 }
@@ -1212,7 +1235,7 @@ impl<'a> Classifier<'a> {
         self.byte_destination(referent)
     }
 
-    fn concrete_clone(&self, canonical: &str) -> bool {
+    pub(crate) fn concrete_clone(&self, canonical: &str) -> bool {
         !self.implementations.is_generic(canonical) && self.implementations.cloneable_types.contains(canonical)
     }
 
@@ -1472,7 +1495,28 @@ impl<'a> Classifier<'a> {
         }
     }
 
+    /// The unique byte parser for an unmapped, concrete parameter borrowed for this call.
+    pub(crate) fn byte_parser(&self, ty: &Type, function: &Function) -> Option<(String, String)> {
+        let Type::BorrowedRef { lifetime, is_mutable: false, type_ } = ty else { return None };
+        let Type::ResolvedPath(target) = type_.as_ref() else { return None };
+        if lifetime.as_deref().is_some_and(|lt| lt != "'_") || !matches!(plain_args(target), Some([]))
+            || !function.generics.is_empty() || !self.can_choose_local_input(function) { return None; }
+        let target = self.renderer.path(target);
+        if self.types.contains_key(&target) { return None; }
+        let facts = self.implementations;
+        let mut choices = facts.borrowed_parsers.get(&target)?.iter()
+            .filter(|(key, _)| key.as_str() == "[u8]" || self.types.get(*key) == Some(&Mapping::Bytes));
+        let (source, parser) = choices.next()?;
+        if choices.next().is_some() || !facts.is_concrete_value(&parser.error) || !facts.implements_exactly(&parser.error, DISPLAY) { return None; }
+        let public = if source == "[u8]" { source.clone() } else {
+            if facts.documents(source) && !facts.borrowed_byte_views.contains(source) { return None; }
+            facts.path_from_root(parser.source_public.as_deref()?)?
+        };
+        Some((facts.path_from_root(&parser.target_public)?, public))
+    }
+
     fn input(&self, ty: &Type, function: &Function, independent: bool) -> Result<(), Reason> {
+        if self.byte_parser(ty, function).is_some() { return Ok(()); }
         if self.slice_reader(ty, function, independent) { return Ok(()); }
         if self.is_os_str_borrow(ty) {
             return if self.can_borrow_os_str(ty, function) { Ok(()) } else {
@@ -1950,6 +1994,65 @@ fn has_hidden_state(krate: &Crate, structure: &Struct) -> bool {
         StructKind::Tuple(fields) => fields.iter().any(|field| field.as_ref().is_none_or(private)),
         StructKind::Unit => false,
     }
+}
+
+/// A documented signature can supply the public spelling of a type from an undocumented crate.
+fn external_type_paths(krate: &Crate, ty: &Type, paths: &mut HashMap<Id, String>) {
+    match ty {
+        Type::BorrowedRef { type_, .. } | Type::Slice(type_) => external_type_paths(krate, type_, paths),
+        Type::ResolvedPath(path) => {
+            if let Some(public) = external_root_type(krate, path) { paths.entry(path.id).or_insert(public); }
+            for arg in type_args(path) { external_type_paths(krate, arg, paths); }
+        }
+        _ => {}
+    }
+}
+
+fn external_root_type(krate: &Crate, path: &Path) -> Option<String> {
+    let summary = krate.paths.get(&path.id)?;
+    let external = krate.external_crates.get(&summary.crate_id)?;
+    let (prefix, name) = path.path.split_once("::")?;
+    (prefix == external.name && summary.path.last()? == name).then(|| path.path.clone())
+}
+
+/// Source and lifetime of a standard conversion from a shared borrow of any call duration.
+fn borrowed_conversion<'a>(krate: &Crate, renderer: &Renderer, imp: &'a Impl, standard: &str) -> Option<(&'a Type, Option<&'a str>)> {
+    let trait_ = imp.trait_.as_ref()?;
+    if imp.is_negative || imp.is_synthetic || imp.blanket_impl.is_some() || !imp.generics.where_predicates.is_empty()
+        || renderer.path(trait_) != standard || krate.paths.get(&trait_.id)?.kind != ItemKind::Trait { return None; }
+    let [GenericArg::Type(Type::BorrowedRef { lifetime, is_mutable: false, type_ })] = plain_args(trait_)? else { return None };
+    let universal = match imp.generics.params.as_slice() {
+        [] => lifetime.as_deref().is_none_or(|lt| lt == "'_"),
+        [param] => lifetime.as_ref() == Some(&param.name) && matches!(&param.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty()),
+        _ => false,
+    };
+    universal.then_some((type_, lifetime.as_deref()))
+}
+
+fn borrowed_byte_view(krate: &Crate, renderer: &Renderer, imp: &Impl) -> Option<String> {
+    let Type::BorrowedRef { lifetime, is_mutable: false, type_ } = &imp.for_ else { return None };
+    let Type::ResolvedPath(path) = type_.as_ref() else { return None };
+    let (Type::Slice(element), source_lifetime) = borrowed_conversion(krate, renderer, imp, "core::convert::From")? else { return None };
+    (is_byte(element) && matches!(plain_args(path), Some([])) && lifetime.as_deref() == source_lifetime).then(|| renderer.path(path))
+}
+
+fn borrowed_parser(krate: &Crate, renderer: &Renderer, imp: &Impl, paths: &HashMap<Id, String>) -> Option<(String, String, BorrowedParser)> {
+    let (type_, _) = borrowed_conversion(krate, renderer, imp, "core::convert::TryFrom")?;
+    let Type::ResolvedPath(target) = &imp.for_ else { return None };
+    let ItemEnum::Struct(def) = &krate.index.get(&target.id)?.inner else { return None };
+    if !matches!(plain_args(target), Some([])) || !def.generics.params.is_empty() || !has_hidden_state(krate, def) { return None; }
+    let (source, public) = match type_ {
+        Type::Slice(element) if is_byte(element) => ("[u8]".to_owned(), None),
+        Type::ResolvedPath(path) if matches!(plain_args(path), Some([])) =>
+            (renderer.path(path), paths.get(&path.id).cloned().or_else(|| external_root_type(krate, path))),
+        _ => return None,
+    };
+    let error = imp.items.iter().filter_map(|id| krate.index.get(id)).find_map(|item| match &item.inner {
+        ItemEnum::AssocType { type_: Some(Type::ResolvedPath(path)), .. }
+            if item.name.as_deref() == Some("Error") && matches!(plain_args(path), Some([])) => Some(renderer.path(path)),
+        _ => None,
+    })?;
+    Some((renderer.path(target), source, BorrowedParser { target_public: paths.get(&target.id)?.clone(), source_public: public, error }))
 }
 
 /// A positive standard `From<Opaque>` for a concrete nominal type. A lifetime on the

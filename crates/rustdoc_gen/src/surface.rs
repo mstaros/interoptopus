@@ -246,7 +246,7 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
         if name == "self" && lifetime == "'static")
         || function.generics.params.iter().any(|p| matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if !outlives.is_empty()));
     let independent_inputs = if bounded_lifetimes { vec![false; params.len()] } else { independent_inputs(function, params, &generics) };
-    let local_borrow = function.sig.inputs.first().is_some_and(|(name, ty)| name == "self" && local_borrow_target(function, ty).is_some());
+    let local_borrow = function.sig.inputs.first().is_some_and(|(name, ty)| name == "self" && local_borrow_target(function, ty, true).is_some());
     // Bounds on Self or an impl parameter can specialize a method even on a general impl.
     let scoped_receiver = local_borrow && function.generics.where_predicates.iter().all(|predicate| matches!(predicate,
         WherePredicate::BoundPredicate { type_: Type::Generic(name), generic_params, .. } if generic_params.is_empty() && generics.contains_key(name)));
@@ -271,8 +271,9 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
 }
 
 /// A shared reference whose lifetime the caller can choose for this invocation.
-fn local_borrow_target<'a>(function: &rustdoc_types::Function, ty: &'a Type) -> Option<&'a Type> {
-    let Type::BorrowedRef { lifetime, is_mutable: false, type_ } = ty else { return None };
+fn local_borrow_target<'a>(function: &rustdoc_types::Function, ty: &'a Type, allow_mutable: bool) -> Option<&'a Type> {
+    let Type::BorrowedRef { lifetime, is_mutable, type_ } = ty else { return None };
+    if *is_mutable && !allow_mutable { return None; }
     let local = lifetime.as_ref().is_none_or(|lt| lt == "'_" || function.generics.params.iter().any(|p|
         p.name == *lt && matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty())));
     local.then_some(type_)
@@ -281,7 +282,7 @@ fn local_borrow_target<'a>(function: &rustdoc_types::Function, ty: &'a Type) -> 
 /// For each input, whether its type can be chosen independently of the other generic bounds.
 /// A type parameter must be inferred from an argument or from one of its associated type equalities.
 fn independent_inputs(function: &rustdoc_types::Function, params: &[(String, Type)], generics: &BTreeMap<String, Vec<GenericBound>>) -> Vec<bool> {
-    let inputs: Vec<_> = params.iter().map(|(_, ty)| local_borrow_target(function, ty).unwrap_or(ty)).collect();
+    let inputs: Vec<_> = params.iter().map(|(_, ty)| local_borrow_target(function, ty, false).unwrap_or(ty)).collect();
     let direct: HashSet<&String> = inputs.iter().filter_map(|ty| if let Type::Generic(name) = ty { Some(name) } else { None }).collect();
     let mut inferred = direct.clone();
     for bounds in direct.iter().filter_map(|name| generics.get(*name)) {
