@@ -161,8 +161,15 @@ fn main() {
         let result = repo.join_octets(&[9_u8][..], sample.as_slice());
         println!("join_octets={}", result.map_or_else(|_| "error".to_owned(), |bytes| bytes.iter().map(|b| format!("{b:02X}")).collect()));
     }
+    let first = Clone::clone(repo.borrowed_options());
+    let second = Clone::clone(repo.borrowed_options());
+    for mode in 0..3 {
+        let result = demo::maybe_options(&first, mode).map(|v| v.cloned());
+        println!("maybe_clone={}", match result { Ok(Some(v)) => v.value().to_string(), Ok(None) => "none".to_owned(), Err(_) => "error".to_owned() });
+    }
     let detached = repo.optional_reopen(true).unwrap();
     drop(repo);
+    println!("clones={}|{}", first.toggle(false).value(), second.value());
     println!("reopened={}", detached.differential_nonzero_count().get());
     println!("config_settings={}", from_config.active());
     let retained = std::sync::Arc::clone(&copy);
@@ -447,7 +454,20 @@ static class Program
             catch (EnumException<Error>) { Console.WriteLine("join_octets=error"); }
         }
         using var detached = Repo.OptionalReopen(repo, true) ?? throw new InvalidOperationException("missing handle");
+        using var firstClone = BuilderOptions.RepoBorrowedOptions(repo);
+        using var secondClone = BuilderOptions.RepoBorrowedOptions(repo);
+        foreach (byte mode in new byte[] { 0, 1, 2 })
+        {
+            try
+            {
+                using var maybeCopy = BuilderOptions.DemoMaybeOptions(firstClone, mode);
+                Console.WriteLine("maybe_clone=" + (maybeCopy is null ? "none" : maybeCopy.Value() ? "true" : "false"));
+            }
+            catch (EnumException<Error>) { Console.WriteLine("maybe_clone=error"); }
+        }
         repo.Dispose();
+        firstClone.Toggle(false);
+        Console.WriteLine("clones=" + (firstClone.Value() ? "true" : "false") + "|" + (secondClone.Value() ? "true" : "false"));
         Console.WriteLine("reopened=" + detached.DifferentialNonzeroCount().ToString(CultureInfo.InvariantCulture));
         Console.WriteLine("config_settings=" + (fromConfig.Active() ? "true" : "false"));
         using var retained = SharingToken.CloneShared(copy);

@@ -425,6 +425,8 @@ pub struct Implementations {
     by_reference: BTreeMap<String, BTreeSet<String>>,
     /// Unconditional, explicit implementations on the unsized `[u8]` type.
     byte_slice_traits: BTreeSet<String>,
+    /// Concrete value types with a direct, unconditional standard `Clone` implementation.
+    cloneable_types: BTreeSet<String>,
     /// `Deref` targets by implementing type.
     deref_targets: BTreeMap<String, String>,
     /// The concrete primitive `Flags::Bits` type of a bitflags implementation.
@@ -530,13 +532,19 @@ impl Implementations {
         }
         let implementer = renderer.ty(&implementation.for_);
         let trait_path = renderer.path(trait_);
-        if matches!(&implementation.for_, Type::Slice(element) if is_byte(element))
-            && !implementation.is_synthetic && implementation.blanket_impl.is_none()
+        if !implementation.is_synthetic && implementation.blanket_impl.is_none()
             && implementation.generics.params.is_empty() && implementation.generics.where_predicates.is_empty()
             && matches!(plain_args(trait_), Some([]))
             && krate.paths.get(&trait_.id).is_some_and(|item| item.kind == ItemKind::Trait)
         {
-            self.byte_slice_traits.insert(trait_path.clone());
+            match &implementation.for_ {
+                Type::Slice(element) if is_byte(element) => { self.byte_slice_traits.insert(trait_path.clone()); }
+                Type::ResolvedPath(path) if trait_path == "core::clone::Clone" && matches!(plain_args(path), Some([]))
+                    && krate.paths.get(&path.id).is_some_and(|item| matches!(item.kind, ItemKind::Struct | ItemKind::Enum | ItemKind::Union)) => {
+                    self.cloneable_types.insert(renderer.path(path));
+                }
+                _ => {}
+            }
         }
         let associated_type = |name: &str| {
             implementation.items.iter().filter_map(|id| krate.index.get(id)).find_map(|item| match &item.inner {
@@ -1155,6 +1163,19 @@ impl<'a> Classifier<'a> {
         self.types.get(canonical).cloned()
     }
 
+    /// An immutable factory result can be detached by cloning its concrete owned referent.
+    pub(crate) fn cloneable_service(&self, referent: &Type, function: &Function) -> Option<String> {
+        if !matches!(function.receiver, Receiver::None | Receiver::Shared) || !function.generics.is_empty()
+            || !self.can_choose_local_input(function) { return None; }
+        let target = match referent {
+            Type::ResolvedPath(path) if matches!(plain_args(path), Some([])) => self.renderer.path(path),
+            Type::Generic(name) if name == "Self" => function.owner.clone()?,
+            _ => return None,
+        };
+        (self.types.get(&target) == Some(&Mapping::Owned) && !self.implementations.is_generic(&target)
+            && self.implementations.cloneable_types.contains(&target)).then_some(target)
+    }
+
     /// Whether a record, enum or owned service already claims a generated type name.
     pub(crate) fn claims_type_name(&self, name: &str) -> bool {
         self.implementations.mirrors.values().any(|existing| existing == name)
@@ -1573,7 +1594,7 @@ impl<'a> Classifier<'a> {
                 Some(Mapping::Handle) if position == Position::Input => {
                     Err(Reason::new(Category::Receiver, "takes the runtime handle as a parameter"))
                 }
-                Some(Mapping::Owned | Mapping::Shared) if position == Position::Output => Err(self.blocked(inner, Category::Borrowed)),
+                Some(Mapping::Owned | Mapping::Shared) if position == Position::Output && self.cloneable_service(inner, function).is_none() => Err(self.blocked(inner, Category::Borrowed)),
                 _ => Ok(()),
             },
             Type::ResolvedPath(path) if self.has_mirror_definition(path) => {

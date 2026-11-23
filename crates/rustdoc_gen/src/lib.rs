@@ -1008,7 +1008,7 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
 pub mod builder {
     pub fn open(_: &(impl crate::Octets + ?Sized)) -> crate::Repo { crate::Repo }
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub struct Options {
         value: bool,
     }
@@ -1029,6 +1029,15 @@ pub mod builder {
         pub fn value(&self) -> bool {
             self.value
         }
+
+        pub fn defaults() -> &'static Self {
+            static OPTIONS: std::sync::OnceLock<Options> = std::sync::OnceLock::new();
+            OPTIONS.get_or_init(|| Self::new().toggle(true))
+        }
+
+        // A factory must call the standard trait even when an inherent method has this name.
+        #[allow(clippy::should_implement_trait)]
+        pub fn clone(&self) -> &[Self] { std::slice::from_ref(self) }
 
         pub fn reset(&mut self) {
             self.value = false;
@@ -1059,6 +1068,22 @@ pub fn options_enabled(options: &builder::Options) -> bool {
 
 pub fn make_options() -> builder::Options {
     builder::Options::new()
+}
+
+impl Repo {
+    pub fn borrowed_options(&self) -> &builder::Options { builder::Options::defaults() }
+    pub fn static_options(&'static self) -> &'static builder::Options { builder::Options::defaults() }
+}
+pub fn maybe_options(options: &builder::Options, mode: u8) -> std::io::Result<Option<&builder::Options>> {
+    match mode { 0 => Ok(None), 1 => Ok(Some(options)), _ => Err(std::io::Error::other("rejected")) }
+}
+pub fn mutable_options(options: &mut builder::Options) -> &mut builder::Options { options }
+pub fn borrowed_settings(settings: &Settings) -> &Settings { settings }
+pub fn nested_options() -> Vec<&'static builder::Options> { vec![builder::Options::defaults()] }
+pub fn typed_options<T>() -> &'static builder::Options { builder::Options::defaults() }
+pub fn permanent_options(_: TextRef<'static>) -> &'static builder::Options { builder::Options::defaults() }
+impl PathOptions {
+    pub fn static_options(&'static self) -> &'static builder::Options { builder::Options::defaults() }
 }
 
 pub fn consume_options(options: builder::Options) -> std::io::Result<Repo> {
@@ -1711,7 +1736,8 @@ impl Repo {
         assert_eq!(status("demo::Config::settings"), Status::Ready);
         assert_eq!(status("demo::Item::optional_token"), Status::Ready);
         for path in ["demo::view_octets", "demo::Repo::join_octets", "demo::octet_settings", "demo::open", "demo::Repo::native_units", "demo::os_settings",
-            "demo::after_prefix", "demo::Repo::read_pair", "demo::reader_settings"] {
+            "demo::after_prefix", "demo::Repo::read_pair", "demo::reader_settings",
+            "demo::Repo::borrowed_options", "demo::builder::Options::defaults", "demo::maybe_options"] {
             assert_eq!(status(path), Status::Ready, "{path}");
         }
         for path in ["demo::sized_octets", "demo::mutable_octets", "demo::static_octets", "demo::bounded_octets",
@@ -1720,7 +1746,9 @@ impl Repo {
             "demo::static_os_name", "demo::permanent_os_alias", "demo::bounded_os_name", "demo::mutable_os_name", "demo::optional_os_name",
             "demo::uninferred_os_name", "demo::Item::tied_os_name", "demo::Item::fixed_os_name",
             "demo::retained_reader", "demo::seekable_reader", "demo::writable_reader", "demo::iterating_reader", "demo::returned_reader",
-            "demo::optional_reader", "demo::coupled_reader", "demo::uninferred_reader", "demo::borrowed_reader", "demo::NativeRecord::open", "demo::Item::fixed_reader"] {
+            "demo::optional_reader", "demo::coupled_reader", "demo::uninferred_reader", "demo::borrowed_reader", "demo::NativeRecord::open", "demo::Item::fixed_reader",
+            "demo::Repo::static_options", "demo::mutable_options", "demo::borrowed_settings", "demo::nested_options", "demo::typed_options",
+            "demo::permanent_options", "demo::PathOptions::static_options"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
         }
         for path in ["demo::repo", "demo::Repo::optional_reopen", "demo::Item::open_repo", "demo::builder::Options::into_optional_repo"] {
@@ -1871,7 +1899,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (135, 89),
+            (138, 97),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
