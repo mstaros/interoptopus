@@ -989,7 +989,11 @@ impl Item<'_> {
 }
 
 pub mod schema {
-    pub struct Key;
+    pub struct Key(pub(crate) Vec<u8>);
+
+    impl AsRef<[u8]> for Key {
+        fn as_ref(&self) -> &[u8] { &self.0 }
+    }
 
     impl Key {
         pub fn name(&self) -> &'static str {
@@ -1005,6 +1009,27 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
 "#;
 
     const OWNED_DEMO: &str = r#"
+pub struct Window<'a>(&'a [u8]);
+impl<'a> From<Window<'a>> for schema::Key {
+    fn from(value: Window<'a>) -> Self { Self(value.0.iter().rev().copied().collect()) }
+}
+impl From<Window<'_>> for Name {
+    fn from(value: Window<'_>) -> Self { Self(value.0.len().to_string()) }
+}
+impl From<Window<'static>> for Bits {
+    fn from(_: Window<'static>) -> Self { Self(0) }
+}
+impl Repo {
+    pub fn window_pair<'a>(&self, bytes: &'a [u8], mode: u8) -> std::io::Result<Option<(&'a [u8], Window<'a>)>> {
+        match mode { 0 => Ok(None), 1 => Ok(Some((bytes, Window(bytes)))), _ => Err(std::io::Error::other("invalid mode")) }
+    }
+    pub fn window(&self) -> Window<'static> { Window(&[0, 255, 128]) }
+}
+pub fn take_window(_: Window<'_>) {}
+pub fn borrowed_window<'a>(value: &'a Window<'a>) -> &'a Window<'a> { value }
+pub fn typed_window<T>() -> Window<'static> { Window(&[]) }
+pub fn permanent_window(_: TextRef<'static>) -> Window<'static> { Window(&[]) }
+
 pub mod builder {
     pub fn open(_: &(impl crate::Octets + ?Sized)) -> crate::Repo { crate::Repo }
 
@@ -1713,13 +1738,32 @@ impl Repo {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let status = |path: &str| manifest.items.iter().find(|item| item.path == path).unwrap().status;
+        for path in ["demo::Repo::window", "demo::Repo::window_pair"] {
+            assert_eq!(status(path), Status::Ready, "{path}");
+        }
+        for path in ["demo::take_window", "demo::borrowed_window", "demo::typed_window", "demo::permanent_window"] {
+            assert_eq!(status(path), Status::Unresolved, "{path}");
+        }
+        for (label, only_static) in [("ambiguous", false), ("specialized", true)] {
+            let path = root.join(format!("{label}.json"));
+            let mut trial = manifest.clone();
+            if only_static {
+                trial.configuration.type_map.remove("demo::schema::Key");
+                trial.configuration.type_map.insert("demo::Bits".to_owned(), Mapping::Bytes);
+            } else {
+                trial.configuration.type_map.insert("demo::Name".to_owned(), Mapping::Bytes);
+            }
+            trial.write(&path).unwrap();
+            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(path.clone()), dependency_json: Vec::new(), probe: None }).unwrap();
+            assert_eq!(Manifest::read(&path).unwrap().items.iter().find(|item| item.path == "demo::Repo::window_pair").unwrap().status, Status::Unresolved, "{label}");
+        }
         assert_eq!(status("demo::Settings::enable"), Status::Ready);
         assert_eq!(status("demo::Settings::empty_repo"), Status::Ready);
         assert_eq!(status("demo::Settings::selected"), Status::Unresolved);
@@ -1899,7 +1943,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (138, 97),
+            (140, 101),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");

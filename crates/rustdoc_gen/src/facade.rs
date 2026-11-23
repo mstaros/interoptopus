@@ -91,6 +91,8 @@
 //! Only a present value becomes an owned handle. Absence crosses as `ffi::Option::None`.
 //! An immutable borrow of a concrete owned service can cross as an owned clone when rustdoc
 //! records an unconditional standard `Clone` implementation on the value itself.
+//! An opaque result with a unique standard `From` conversion to a mapped byte type can be
+//! moved into that type before its bytes are copied. A returned tuple can transfer such fields.
 //! A read-only factory on a keyed type borrows the source service, rebuilds the receiver
 //! with its configured recipe, and transfers its detached result to the destination service.
 //!
@@ -287,6 +289,8 @@ struct ConversionRequirements {
     reader_inputs: Vec<String>,
     /// The returned service owns a clone of the borrowed Rust value.
     cloned_result: bool,
+    /// An owned result was moved through a documented conversion into a mapped byte type.
+    byte_destinations: BTreeSet<String>,
     /// Every distinct `ffi::Vec<Element>` needs one native helper set.
     vectors: BTreeSet<VectorElement>,
     /// Primitive integer types requiring a two-bound half-open FFI range record.
@@ -990,7 +994,16 @@ impl Emitter<'_> {
             }
         }
         if let Planned::Member(member) = &mut plan {
-            if member.requirements.cloned_result { member.rank = 12; }
+            if !member.requirements.byte_destinations.is_empty() {
+                let classifier = self.context.classifier;
+                if !classifier.can_choose_local_input(declared)
+                    || (!declared.generics.is_empty() && !declared.independent_inputs.contains(&true))
+                    || declared.params.iter().any(|(_, ty)| classifier.resolve_type(ty) != *ty) {
+                    return Err("cannot prove the byte conversion's native call from its declared inputs".to_owned());
+                }
+                member.rank = 13;
+            }
+            else if member.requirements.cloned_result { member.rank = 12; }
             else if !member.requirements.reader_inputs.is_empty() { member.rank = 11; }
             else if !member.requirements.os_str_inputs.is_empty() { member.rank = 10; }
             else if declared.has_borrowed_generic_input() { member.rank = 9; }
@@ -1368,7 +1381,7 @@ impl Emitter<'_> {
                     }
                     ("alloc::boxed::Box", [inner]) => self.output(function, inner, &format!("(*{value})")),
                     ("alloc::borrow::Cow", [inner]) => self.output(function, &borrowed(inner), &format!("(&*{value})")),
-                    _ => self.mapped_output(&canonical, value, ty),
+                    _ => self.owned_byte_output(ty, value).unwrap_or_else(|| self.mapped_output(&canonical, value, ty)),
                 }
             }
             // Reached for items decided `collect` only: the classifier blocks other iterators.
@@ -1391,16 +1404,36 @@ impl Emitter<'_> {
         let name = format!("{}Tuple", pascal(&member));
         let mut fields = Vec::new();
         let mut values = Vec::new();
+        let mut bindings = Vec::new();
+        let moves = types.iter().any(|ty| self.context.classifier.byte_destination(ty).is_some());
         for (index, ty) in types.iter().enumerate() {
-            let (ffi, convert) = self.payload_out(ty, &format!("field{index}")).map_err(|why| format!("tuple item {index}: {why}"))?;
+            let binding = format!("field{index}");
+            let (pattern, output) = if let Some(output) = self.owned_byte_output(ty, &binding) {
+                (binding, output)
+            } else {
+                let output = self.payload_out(ty, &binding);
+                (if moves { format!("ref {binding}") } else { binding }, output)
+            };
+            let (ffi, convert) = output.map_err(|why| format!("tuple item {index}: {why}"))?;
+            bindings.push(pattern);
             fields.push(format!("    pub item{index}: {ffi},\n"));
             values.push(format!("item{index}: {convert}"));
         }
-        let bindings: Vec<String> = (0..types.len()).map(|index| format!("field{index}")).collect();
         let pattern = if bindings.len() == 1 { format!("({},)", bindings[0]) } else { format!("({})", bindings.join(", ")) };
         let definition = format!("\n/// The tuple `{path}` returns.\n#[ffi]\n#[derive(Clone)]\npub struct {name} {{\n{}}}\n", fields.concat());
         self.tuples.borrow_mut().push((name.clone(), definition));
-        Ok((name.clone(), format!("match &({value}) {{ {pattern} => {name} {{ {} }} }}", values.join(", "))))
+        let matched = if moves { value.to_owned() } else { format!("&({value})") };
+        Ok((name.clone(), format!("match {matched} {{ {pattern} => {name} {{ {} }} }}", values.join(", "))))
+    }
+
+    /// Consume the value itself and use the configured destination's existing byte conversion.
+    fn owned_byte_output(&self, ty: &Type, value: &str) -> Option<Result<(String, String), String>> {
+        let (canonical, public) = self.context.classifier.byte_destination(ty)?;
+        let converted = format!("<{} as std::convert::From<_>>::from({value})", rust_path(&public));
+        let mut requirements = self.requirements.borrow_mut();
+        requirements.byte_destinations.insert(public);
+        requirements.note_carrier("ffi::Vec<u8>");
+        Some(self.bytes_output(canonical, &converted))
     }
 
     /// A mapped type as a parameter, owned or borrowed; `None` when it does not cross.
@@ -2381,6 +2414,9 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
     let _ = writeln!(source, "{indent}/// Wraps `{}`.", item_path(path));
     if requirements.cloned_result {
         let _ = writeln!(source, "{indent}/// Returns an owned clone of the borrowed Rust value.");
+    }
+    for destination in &requirements.byte_destinations {
+        let _ = writeln!(source, "{indent}/// Converts the opaque value into `{destination}` with Rust's `From` implementation before copying its bytes.");
     }
     for parameter in &requirements.reader_inputs {
         let _ = writeln!(source, "{indent}/// `{parameter}` supplies the reader's entire contents in memory for this call.");

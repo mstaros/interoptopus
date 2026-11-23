@@ -427,6 +427,8 @@ pub struct Implementations {
     byte_slice_traits: BTreeSet<String>,
     /// Concrete value types with a direct, unconditional standard `Clone` implementation.
     cloneable_types: BTreeSet<String>,
+    /// Opaque source values and their concrete `From` destinations, with public Rust paths.
+    from_opaque: BTreeMap<String, BTreeMap<String, Option<String>>>,
     /// `Deref` targets by implementing type.
     deref_targets: BTreeMap<String, String>,
     /// The concrete primitive `Flags::Bits` type of a bitflags implementation.
@@ -507,7 +509,22 @@ impl Implementations {
                 _ => {}
             }
             match &item.inner {
-                ItemEnum::Impl(implementation) => self.implementation(krate, &renderer, implementation),
+                ItemEnum::Impl(implementation) => {
+                    self.implementation(krate, &renderer, implementation);
+                    if let Some((source, dest)) = from_opaque(krate, &renderer, implementation)
+                        && public_paths.contains_key(&source.id)
+                    {
+                        let public = public_paths.get(&dest.id).cloned().or_else(|| {
+                            // An external crate may be re-exported without its own JSON. Rustdoc
+                            // spells its public root types as e.g. `dependency::Type`.
+                            let summary = krate.paths.get(&dest.id)?;
+                            let external = krate.external_crates.get(&summary.crate_id)?;
+                            let (prefix, name) = dest.path.split_once("::")?;
+                            (prefix == external.name && summary.path.last()? == name).then(|| dest.path.clone())
+                        });
+                        self.from_opaque.entry(renderer.path(source)).or_default().insert(renderer.path(dest), public);
+                    }
+                }
                 ItemEnum::Struct(Struct { generics, impls, .. }) | ItemEnum::Enum(Enum { generics, impls, .. }) | ItemEnum::Union(Union { generics, impls, .. }) => {
                     let Some(summary) = krate.paths.get(&item.id) else { continue };
                     if !generics.params.is_empty() {
@@ -1163,6 +1180,17 @@ impl<'a> Classifier<'a> {
         self.types.get(canonical).cloned()
     }
 
+    /// The unique configured byte destination of an owned opaque result, and its public path.
+    pub(crate) fn byte_destination(&self, ty: &Type) -> Option<(&str, String)> {
+        let Type::ResolvedPath(path) = ty else { return None };
+        let source = self.renderer.path(path);
+        if self.types.contains_key(&source) || !plain_args(path)?.iter().all(|arg| matches!(arg, GenericArg::Lifetime(_))) { return None; }
+        let mut choices = self.implementations.from_opaque.get(&source)?.iter().filter(|(dest, _)| self.types.get(*dest) == Some(&Mapping::Bytes));
+        let (dest, public) = choices.next()?;
+        if choices.next().is_some() { return None; }
+        Some((dest, self.implementations.path_from_root(public.as_deref()?)?))
+    }
+
     /// An immutable factory result can be detached by cloning its concrete owned referent.
     pub(crate) fn cloneable_service(&self, referent: &Type, function: &Function) -> Option<String> {
         if !matches!(function.receiver, Receiver::None | Receiver::Shared) || !function.generics.is_empty()
@@ -1464,7 +1492,7 @@ impl<'a> Classifier<'a> {
         local && self.can_choose_local_input(function) && (function.generics.is_empty() || function.independent_inputs.contains(&true))
     }
 
-    fn can_choose_local_input(&self, function: &Function) -> bool {
+    pub(crate) fn can_choose_local_input(&self, function: &Function) -> bool {
         !function.has_other_bounds && match function.receiver {
             Receiver::Shared => function.scoped_receiver,
             _ => function.owner.as_deref().is_none_or(|owner| !self.implementations.is_generic(owner)),
@@ -1509,6 +1537,7 @@ impl<'a> Classifier<'a> {
             // A tuple result crosses as a record generated for it.
             Type::Tuple(types) if position == Position::Output => types.iter().try_for_each(|ty| self.value(ty, function, position)),
             Type::Generic(name) if name == "Self" => self.owner_value(function),
+            Type::ResolvedPath(_) if position == Position::Output && self.byte_destination(ty).is_some() => Ok(()),
             Type::ResolvedPath(path) => self.resolved(path, function, position),
             Type::BorrowedRef { lifetime: Some(lifetime), .. } if position == Position::Input && lifetime == "'static" => {
                 Err(Reason::new(Category::Borrowed, "the input must live for 'static"))
@@ -1892,6 +1921,29 @@ fn has_hidden_state(krate: &Crate, structure: &Struct) -> bool {
         StructKind::Tuple(fields) => fields.iter().any(|field| field.as_ref().is_none_or(private)),
         StructKind::Unit => false,
     }
+}
+
+/// A positive standard `From<Opaque>` for a concrete nominal type. A lifetime on the
+/// source must be available for every lifetime, including the borrow of this particular call.
+fn from_opaque<'i>(krate: &Crate, renderer: &Renderer, imp: &'i Impl) -> Option<(&'i Path, &'i Path)> {
+    let trait_ = imp.trait_.as_ref()?;
+    if imp.is_negative || imp.is_synthetic || imp.blanket_impl.is_some() || !imp.generics.where_predicates.is_empty()
+        || renderer.path(trait_) != "core::convert::From" || krate.paths.get(&trait_.id)?.kind != ItemKind::Trait { return None; }
+    let [GenericArg::Type(Type::ResolvedPath(source))] = plain_args(trait_)? else { return None };
+    let Type::ResolvedPath(dest) = &imp.for_ else { return None };
+    if !plain_args(dest)?.is_empty() || !matches!(krate.paths.get(&dest.id)?.kind, ItemKind::Struct | ItemKind::Enum) { return None; }
+    let ItemEnum::Struct(def) = &krate.index.get(&source.id)?.inner else { return None };
+    if !has_hidden_state(krate, def) { return None; }
+    let universal = match (def.generics.params.as_slice(), plain_args(source)?, imp.generics.params.as_slice()) {
+        ([], [], []) => true,
+        ([param], [GenericArg::Lifetime(name)], params) if matches!(&param.kind, GenericParamDefKind::Lifetime { .. }) => match params {
+            [] => name == "'_",
+            [param] => &param.name == name && matches!(&param.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty()),
+            _ => false,
+        },
+        _ => false,
+    };
+    universal.then_some((source, dest))
 }
 
 /// Generic arguments on a type path without associated-type constraints.

@@ -162,6 +162,13 @@ fn main() {
         println!("join_octets={}", result.map_or_else(|_| "error".to_owned(), |bytes| bytes.iter().map(|b| format!("{b:02X}")).collect()));
     }
     let first = Clone::clone(repo.borrowed_options());
+    for mode in 0..3 {
+        let result = repo.window_pair(&[0, 255, 128], mode);
+        println!("window={}", match result {
+            Ok(Some((original, opaque))) => format!("{}|{}", csv(original.iter().copied()), csv(demo::schema::Key::from(opaque).as_ref().iter().copied())),
+            Ok(None) => "none".into(), Err(_) => "error".into(),
+        });
+    }
     let second = Clone::clone(repo.borrowed_options());
     for mode in 0..3 {
         let result = demo::maybe_options(&first, mode).map(|v| v.cloned());
@@ -455,6 +462,15 @@ static class Program
         }
         using var detached = Repo.OptionalReopen(repo, true) ?? throw new InvalidOperationException("missing handle");
         using var firstClone = BuilderOptions.RepoBorrowedOptions(repo);
+        foreach (byte mode in new byte[] { 0, 1, 2 })
+        {
+            try
+            {
+                using var output = repo.WindowPair(new byte[] { 0, 255, 128 }, mode);
+                Console.WriteLine("window=" + (output.IsNone ? "none" : Csv(output.AsSome().item0.ToArray()) + "|" + Csv(output.AsSome().item1.ToArray())));
+            }
+            catch (EnumException<Error>) { Console.WriteLine("window=error"); }
+        }
         using var secondClone = BuilderOptions.RepoBorrowedOptions(repo);
         foreach (byte mode in new byte[] { 0, 1, 2 })
         {
