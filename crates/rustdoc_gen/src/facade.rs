@@ -10,8 +10,8 @@
 //! duplicate: a free function wins over a method of the service's own type, which wins over the
 //! other handle types. Any other clash, such as a keyed member `{type}_{method}` named like a
 //! method of the handle, or two module paths joined into one free-function name, is a decision
-//! (`name_clash`, see [`clashes`]). Methods of the other handle types that only convert between
-//! handle types are dropped. A `&mut self`
+//! (`name_clash`, see [`clashes`]). A shared method of a secondary handle can construct a
+//! service from the concrete owned handle it returns. Existing members keep their names. A `&mut self`
 //! method of the service's own type becomes a `&mut self` method that runs in the runtime's
 //! `update`, which keeps the change for later calls; a result that is the handle itself
 //! (`&mut Self`) returns nothing, and one taking a keyed handle is a decision, since that handle
@@ -824,6 +824,23 @@ impl Emitter<'_> {
         Some(result)
     }
 
+    /// A secondary accessor lends its receiver for this call. Only a concrete owned result
+    /// can be moved into the new holder, and alias expansion must preserve input lifetimes.
+    fn can_move_secondary_result(&self, declared: &Function, output: &Type) -> bool {
+        let classifier = self.context.classifier;
+        let facts = classifier.implementations();
+        if !classifier.can_choose_local_input(declared) || !declared.generics.is_empty()
+            || !declared.owner.as_deref().is_some_and(|owner| facts.is_concrete_value(owner))
+            || declared.params.iter().any(|(_, ty)| classifier.resolve_type(ty) != *ty) {
+            return false;
+        }
+        match factory_value(output, self.context.renderer) {
+            Some((Type::ResolvedPath(path), _)) => matches!(plain_args(path), Some([])) && facts.is_concrete_value(&self.context.renderer.path(path)),
+            Some((Type::Generic(name), _)) => name == "Self",
+            _ => false,
+        }
+    }
+
     /// The detached value returned by a service factory.
     fn owned_result(&self, function: &Function, ty: &Type) -> Option<(String, String, FactoryResult)> {
         let (canonical, result) = factory_target(ty, None, function, self.context.classifier, self.context.renderer)?;
@@ -999,21 +1016,21 @@ impl Emitter<'_> {
             }
         }
         if let Planned::Member(member) = &mut plan {
-            if !member.requirements.byte_destinations.is_empty() {
+            let conversion_rank = if !member.requirements.byte_destinations.is_empty() {
                 let classifier = self.context.classifier;
                 if !classifier.can_choose_local_input(declared)
                     || (!declared.generics.is_empty() && !declared.independent_inputs.contains(&true))
                     || declared.params.iter().any(|(_, ty)| classifier.resolve_type(ty) != *ty) {
                     return Err("cannot prove the byte conversion's native call from its declared inputs".to_owned());
                 }
-                member.rank = if member.requirements.cloned_bytes { 15 } else { 13 };
-            }
-            else if member.requirements.cloned_result {
-                member.rank = if member.place == Place::Service { 14 } else { 12 };
-            }
-            else if !member.requirements.reader_inputs.is_empty() { member.rank = 11; }
-            else if !member.requirements.os_str_inputs.is_empty() { member.rank = 10; }
-            else if declared.has_borrowed_generic_input() { member.rank = 9; }
+                if member.requirements.cloned_bytes { 15 } else { 13 }
+            } else if member.requirements.cloned_result {
+                if member.place == Place::Service { 14 } else { 12 }
+            } else if !member.requirements.reader_inputs.is_empty() { 11 }
+            else if !member.requirements.os_str_inputs.is_empty() { 10 }
+            else if declared.has_borrowed_generic_input() { 9 }
+            else { 0 };
+            member.rank = member.rank.max(conversion_rank);
         }
         Ok(plan)
     }
@@ -1061,8 +1078,9 @@ impl Emitter<'_> {
         let persistent = rank == 1 && function.receiver == Receiver::Exclusive;
         // `&mut self` on a keyed type reaches the emitter only when decided `rebuilt`.
         let method = function.receiver == Receiver::Shared || persistent || (keyed_owner.is_some() && matches!(function.receiver, Receiver::Value | Receiver::Exclusive));
-        if method && constructor.is_some() && rank == 2 {
-            return Ok(Planned::Dropped("converts between handle types".to_owned()));
+        let secondary_factory = method && rank == 2 && constructor.is_some();
+        if secondary_factory && !function.output.as_ref().is_some_and(|ty| self.can_move_secondary_result(declared, ty)) {
+            return Err("cannot prove a call-scoped conversion into an owned runtime handle".to_owned());
         }
         if persistent && constructor.is_some() {
             return Err("a `&mut self` method returning a handle".to_owned());
@@ -1150,7 +1168,7 @@ impl Emitter<'_> {
             (true, Some(accessor)) if persistent => format!("{accessor}.{}({})", function.name, arguments.join(", ")),
             (true, Some(accessor)) if constructor.is_some() => {
                 declarations.insert(0, format!("{handle_parameter}: &Self"));
-                format!("{handle_parameter}.inner.{accessor}().{}({})", function.name, arguments.join(", "))
+                format!("{handle_parameter}.inner.{accessor}().{}({})", raw(&function.name), arguments.join(", "))
             }
             (true, Some(accessor)) => {
                 let binding = format!("{holder_prefix}{accessor}");
@@ -1165,7 +1183,7 @@ impl Emitter<'_> {
         let (place, name, receiver, returns, value) = if let Some(result) = constructor {
             self.requirements.borrow_mut().cloned_result = result.cloned;
             let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service));
-            let name = if (result.optional || result.cloned) && pascal(&member_name) == self.service { format!("from_{member_name}") } else { member_name };
+            let name = if (secondary_factory || result.optional || result.cloned) && pascal(&member_name) == self.service { format!("from_{member_name}") } else { member_name };
             (Place::Service, escaped(&name), "", returns.to_owned(), holder)
         } else if let Some((destination, _, result)) = &owned_constructor {
             self.requirements.borrow_mut().cloned_result = result.cloned;
@@ -1199,7 +1217,8 @@ impl Emitter<'_> {
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if constructor.is_some_and(|result| result.optional) { 8 }
+        let rank = if secondary_factory { 16 }
+            else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }
             else { rank };
@@ -3537,31 +3556,53 @@ mod tests {
     }
 
     #[test]
-    fn other_handle_types_lose_clashes_and_identity_conversions() {
+    fn secondary_handle_methods_return_owned_results_through_the_runtime() {
         let primary = function("demo::Repo::git_dir", Some("demo::Repo"), Receiver::Shared, Vec::new(), Some(shared(ty(2))));
         let duplicate =
             function("demo::ThreadSafeRepo::git_dir", Some("demo::ThreadSafeRepo"), Receiver::Shared, Vec::new(), Some(shared(ty(2))));
-        let identity = function("demo::ThreadSafeRepo::to_local", Some("demo::ThreadSafeRepo"), Receiver::Shared, Vec::new(), Some(ty(4)));
+        let owner = Some("demo::ThreadSafeRepo");
+        let local = function("demo::ThreadSafeRepo::to_local", owner, Receiver::Shared, Vec::new(), Some(ty(4)));
+        let optional = function("demo::ThreadSafeRepo::repo", owner, Receiver::Shared, vec![("repo", Type::Primitive("bool".to_owned()))],
+            Some(generic(3, vec![generic(8, vec![ty(4)]), ty(5)])));
         let objects =
             function("demo::ThreadSafeRepo::objects_dir", Some("demo::ThreadSafeRepo"), Receiver::Shared, Vec::new(), Some(shared(ty(2))));
-        let facade = facade(&[duplicate, identity, primary, objects]);
-        assert_eq!(facade.emitted, ["demo::Repo::git_dir", "demo::ThreadSafeRepo::objects_dir"]);
-        assert_eq!(
-            facade.dropped,
-            [
-                ("demo::ThreadSafeRepo::git_dir".to_owned(), "duplicate of `demo::Repo::git_dir`".to_owned()),
-                ("demo::ThreadSafeRepo::to_local".to_owned(), "converts between handle types".to_owned()),
-            ]
-        );
+        let facts = Implementations::default().with_concrete_types(&["demo::ThreadSafeRepo", "demo::Repo"]);
+        let facade = facade_with(&[duplicate, local, primary, objects, optional], &facts);
+        assert_eq!(facade.emitted, ["demo::Repo::git_dir", "demo::ThreadSafeRepo::objects_dir", "demo::ThreadSafeRepo::repo", "demo::ThreadSafeRepo::to_local"]);
+        assert_eq!(facade.dropped, [("demo::ThreadSafeRepo::git_dir".to_owned(), "duplicate of `demo::Repo::git_dir`".to_owned())]);
+        assert!(facade.source.contains("pub fn to_local(repo: &Self) -> ffi::Result<Self, runtime::Error>"));
+        assert!(facade.source.contains("runtime::Repo::from(repo.inner.thread_safe_repo().to_local())"));
+        assert!(facade.source.contains("pub fn from_repo(repo_: &Self, repo: bool) -> ffi::Result<ffi::Option<Self>, runtime::Error>"));
+        assert!(facade.source.contains("repo_.inner.thread_safe_repo().repo(repo).map_err(runtime::error)?"));
         assert!(facade.source.contains("runtime::path_out(&self.inner.thread_safe_repo().objects_dir())"), "{}", facade.source);
         assert!(facade.source.contains("        .register(service!(Repo))"), "{}", facade.source);
+    }
+
+    #[test]
+    fn secondary_handle_factories_require_a_callable_receiver_and_concrete_result() {
+        let renderer = renderer();
+        let types = types();
+        let facts = Implementations::default().with_concrete_types(&["demo::ThreadSafeRepo", "demo::Repo"]);
+        let classifier = Classifier::new(&renderer, &types, &[], &facts);
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
+        let factory = |out| function("demo::ThreadSafeRepo::to_local", Some("demo::ThreadSafeRepo"), Receiver::Shared, Vec::new(), Some(out));
+        let mut permanent = factory(ty(4));
+        permanent.scoped_receiver = false;
+        let mut uninferred = factory(ty(4));
+        uninferred.generics.insert("T".to_owned(), Vec::new());
+        for blocked in [permanent, uninferred, factory(shared(ty(4))), factory(generic(4, vec![ty(1)])), factory(generic(8, vec![generic(8, vec![ty(4)])]))] {
+            assert_eq!(verdict(&blocked, &context).class, Class::Decision);
+        }
+        let missing = Implementations::default().with_concrete_types(&["demo::ThreadSafeRepo"]);
+        let incomplete = Classifier::new(&renderer, &types, &[], &missing);
+        assert_eq!(verdict(&factory(ty(4)), &Context { classifier: &incomplete, ..context }).class, Class::Decision);
     }
 
     #[test]
     fn other_name_clashes_are_decisions() {
         let renderer = renderer();
         let types = types();
-        let implementations = records();
+        let implementations = records().with_concrete_types(&["demo::ThreadSafeRepo", "demo::Repo"]);
         let classifier = Classifier::new(&renderer, &types, &[], &implementations);
         let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let flag = || Some(Type::Primitive("bool".to_owned()));
@@ -3577,6 +3618,8 @@ mod tests {
             function("demo::ThreadSafeRepo::git_dir", Some("demo::ThreadSafeRepo"), Receiver::Shared, Vec::new(), Some(shared(ty(2)))),
             function("demo::describe", None, Receiver::None, vec![("commit", ty(12))], flag()),
             function("demo::Repo::demo_describe", Some("demo::Repo"), Receiver::Shared, Vec::new(), flag()),
+            function("demo::ThreadSafeRepo::head_summary", Some("demo::ThreadSafeRepo"), Receiver::Shared, Vec::new(), Some(ty(4))),
+            function("demo::Head::summary", Some("demo::Head"), Receiver::Shared, Vec::new(), flag()),
         ];
         let functions: Vec<&Function> = functions.iter().collect();
         let expected = BTreeMap::from([
@@ -3585,6 +3628,7 @@ mod tests {
             ("demo::a::b_c".to_owned(), "its member name `demo_a_b_c` is taken by `demo::a_b::c`".to_owned()),
             ("demo::Stats::preset".to_owned(), "its member name `demo_stats_preset` is taken by `demo::stats_preset`".to_owned()),
             ("demo::describe".to_owned(), "its member name `demo_describe` is taken by `demo::Repo::demo_describe`".to_owned()),
+            ("demo::ThreadSafeRepo::head_summary".to_owned(), "its member name `head_summary` is taken by `demo::Head::summary`".to_owned()),
         ]);
         assert_eq!(clashes(&functions, &context), expected, "the same method of another handle type is a duplicate, not a clash");
         assert_eq!(emit(&functions, &context).unwrap_err().0, "demo::Head::id", "generation refuses a clash analysis did not settle");

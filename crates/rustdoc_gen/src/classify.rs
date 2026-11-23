@@ -435,6 +435,8 @@ pub struct Implementations {
     flag_bits: BTreeMap<String, String>,
     /// Types declared with generic parameters, and whether any of those are lifetimes.
     generic_types: BTreeMap<String, bool>,
+    /// Nominal value types whose defining document declares no generic parameters.
+    concrete_types: BTreeSet<String>,
     /// The crates whose rustdoc JSON was added, so their trait implementations are known.
     crates: BTreeSet<String>,
     /// Public enums by canonical path.
@@ -530,6 +532,8 @@ impl Implementations {
                     if !generics.params.is_empty() {
                         let borrows = generics.params.iter().any(|param| matches!(param.kind, GenericParamDefKind::Lifetime { .. }));
                         self.generic_types.insert(summary.path.join("::"), borrows);
+                    } else if summary.crate_id == 0 {
+                        self.concrete_types.insert(summary.path.join("::"));
                     }
                     if summary.crate_id == 0 && generics.params.iter().all(|p| matches!(p.kind, GenericParamDefKind::Type { .. }))
                         && thread_safe_definition(krate, &renderer, item.id, impls, generics.params.len())
@@ -640,6 +644,10 @@ impl Implementations {
 
     pub(crate) fn is_generic(&self, path: &str) -> bool {
         self.generic_types.contains_key(path)
+    }
+
+    pub(crate) fn is_concrete_value(&self, path: &str) -> bool {
+        self.concrete_types.contains(path)
     }
 
     /// Adds the root crate: what `add` collects, plus its name, through which other crates' types
@@ -849,6 +857,12 @@ impl Implementations {
     pub(crate) fn with_facts<'p>(mut self, derefs: impl IntoIterator<Item = (&'p str, &'p str)>, lifetimes: &[&str]) -> Self {
         self.deref_targets.extend(derefs.into_iter().map(|(path, target)| (path.to_owned(), target.to_owned())));
         self.generic_types.extend(lifetimes.iter().map(|path| ((*path).to_owned(), true)));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_concrete_types(mut self, paths: &[&str]) -> Self {
+        self.concrete_types.extend(paths.iter().map(|path| (*path).to_owned()));
         self
     }
 
