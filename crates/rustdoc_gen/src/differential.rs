@@ -175,7 +175,14 @@ fn main() {
         println!("maybe_clone={}", match result { Ok(Some(v)) => v.value().to_string(), Ok(None) => "none".to_owned(), Err(_) => "error".to_owned() });
     }
     let detached = repo.optional_reopen(true).unwrap();
+    let from_item = Clone::clone(repo.find(1).unwrap().source_repo());
+    for (key, requested) in [(1, 1), (2, 2), (1, 2), (0, 0)] {
+        let child = repo.find(key).ok_or_else(|| std::io::Error::other("missing item"))
+            .and_then(|item| item.maybe_source_repo(requested).map(|value| value.cloned()));
+        println!("borrowed_handle={}", match child { Ok(Some(_)) => "some", Ok(None) => "none", Err(_) => "error" });
+    }
     drop(repo);
+    println!("detached_handle={}", from_item.differential_nonzero_count().get());
     println!("clones={}|{}", first.toggle(false).value(), second.value());
     println!("reopened={}", detached.differential_nonzero_count().get());
     println!("config_settings={}", from_config.active());
@@ -481,7 +488,18 @@ static class Program
             }
             catch (EnumException<Error>) { Console.WriteLine("maybe_clone=error"); }
         }
+        using var fromItem = Repo.ItemSourceRepo(repo, 1);
+        foreach (var (key, requested) in new (uint, uint)[] { (1, 1), (2, 2), (1, 2), (0, 0) })
+        {
+            try
+            {
+                using var child = Repo.ItemMaybeSourceRepo(repo, key, requested);
+                Console.WriteLine("borrowed_handle=" + (child is null ? "none" : "some"));
+            }
+            catch (EnumException<Error>) { Console.WriteLine("borrowed_handle=error"); }
+        }
         repo.Dispose();
+        Console.WriteLine("detached_handle=" + fromItem.DifferentialNonzeroCount().ToString(CultureInfo.InvariantCulture));
         firstClone.Toggle(false);
         Console.WriteLine("clones=" + (firstClone.Value() ? "true" : "false") + "|" + (secondClone.Value() ? "true" : "false"));
         Console.WriteLine("reopened=" + detached.DifferentialNonzeroCount().ToString(CultureInfo.InvariantCulture));

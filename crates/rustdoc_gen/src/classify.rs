@@ -1191,7 +1191,7 @@ impl<'a> Classifier<'a> {
         Some((dest, self.implementations.path_from_root(public.as_deref()?)?))
     }
 
-    /// An immutable factory result can be detached by cloning its concrete owned referent.
+    /// A concrete service or runtime handle can be detached by cloning its immutable referent.
     pub(crate) fn cloneable_service(&self, referent: &Type, function: &Function) -> Option<String> {
         if !matches!(function.receiver, Receiver::None | Receiver::Shared) || !function.generics.is_empty()
             || !self.can_choose_local_input(function) { return None; }
@@ -1200,8 +1200,10 @@ impl<'a> Classifier<'a> {
             Type::Generic(name) if name == "Self" => function.owner.clone()?,
             _ => return None,
         };
-        (self.types.get(&target) == Some(&Mapping::Owned) && !self.implementations.is_generic(&target)
-            && self.implementations.cloneable_types.contains(&target)).then_some(target)
+        (matches!(self.types.get(&target), Some(Mapping::Owned | Mapping::Handle))
+            && !self.implementations.is_generic(&target) && self.implementations.cloneable_types.contains(&target)
+            // Alias expansion can erase lifetime specializations on a factory argument.
+            && function.params.iter().all(|(_, ty)| self.resolve_type(ty) == *ty)).then_some(target)
     }
 
     /// Whether a record, enum or owned service already claims a generated type name.

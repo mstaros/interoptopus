@@ -89,8 +89,8 @@
 //! A service factory can return `Option<T>` or `Result<Option<T>, E>` for a runtime handle,
 //! an owned service or a shared service.
 //! Only a present value becomes an owned handle. Absence crosses as `ffi::Option::None`.
-//! An immutable borrow of a concrete owned service can cross as an owned clone when rustdoc
-//! records an unconditional standard `Clone` implementation on the value itself.
+//! An immutable borrow of a concrete owned service or runtime handle can cross as an owned
+//! clone when rustdoc records an unconditional standard `Clone` implementation on the value.
 //! An opaque result with a unique standard `From` conversion to a mapped byte type can be
 //! moved into that type before its bytes are copied. A returned tuple can transfer such fields.
 //! A read-only factory on a keyed type borrows the source service, rebuilds the receiver
@@ -528,8 +528,6 @@ fn factory_target(output: &Type, owner: Option<&str>, declared: &Function, class
     owned_target(output, owner, renderer).or_else(|| {
         let (Type::BorrowedRef { is_mutable: false, type_, .. }, mut result) = factory_value(output, renderer)? else { return None };
         let target = classifier.cloneable_service(type_, declared)?;
-        // Alias expansion can erase lifetime specializations on a factory argument.
-        if declared.params.iter().any(|(_, ty)| classifier.resolve_type(ty) != *ty) { return None; }
         result.cloned = true;
         Some((target, result))
     })
@@ -793,12 +791,16 @@ impl Emitter<'_> {
             .map(String::as_str)
     }
 
-    /// A factory returning the runtime handle by value, including an optional handle.
+    /// A factory transfers an owned runtime handle or clones one while its borrow is valid.
     fn handle_result(&self, function: &Function, ty: &Type) -> Option<FactoryResult> {
-        let (value, result) = factory_value(ty, self.context.renderer)?;
+        let (value, mut result) = factory_value(ty, self.context.renderer)?;
         let target = match value {
             Type::Generic(name) if name == "Self" => self.handle_owner(function)?.to_owned(),
             Type::ResolvedPath(path) if !result.optional || matches!(plain_args(path), Some([])) => self.context.renderer.path(path),
+            Type::BorrowedRef { is_mutable: false, type_, .. } => {
+                result.cloned = true;
+                self.context.classifier.cloneable_service(type_, function)?
+            }
             _ => return None,
         };
         if self.mapping(&target) != Some(Mapping::Handle) { return None; }
@@ -1003,7 +1005,9 @@ impl Emitter<'_> {
                 }
                 member.rank = 13;
             }
-            else if member.requirements.cloned_result { member.rank = 12; }
+            else if member.requirements.cloned_result {
+                member.rank = if member.place == Place::Service { 14 } else { 12 };
+            }
             else if !member.requirements.reader_inputs.is_empty() { member.rank = 11; }
             else if !member.requirements.os_str_inputs.is_empty() { member.rank = 10; }
             else if declared.has_borrowed_generic_input() { member.rank = 9; }
@@ -1156,8 +1160,9 @@ impl Emitter<'_> {
             }
         };
         let (place, name, receiver, returns, value) = if let Some(result) = constructor {
+            self.requirements.borrow_mut().cloned_result = result.cloned;
             let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service));
-            let name = if result.optional && pascal(&member_name) == self.service { format!("from_{member_name}") } else { member_name };
+            let name = if (result.optional || result.cloned) && pascal(&member_name) == self.service { format!("from_{member_name}") } else { member_name };
             (Place::Service, escaped(&name), "", returns.to_owned(), holder)
         } else if let Some((destination, _, result)) = &owned_constructor {
             self.requirements.borrow_mut().cloned_result = result.cloned;
@@ -3181,6 +3186,17 @@ mod tests {
             source.contains("fn from_stats(value: &Stats) -> Result<demo::Stats, runtime::Error> {\n    let Stats { id: field0, parent: field1 } = value;\n    Ok(demo::Stats { id: runtime::oid(field0)?, parent: field1.as_ref().map(runtime::oid).transpose()? })\n}\n"),
             "{source}"
         );
+    }
+
+    #[test]
+    fn cloning_a_reference_does_not_make_a_runtime_handle_factory() {
+        let renderer = renderer();
+        let types = types();
+        let facts = Implementations::from_pairs([("core::clone::Clone", "&demo::Repo")]);
+        let classifier = Classifier::new(&renderer, &types, &[], &facts);
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
+        let get = function("demo::Commit::repo", Some("demo::Commit"), Receiver::Shared, vec![], Some(shared(ty(4))));
+        assert_eq!(verdict(&get, &context).class, Class::Decision);
     }
 
     #[test]

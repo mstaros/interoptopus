@@ -747,6 +747,7 @@ mod tests {
 
     const DEMO: &str = r#"
 mod inner {
+    #[derive(Clone)]
     pub struct Repo;
 
     impl Repo {
@@ -763,7 +764,7 @@ mod inner {
         }
 
         pub fn find(&self, id: u32) -> Option<crate::Item<'_>> {
-            (id != 0).then_some(crate::Item { id, _repo: self })
+            (id != 0).then_some(crate::Item { id, repo: self })
         }
 
         pub fn mode(&self) -> crate::mode::Mode {
@@ -979,7 +980,7 @@ pub use util::version;
 
 pub struct Item<'a> {
     id: u32,
-    _repo: &'a Repo,
+    repo: &'a Repo,
 }
 
 impl Item<'_> {
@@ -1032,6 +1033,7 @@ pub fn permanent_window(_: TextRef<'static>) -> Window<'static> { Window(&[]) }
 
 pub mod builder {
     pub fn open(_: &(impl crate::Octets + ?Sized)) -> crate::Repo { crate::Repo }
+    pub fn repo() -> &'static crate::Repo { &crate::Repo }
 
     #[derive(Clone, Default)]
     pub struct Options {
@@ -1595,6 +1597,13 @@ impl builder::Options {
 }
 
 impl<'repo> Item<'repo> {
+    pub fn source_repo(&self) -> &'repo Repo { self.repo }
+    pub fn maybe_source_repo(&self, item_key: u32) -> std::io::Result<Option<&'repo Repo>> {
+        if self.id != item_key { return Err(std::io::Error::other("wrong item")); }
+        Ok((self.id == 1).then_some(self.repo))
+    }
+    pub fn tied_source_repo(&'repo self) -> &'repo Repo { self.repo }
+    pub fn nested_source_repo(&self) -> Vec<&'repo Repo> { vec![self.repo] }
     pub fn open_repo(&self, item_key: u32, repo: u32) -> std::io::Result<Option<Repo>> {
         if self.id != item_key || repo != 4 { return Err(std::io::Error::other("wrong item")); }
         Ok(crate::repo(self.id == 1))
@@ -1614,7 +1623,10 @@ impl<'repo> Item<'repo> {
 
 impl Item<'static> {
     pub fn fixed_token(&self) -> Token { create_shared_token() }
+    pub fn fixed_source_repo(&self) -> &'static Repo { self.repo }
 }
+
+pub fn permanent_source_repo(_: TextRef<'static>) -> &'static Repo { &Repo }
 
 impl Repo {
     pub fn optional_reopen(&self, repo: bool) -> Option<Self> { crate::repo(repo) }
@@ -1795,10 +1807,12 @@ impl Repo {
             "demo::permanent_options", "demo::PathOptions::static_options"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
         }
-        for path in ["demo::repo", "demo::Repo::optional_reopen", "demo::Item::open_repo", "demo::builder::Options::into_optional_repo"] {
+        for path in ["demo::repo", "demo::Repo::optional_reopen", "demo::Item::open_repo", "demo::builder::Options::into_optional_repo",
+            "demo::Repo::borrowed_repo", "demo::Item::source_repo", "demo::Item::maybe_source_repo"] {
             assert_eq!(status(path), Status::Ready, "{path}");
         }
-        for path in ["demo::nested_repo", "demo::Repo::borrowed_repo", "demo::Repo::uninferred_repo", "demo::Item::static_repo"] {
+        for path in ["demo::nested_repo", "demo::Repo::uninferred_repo", "demo::Item::static_repo", "demo::builder::repo",
+            "demo::Item::tied_source_repo", "demo::Item::fixed_source_repo", "demo::Item::nested_source_repo", "demo::permanent_source_repo"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
         }
         for path in ["demo::Item::fixed_token", "demo::Item::static_token", "demo::Item::tied_token", "demo::Item::constrained_token",
@@ -1943,10 +1957,12 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (140, 101),
+            (143, 105),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        assert!(source.contains("runtime::Repo::from(std::clone::Clone::clone(item_key.source_repo()))"),
+            "the handle stores the result of the rebuilt receiver's method");
         // Generator-owned mode registers all vector helper exports used by the
         // converted surface. The target deliberately registers none by hand.
         for element in ["u8", "u16", "u32", "ffi::String"] {
