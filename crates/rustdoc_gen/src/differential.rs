@@ -112,6 +112,10 @@ fn main() {
             Err(_) => println!("native_units=error"),
         }
     }
+    for bytes in [&[][..], &[0xff], &[0, 1], &[0, 1, 0xff, 0x80, 0]] {
+        println!("reader_tail={}", demo::after_prefix(bytes).map_or_else(|_| "error".to_owned(), csv));
+        println!("reader_pair={}", csv(repo.read_pair(&[0xff, 0][..], bytes).unwrap()));
+    }
     println!("error={}", if repo.differential_failure().is_err() { "expected" } else { "missing" });
     let original = repo.shared_token();
     let copy = std::sync::Arc::clone(&original);
@@ -350,6 +354,19 @@ static class Program
         {
             try { using var invalid = repo.NativeUnits(new byte[] { 65 }.AsSpan()); throw new Exception("accepted half a code unit"); }
             catch (EnumException<Error>) {}
+        }
+        foreach (var data in new byte[][] { [], [255], [0, 1], [0, 1, 255, 128, 0] })
+        {
+            using var tailResult = Interop.demo_after_prefix(data.AsSpan());
+            try
+            {
+                using var tail = tailResult.AsOk();
+                Console.WriteLine("reader_tail=" + Csv(tail.ToArray()));
+            }
+            catch (EnumException<Error>) { Console.WriteLine("reader_tail=error"); }
+            using var joined = repo.ReadPair(new byte[] { 255, 0 }.AsSpan(), data.AsSpan());
+            Array.Fill(data, (byte)42);
+            Console.WriteLine("reader_pair=" + Csv(joined.ToArray()));
         }
         try
         {

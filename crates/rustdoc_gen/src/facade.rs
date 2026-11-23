@@ -70,6 +70,8 @@
 //! A call-scoped `&(impl Trait + ?Sized)` or `&T` with equivalent bounds can borrow an
 //! `ffi::Slice<u8>` directly when the traits have no explicit generic arguments and rustdoc
 //! records an unconditional implementation on `[u8]` for each one.
+//! A by-value `impl std::io::Read` or equivalent named parameter can borrow the full
+//! contents of an `ffi::Slice<u8>` when the call can choose `&[u8]` as its concrete reader.
 //! A direct shared `&OsStr` input uses raw bytes on Unix and WASI, little-endian UTF-16
 //! code units on Windows (including unpaired surrogates), and UTF-8 on other targets.
 //!
@@ -279,6 +281,8 @@ struct VectorElement(String);
 struct ConversionRequirements {
     /// Direct OS-string arguments that require the decoder and wire-format documentation.
     os_str_inputs: Vec<String>,
+    /// Reader parameters served from a call-scoped slice.
+    reader_inputs: Vec<String>,
     /// Every distinct `ffi::Vec<Element>` needs one native helper set.
     vectors: BTreeSet<VectorElement>,
     /// Primitive integer types requiring a two-bound half-open FFI range record.
@@ -807,7 +811,7 @@ impl Emitter<'_> {
         let mut arguments = Vec::new();
         for (index, (name, ty)) in function.params.iter().enumerate() {
             let name = parameter_name(name, index);
-            let input = self.parameter(function, &name, ty).map_err(|why| format!("parameter {name}: {why}"))?;
+            let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter {name}: {why}"))?;
             if is_keyed(&input.conv) { return Err("a consumed service cannot reconstruct keyed arguments".to_owned()); }
             if matches!(&input.conv, Conv::OwnedMove) { consuming.push(name.clone()); }
             declarations.push(format!("{name}: {}", input.ffi));
@@ -816,7 +820,7 @@ impl Emitter<'_> {
         let call = format!("{owner_name}.inner.take().expect(\"owned Rust object already consumed\").{}({})", raw(&function.name), arguments.join(", "));
         let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service));
         let name = escaped(&format!("{}_{}", snake(&source_name), function.name));
-        let source = wrapper(Place::Service, &function.path, &name, &declarations, returns, &consuming, &setup, &holder, &self.requirements.borrow().os_str_inputs);
+        let source = wrapper(Place::Service, &function.path, &name, &declarations, returns, &consuming, &setup, &holder, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         let mut owned_inputs = self.used_owned.take();
         owned_inputs.insert(source_name, self.owned_rust_type(path));
@@ -836,7 +840,7 @@ impl Emitter<'_> {
         let mut arguments = Vec::new();
         for (index, (param, ty)) in function.params.iter().enumerate() {
             let param = parameter_name(param, index);
-            let input = self.parameter(function, &param, ty).map_err(|why| format!("parameter {param}: {why}"))?;
+            let input = self.parameter(function, index, &param, ty).map_err(|why| format!("parameter {param}: {why}"))?;
             if is_keyed(&input.conv) {
                 return Err(format!("parameter {param} requires keyed reconstruction in a factory"));
             }
@@ -848,7 +852,7 @@ impl Emitter<'_> {
         let call = format!("{source_name}.inner.{accessor}().{}({})", raw(&function.name), arguments.join(", "));
         let (returns, output) = result.wrap(&call, "Some");
         let method_name = escaped(&format!("{}_{}", snake(last_segment(owner)), function.name));
-        let source = wrapper(Place::Owned, &function.path, &method_name, &declarations, returns, &consuming, &setup, &output, &self.requirements.borrow().os_str_inputs);
+        let source = wrapper(Place::Owned, &function.path, &method_name, &declarations, returns, &consuming, &setup, &output, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         Ok(Planned::Member(Box::new(Member {
             place: Place::Owned, owned_type: Some((name, rust_type)), owned_inputs: self.used_owned.take(),
@@ -891,7 +895,7 @@ impl Emitter<'_> {
         let mut arguments = Vec::new();
         for (index, (name, ty)) in function.params.iter().enumerate() {
             let name = parameter_name(name, index);
-            let input = self.parameter(function, &name, ty).map_err(|why| format!("parameter {name}: {why}"))?;
+            let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter {name}: {why}"))?;
             if is_keyed(&input.conv) {
                 return Err(format!("parameter {name} is a keyed value, which the owned service cannot rebuild"));
             }
@@ -926,7 +930,7 @@ impl Emitter<'_> {
             parameters.insert(0, receiver.to_owned());
         }
         let name = escaped(&function.name);
-        let source = wrapper(Place::Owned, &function.path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow().os_str_inputs);
+        let source = wrapper(Place::Owned, &function.path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         Ok(Planned::Member(Box::new(Member {
             place: Place::Owned,
@@ -964,7 +968,8 @@ impl Emitter<'_> {
             }
         }
         if let Planned::Member(member) = &mut plan {
-            if !member.requirements.os_str_inputs.is_empty() { member.rank = 10; }
+            if !member.requirements.reader_inputs.is_empty() { member.rank = 11; }
+            else if !member.requirements.os_str_inputs.is_empty() { member.rank = 10; }
             else if declared.has_borrowed_generic_input() { member.rank = 9; }
         }
         Ok(plan)
@@ -1042,7 +1047,7 @@ impl Emitter<'_> {
         let mut takes_keyed = false;
         for (index, (param, ty)) in function.params.iter().enumerate() {
             let name = parameter_name(param, index);
-            let input = self.parameter(function, &name, ty).map_err(|why| format!("parameter `{name}`: {why}"))?;
+            let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter `{name}`: {why}"))?;
             if mirror_receiver && let Conv::Mirror { function: rebuild, borrowed: true, fallible } = &input.conv {
                 // Keep the receiver and any other shared mirror inputs usable by the caller after this call.
                 declarations.push(format!("{name}: &{}", input.ffi));
@@ -1146,7 +1151,7 @@ impl Emitter<'_> {
         if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow().os_str_inputs);
+        let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
         let rank = if constructor.is_some_and(|result| result.optional) { 8 }
@@ -1156,7 +1161,11 @@ impl Emitter<'_> {
         Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle: rebuilt_factory, name, rank, path: function.path.clone(), source, mirrors, requirements, tuples })))
     }
 
-    fn parameter(&self, function: &Function, name: &str, ty: &Type) -> Result<Input, String> {
+    fn parameter(&self, function: &Function, index: usize, name: &str, ty: &Type) -> Result<Input, String> {
+        if self.context.classifier.slice_reader(ty, function, function.independent_inputs.get(index) == Some(&true)) {
+            self.requirements.borrow_mut().reader_inputs.push(name.to_owned());
+            return Ok(Input::new("ffi::Slice<u8>", Conv::Bytes));
+        }
         if self.context.classifier.is_os_str_borrow(ty) {
             if !self.context.classifier.can_borrow_os_str(ty, function) {
                 return Err("the OS string requires a longer borrow".to_owned());
@@ -2342,11 +2351,14 @@ fn mirror_field(name: &str) -> String {
 
 /// A wrapper's source: its doc comment, signature and body.
 #[allow(clippy::too_many_arguments)]
-fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns: &str, consuming: &[String], setup: &[String], value: &str, os_str_inputs: &[String]) -> String {
+fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns: &str, consuming: &[String], setup: &[String], value: &str, requirements: &ConversionRequirements) -> String {
     let indent = if place == Place::Free { "" } else { "    " };
     let mut source = String::new();
     let _ = writeln!(source, "{indent}/// Wraps `{}`.", item_path(path));
-    for parameter in os_str_inputs {
+    for parameter in &requirements.reader_inputs {
+        let _ = writeln!(source, "{indent}/// `{parameter}` supplies the reader's entire contents in memory for this call.");
+    }
+    for parameter in &requirements.os_str_inputs {
         let _ = writeln!(source, "{indent}/// `{parameter}` takes raw bytes on Unix and WASI, little-endian UTF-16 code units on Windows, and UTF-8 on other targets.");
     }
     if consuming.is_empty() {

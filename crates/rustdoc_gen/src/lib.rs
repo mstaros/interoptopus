@@ -1149,6 +1149,39 @@ impl Repo {
     pub fn native_units<'a>(&self, value: &'a NativeStr) -> &'a [u8] { value.as_encoded_bytes() }
 }
 pub fn os_settings(_: &std::ffi::OsStr) -> Settings { produced::Settings::from_repo() }
+
+pub fn after_prefix(mut source: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut prefix = [0; 2];
+    source.read_exact(&mut prefix)?;
+    let mut rest = Vec::new();
+    source.read_to_end(&mut rest)?;
+    Ok(rest)
+}
+impl Repo {
+    pub fn read_pair<R>(&self, first: R, second: R) -> std::io::Result<Vec<u8>>
+    where R: std::io::Read + Send + Sync + Clone + Copy + Unpin {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut first.chain(second), &mut bytes)?;
+        Ok(bytes)
+    }
+}
+pub fn reader_settings(_: impl std::io::Read) -> Settings { produced::Settings::from_repo() }
+pub fn retained_reader(_: impl std::io::Read + 'static) {}
+pub fn seekable_reader(_: impl std::io::Read + std::io::Seek) {}
+pub fn writable_reader(_: impl std::io::Read + std::io::Write) {}
+pub fn iterating_reader(_: impl std::io::Read + IntoIterator<Item = u8>) {}
+pub fn returned_reader<R: std::io::Read>(reader: R) -> Option<R> { Some(reader) }
+pub fn optional_reader<R: std::io::Read>(_: R, _: Option<R>) {}
+pub fn coupled_reader<R: std::io::Read, I: IntoIterator<Item = R>>(_: R, _: I) {}
+pub fn uninferred_reader<T>(_: impl std::io::Read) {}
+pub fn borrowed_reader<R: std::io::Read>(_: &mut R) {}
+impl NativeRecord {
+    pub fn open(_: impl std::io::Read) -> Repo { Repo }
+}
+impl Item<'static> {
+    pub fn fixed_reader(&self, _: impl std::io::Read) {}
+}
+
 pub fn static_os_name(_: &'static NativeStr) {}
 pub fn permanent_os_alias(_: NativeRef<'static>) {}
 pub fn bounded_os_name<'a: 'static>(_: &'a NativeStr) {}
@@ -1677,14 +1710,17 @@ impl Repo {
         assert_eq!(status("demo::builder::Options::keep_if"), Status::Unresolved);
         assert_eq!(status("demo::Config::settings"), Status::Ready);
         assert_eq!(status("demo::Item::optional_token"), Status::Ready);
-        for path in ["demo::view_octets", "demo::Repo::join_octets", "demo::octet_settings", "demo::open", "demo::Repo::native_units", "demo::os_settings"] {
+        for path in ["demo::view_octets", "demo::Repo::join_octets", "demo::octet_settings", "demo::open", "demo::Repo::native_units", "demo::os_settings",
+            "demo::after_prefix", "demo::Repo::read_pair", "demo::reader_settings"] {
             assert_eq!(status(path), Status::Ready, "{path}");
         }
         for path in ["demo::sized_octets", "demo::mutable_octets", "demo::static_octets", "demo::bounded_octets",
             "demo::container_only", "demo::combined_octets", "demo::uninferred_octets", "demo::constrained_octets",
             "demo::return_generic_octets", "demo::Item::tied_octets", "demo::Item::fixed_octets", "demo::builder::open", "demo::Repo::open",
             "demo::static_os_name", "demo::permanent_os_alias", "demo::bounded_os_name", "demo::mutable_os_name", "demo::optional_os_name",
-            "demo::uninferred_os_name", "demo::Item::tied_os_name", "demo::Item::fixed_os_name"] {
+            "demo::uninferred_os_name", "demo::Item::tied_os_name", "demo::Item::fixed_os_name",
+            "demo::retained_reader", "demo::seekable_reader", "demo::writable_reader", "demo::iterating_reader", "demo::returned_reader",
+            "demo::optional_reader", "demo::coupled_reader", "demo::uninferred_reader", "demo::borrowed_reader", "demo::NativeRecord::open", "demo::Item::fixed_reader"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
         }
         for path in ["demo::repo", "demo::Repo::optional_reopen", "demo::Item::open_repo", "demo::builder::Options::into_optional_repo"] {
@@ -1835,7 +1871,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (132, 78),
+            (135, 89),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");

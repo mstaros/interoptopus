@@ -411,6 +411,9 @@ struct Alias {
 
 /// The canonical paths of std's `io::Result`.
 const IO_RESULT: [&str; 2] = ["core::io::error::Result", "std::io::error::Result"];
+/// The standard reader implemented by a shared byte slice.
+const READ: &str = "std::io::Read";
+
 /// Trait implementations listed in rustdoc JSON, plus the type facts proposals need.
 ///
 /// Each trait keeps its implementing types as the renderer writes them. Blanket and negative
@@ -1044,11 +1047,7 @@ impl<'a> Classifier<'a> {
             }
             _ => return false,
         };
-        let callable = match function.receiver {
-            Receiver::Shared => function.scoped_receiver,
-            _ => function.owner.as_deref().is_none_or(|owner| !self.implementations.is_generic(owner)),
-        };
-        if !callable || function.has_other_bounds { return false; }
+        if !self.can_choose_local_input(function) { return false; }
         let mut allows_unsized = false;
         let mut has_witness = false;
         for bound in bounds {
@@ -1292,6 +1291,9 @@ impl<'a> Classifier<'a> {
         self.implementations
             .implementers(trait_path)
             .filter_map(|implementer| self.implementer(implementer))
+            // Only a custom mapping constructs the documented reader itself. The standard
+            // slice reader is checked at the parameter, where its lifetime and uses are known.
+            .filter(|(_, conversion)| trait_path != READ || matches!(conversion.mapping, Mapping::Custom(_)))
             .min_by_key(|(rank, _)| *rank)
             .map(|(_, conversion)| conversion)
     }
@@ -1395,6 +1397,7 @@ impl<'a> Classifier<'a> {
     }
 
     fn input(&self, ty: &Type, function: &Function, independent: bool) -> Result<(), Reason> {
+        if self.slice_reader(ty, function, independent) { return Ok(()); }
         if self.is_os_str_borrow(ty) {
             return if self.can_borrow_os_str(ty, function) { Ok(()) } else {
                 Err(Reason::new(Category::Borrowed, "cannot prove the OS string is borrowed only for this call"))
@@ -1437,12 +1440,45 @@ impl<'a> Classifier<'a> {
         let Type::BorrowedRef { lifetime, .. } = ty else { return false };
         let owner = function.owner.as_deref();
         let local = lifetime.as_ref().is_none_or(|lt| lt == "'_" || (lt != "'static" && !owner.is_some_and(|p| self.implementations.has_lifetime(p))));
-        let callable = if function.receiver == Receiver::Shared {
-            function.scoped_receiver
-        } else {
-            !owner.is_some_and(|p| self.implementations.is_generic(p))
+        local && self.can_choose_local_input(function) && (function.generics.is_empty() || function.independent_inputs.contains(&true))
+    }
+
+    fn can_choose_local_input(&self, function: &Function) -> bool {
+        !function.has_other_bounds && match function.receiver {
+            Receiver::Shared => function.scoped_receiver,
+            _ => function.owner.as_deref().is_none_or(|owner| !self.implementations.is_generic(owner)),
+        }
+    }
+
+    /// Whether a by-value reader can use `&[u8]` for just this native call.
+    pub(crate) fn slice_reader(&self, ty: &Type, function: &Function, independent: bool) -> bool {
+        if !independent || !self.can_choose_local_input(function) { return false; }
+        let bounds = match ty {
+            Type::ImplTrait(bounds) => bounds,
+            Type::Generic(name) => {
+                let Some(bounds) = function.generics.get(name) else { return false };
+                if function.params.iter().any(|(_, other)| other != ty && mentions_parameter(other, name))
+                    || function.output.as_ref().is_some_and(|out| mentions_parameter(out, name)) {
+                    return false;
+                }
+                bounds
+            }
+            _ => return false,
         };
-        local && callable && !function.has_other_bounds && (function.generics.is_empty() || function.independent_inputs.contains(&true))
+        let mut reads = false;
+        let bytes = Conversion { mapping: Mapping::Bytes, borrowed: true };
+        for bound in bounds {
+            let GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None } = bound else { return false };
+            if !generic_params.is_empty() || !matches!(plain_args(trait_), Some([])) { return false; }
+            match self.renderer.path(trait_).as_str() {
+                READ => reads = true,
+                "core::marker::Sized" | "core::marker::Unpin" => {}
+                marker if carrier_implements(marker, &bytes) => {}
+                _ => return false,
+            }
+        }
+        // Keep an existing mapped reader when the trait index already supplies one.
+        reads && self.conversion(bounds).is_none()
     }
 
     fn value(&self, ty: &Type, function: &Function, position: Position) -> Result<(), Reason> {
@@ -1666,6 +1702,8 @@ impl<'a> Classifier<'a> {
     /// The `Item` of an `IntoIterator<Item = ...>` among `bounds`.
     #[must_use]
     pub fn iterable_item<'b>(&self, bounds: &'b [GenericBound]) -> Option<&'b Type> {
+        // Collecting an iterable produces a Vec, which cannot satisfy a simultaneous Read bound.
+        if bounds.iter().any(|b| matches!(b, GenericBound::TraitBound { trait_, .. } if self.renderer.path(trait_) == READ)) { return None; }
         bounds.iter().find_map(|bound| match bound {
             GenericBound::TraitBound { trait_, .. } if self.renderer.path(trait_) == INTO_ITERATOR => iterator_item(trait_),
             _ => None,
@@ -1979,7 +2017,7 @@ fn mentions_parameter(ty: &Type, parameter: &str) -> bool {
 fn trait_category(canonical: &str) -> Option<Category> {
     match canonical {
         "core::ops::function::Fn" | "core::ops::function::FnMut" | "core::ops::function::FnOnce" => Some(Category::Callback),
-        "std::io::Read" | "std::io::Write" | "std::io::BufRead" => Some(Category::Io),
+        READ | "std::io::Write" | "std::io::BufRead" => Some(Category::Io),
         ITERATOR | "core::iter::traits::double_ended::DoubleEndedIterator" | "core::iter::traits::exact_size::ExactSizeIterator" => {
             Some(Category::Iterator)
         }
@@ -2547,6 +2585,32 @@ mod tests {
         let GenericBound::TraitBound { trait_, generic_params, .. } = bound(27, Vec::new()) else { unreachable!("a trait bound") };
         let maybe_sized = GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::Maybe };
         assert_eq!(classifier.conversion(&[bytes_like[0].clone(), maybe_sized]), Some(Conversion { mapping: Mapping::Bytes, borrowed: true }), "?Sized does not constrain");
+    }
+
+    #[test]
+    fn reader_impls_keep_custom_conversions_and_respect_slice_lifetimes() {
+        let renderer = Renderer::from_paths([(1, READ)]);
+        let bounds = vec![bound(1, Vec::new())];
+        let implementations = Implementations::from_pairs([(READ, "&[u8]"), (READ, "demo::Bits")]);
+        let function = |bounds| Function {
+            independent_inputs: vec![true],
+            ..method(Receiver::None, vec![("input", Type::ImplTrait(bounds))], None)
+        };
+        let classifier = Classifier::new(&renderer, &BTreeMap::new(), &[], &implementations);
+        let direct = function(bounds.clone());
+        assert_eq!(classifier.classify(&direct).class, Class::Automatic);
+        let mut retained = bounds.clone();
+        retained.push(GenericBound::Outlives("'static".to_owned()));
+        assert_eq!(classifier.classify(&function(retained)).class, Class::Decision);
+        let mut coupled = direct.clone();
+        coupled.independent_inputs[0] = false;
+        assert_eq!(classifier.classify(&coupled).class, Class::Decision);
+
+        let mapping = Mapping::Custom(Custom { ffi: Carrier::U32, into_rust: "bits".into(), into_ffi: "bits_out".into() });
+        let overrides = BTreeMap::from([("demo::Bits".to_owned(), mapping.clone())]);
+        let configured = Classifier::new(&renderer, &overrides, &[], &implementations);
+        assert_eq!(configured.conversion(&bounds), Some(Conversion { mapping, borrowed: false }));
+        assert!(!configured.slice_reader(&direct.params[0].1, &direct, true));
     }
 
     #[test]
