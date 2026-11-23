@@ -293,7 +293,7 @@ struct ConversionRequirements {
     os_str_inputs: Vec<String>,
     /// Reader parameters served from a call-scoped slice.
     reader_inputs: Vec<String>,
-    /// Parameters parsed from complete byte slices through a concrete standard TryFrom.
+    /// Parameters parsed from complete byte slices through a concrete standard `TryFrom`.
     parsed_inputs: Vec<(String, String)>,
     /// The returned service owns a clone of the borrowed Rust value.
     cloned_result: bool,
@@ -371,7 +371,7 @@ enum Conv {
     Bytes,
     /// A call-scoped native OS string from the platform's wire bytes.
     OsStr,
-    /// A call-scoped opaque value parsed through its native TryFrom implementation.
+    /// A call-scoped opaque value parsed through its native `TryFrom` implementation.
     ParsedBytes { target: String, source: String },
     /// A byte-string type converted from `&[u8]` with `Into`.
     BytesInto,

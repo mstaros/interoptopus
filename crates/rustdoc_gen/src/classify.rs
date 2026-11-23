@@ -414,7 +414,7 @@ const IO_RESULT: [&str; 2] = ["core::io::error::Result", "std::io::error::Result
 /// The standard reader implemented by a shared byte slice.
 const READ: &str = "std::io::Read";
 
-/// A direct TryFrom<&Source> for a concrete opaque target.
+/// A direct `TryFrom<&Source>` for a concrete opaque target.
 #[derive(Debug)]
 struct BorrowedParser {
     target_public: String,
