@@ -1497,6 +1497,7 @@ pub fn maybe_nonzero() -> Option<std::num::NonZeroU8> {
 pub fn require_small_words(_: smallvec::SmallVec<[String; 2]>) {}
 pub fn require_nonzero(_: std::num::NonZeroU32) {}
 
+#[derive(Clone)]
 pub struct OpaqueSmallValue {
     pub count: u32,
     offset: u32,
@@ -1504,8 +1505,26 @@ pub struct OpaqueSmallValue {
 impl OpaqueSmallValue {
     pub fn total(&self) -> u32 { self.count + self.offset }
 }
-pub fn unsupported_small() -> smallvec::SmallVec<[OpaqueSmallValue; 1]> {
-    smallvec::smallvec![OpaqueSmallValue { count: 5, offset: 2 }]
+impl From<OpaqueSmallValue> for schema::Key {
+    fn from(value: OpaqueSmallValue) -> Self { Self(value.total().to_be_bytes().to_vec()) }
+}
+impl Repo {
+    pub fn small_value(&self, mode: u8) -> std::io::Result<Option<&OpaqueSmallValue>> {
+        static VALUE: OpaqueSmallValue = OpaqueSmallValue { count: 0xff00, offset: 128 };
+        match mode { 0 => Ok(None), 1 => Ok(Some(&VALUE)), _ => Err(std::io::Error::other("invalid mode")) }
+    }
+    pub fn small_pair(&self) -> (Option<&OpaqueSmallValue>, Window<'_>) {
+        (self.small_value(1).unwrap(), Window(&[0, 255]))
+    }
+    pub fn config_window(&self) -> Window<'_> { self.window() }
+}
+impl Config<'_> {
+    pub fn window(&self) -> &OpaqueSmallValue { self.repo.small_value(1).unwrap().unwrap() }
+}
+pub fn permanent_small(_: TextRef<'static>) -> &'static OpaqueSmallValue { unreachable!() }
+pub fn mutable_small() -> &'static mut OpaqueSmallValue { unreachable!() }
+pub fn unsupported_small() -> smallvec::SmallVec<[OpaqueSortedValue; 1]> {
+    smallvec::smallvec![OpaqueSortedValue::new(5)]
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
@@ -1757,10 +1776,12 @@ impl Repo {
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let status = |path: &str| manifest.items.iter().find(|item| item.path == path).unwrap().status;
-        for path in ["demo::Repo::window", "demo::Repo::window_pair"] {
+        for path in ["demo::Repo::window", "demo::Repo::window_pair", "demo::Repo::config_window", "demo::Repo::small_value", "demo::Repo::small_pair"] {
             assert_eq!(status(path), Status::Ready, "{path}");
         }
-        for path in ["demo::take_window", "demo::borrowed_window", "demo::typed_window", "demo::permanent_window"] {
+        let clash = manifest.items.iter().find(|item| item.path == "demo::Config::window").unwrap();
+        assert_eq!(clash.reasons, ["name_clash: its member name `config_window` is taken by `demo::Repo::config_window`"]);
+        for path in ["demo::take_window", "demo::borrowed_window", "demo::typed_window", "demo::permanent_window", "demo::permanent_small", "demo::mutable_small"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
         }
         for (label, only_static) in [("ambiguous", false), ("specialized", true)] {
@@ -1957,7 +1978,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (143, 105),
+            (146, 108),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");

@@ -93,6 +93,7 @@
 //! clone when rustdoc records an unconditional standard `Clone` implementation on the value.
 //! An opaque result with a unique standard `From` conversion to a mapped byte type can be
 //! moved into that type before its bytes are copied. A returned tuple can transfer such fields.
+//! An immutable borrow can use the same conversion if the concrete source implements `Clone`.
 //! A read-only factory on a keyed type borrows the source service, rebuilds the receiver
 //! with its configured recipe, and transfers its detached result to the destination service.
 //!
@@ -291,6 +292,8 @@ struct ConversionRequirements {
     cloned_result: bool,
     /// An owned result was moved through a documented conversion into a mapped byte type.
     byte_destinations: BTreeSet<String>,
+    /// A byte conversion first clones an immutable referent.
+    cloned_bytes: bool,
     /// Every distinct `ffi::Vec<Element>` needs one native helper set.
     vectors: BTreeSet<VectorElement>,
     /// Primitive integer types requiring a two-bound half-open FFI range record.
@@ -1003,7 +1006,7 @@ impl Emitter<'_> {
                     || declared.params.iter().any(|(_, ty)| classifier.resolve_type(ty) != *ty) {
                     return Err("cannot prove the byte conversion's native call from its declared inputs".to_owned());
                 }
-                member.rank = 13;
+                member.rank = if member.requirements.cloned_bytes { 15 } else { 13 };
             }
             else if member.requirements.cloned_result {
                 member.rank = if member.place == Place::Service { 14 } else { 12 };
@@ -1353,7 +1356,8 @@ impl Emitter<'_> {
                 Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("*{value}"))),
                 Type::Slice(element) if is_byte(element) => Ok(bytes_out(value)),
                 Type::ResolvedPath(path) => self.range_output(path, value).map_or_else(
-                    || self.mapped_output(&self.context.renderer.path(path), value, ty),
+                    || self.mapped_output(&self.context.renderer.path(path), value, ty)
+                        .or_else(|why| self.cloned_byte_output(type_, value).unwrap_or(Err(why))),
                     Ok,
                 ),
                 Type::Generic(name) if name == "Self" => self.owner_output(function, value, ty),
@@ -1433,12 +1437,21 @@ impl Emitter<'_> {
 
     /// Consume the value itself and use the configured destination's existing byte conversion.
     fn owned_byte_output(&self, ty: &Type, value: &str) -> Option<Result<(String, String), String>> {
-        let (canonical, public) = self.context.classifier.byte_destination(ty)?;
+        Some(self.convert_to_bytes(self.context.classifier.byte_destination(ty)?, value))
+    }
+
+    fn cloned_byte_output(&self, referent: &Type, value: &str) -> Option<Result<(String, String), String>> {
+        let destination = self.context.classifier.cloned_byte_destination(referent)?;
+        self.requirements.borrow_mut().cloned_bytes = true;
+        Some(self.convert_to_bytes(destination, &format!("std::clone::Clone::clone({value})")))
+    }
+
+    fn convert_to_bytes(&self, (canonical, public): (&str, String), value: &str) -> Result<(String, String), String> {
         let converted = format!("<{} as std::convert::From<_>>::from({value})", rust_path(&public));
         let mut requirements = self.requirements.borrow_mut();
         requirements.byte_destinations.insert(public);
         requirements.note_carrier("ffi::Vec<u8>");
-        Some(self.bytes_output(canonical, &converted))
+        self.bytes_output(canonical, &converted)
     }
 
     /// A mapped type as a parameter, owned or borrowed; `None` when it does not cross.
@@ -1750,7 +1763,8 @@ impl Emitter<'_> {
                 Type::Primitive(name) if name == "str" => Ok(text_out(binding)),
                 Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("**{binding}"))),
                 Type::Slice(element) if is_byte(element) => Ok(bytes_out(binding)),
-                Type::ResolvedPath(path) => self.payload_path(path, binding, ty),
+                Type::ResolvedPath(path) => self.payload_path(path, binding, ty)
+                    .or_else(|why| self.cloned_byte_output(type_, &format!("*({binding})")).unwrap_or(Err(why))),
                 _ => Err(self.rendered(ty)),
             },
             Type::ResolvedPath(path) => self.payload_path(path, binding, ty),
@@ -2419,6 +2433,9 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
     let _ = writeln!(source, "{indent}/// Wraps `{}`.", item_path(path));
     if requirements.cloned_result {
         let _ = writeln!(source, "{indent}/// Returns an owned clone of the borrowed Rust value.");
+    }
+    if requirements.cloned_bytes {
+        let _ = writeln!(source, "{indent}/// Clones the borrowed Rust value before converting it to bytes.");
     }
     for destination in &requirements.byte_destinations {
         let _ = writeln!(source, "{indent}/// Converts the opaque value into `{destination}` with Rust's `From` implementation before copying its bytes.");

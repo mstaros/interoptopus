@@ -171,6 +171,18 @@ fn main() {
     }
     let second = Clone::clone(repo.borrowed_options());
     for mode in 0..3 {
+        let value = match repo.small_value(mode) {
+            Ok(Some(value)) => csv(demo::schema::Key::from(Clone::clone(value)).as_ref().iter().copied()),
+            Ok(None) => "none".to_owned(),
+            Err(_) => "error".to_owned(),
+        };
+        println!("borrowed_bytes={value}");
+    }
+    let (borrowed, moved) = repo.small_pair();
+    let borrowed_bytes = demo::schema::Key::from(borrowed.cloned().unwrap());
+    let moved_bytes = demo::schema::Key::from(moved);
+    println!("mixed_bytes={}|{}", csv(borrowed_bytes.as_ref().iter().copied()), csv(moved_bytes.as_ref().iter().copied()));
+    for mode in 0..3 {
         let result = demo::maybe_options(&first, mode).map(|v| v.cloned());
         println!("maybe_clone={}", match result { Ok(Some(v)) => v.value().to_string(), Ok(None) => "none".to_owned(), Err(_) => "error".to_owned() });
     }
@@ -479,6 +491,17 @@ static class Program
             catch (EnumException<Error>) { Console.WriteLine("window=error"); }
         }
         using var secondClone = BuilderOptions.RepoBorrowedOptions(repo);
+        foreach (byte mode in new byte[] { 0, 1, 2 })
+        {
+            try
+            {
+                using var value = repo.SmallValue(mode);
+                Console.WriteLine("borrowed_bytes=" + (value.IsNone ? "none" : Csv(value.AsSome().ToArray())));
+            }
+            catch (EnumException<Error>) { Console.WriteLine("borrowed_bytes=error"); }
+        }
+        using (var pair = repo.SmallPair())
+            Console.WriteLine("mixed_bytes=" + Csv(pair.item0.AsSome().ToArray()) + "|" + Csv(pair.item1.ToArray()));
         foreach (byte mode in new byte[] { 0, 1, 2 })
         {
             try

@@ -1191,6 +1191,17 @@ impl<'a> Classifier<'a> {
         Some((dest, self.implementations.path_from_root(public.as_deref()?)?))
     }
 
+    /// The same conversion can consume a clone of a concrete, immutably borrowed value.
+    pub(crate) fn cloned_byte_destination(&self, referent: &Type) -> Option<(&str, String)> {
+        let Type::ResolvedPath(path) = referent else { return None };
+        if !matches!(plain_args(path), Some([])) || !self.concrete_clone(&self.renderer.path(path)) { return None; }
+        self.byte_destination(referent)
+    }
+
+    fn concrete_clone(&self, canonical: &str) -> bool {
+        !self.implementations.is_generic(canonical) && self.implementations.cloneable_types.contains(canonical)
+    }
+
     /// A concrete service or runtime handle can be detached by cloning its immutable referent.
     pub(crate) fn cloneable_service(&self, referent: &Type, function: &Function) -> Option<String> {
         if !matches!(function.receiver, Receiver::None | Receiver::Shared) || !function.generics.is_empty()
@@ -1201,7 +1212,7 @@ impl<'a> Classifier<'a> {
             _ => return None,
         };
         (matches!(self.types.get(&target), Some(Mapping::Owned | Mapping::Handle))
-            && !self.implementations.is_generic(&target) && self.implementations.cloneable_types.contains(&target)
+            && self.concrete_clone(&target)
             // Alias expansion can erase lifetime specializations on a factory argument.
             && function.params.iter().all(|(_, ty)| self.resolve_type(ty) == *ty)).then_some(target)
     }
@@ -1540,6 +1551,8 @@ impl<'a> Classifier<'a> {
             Type::Tuple(types) if position == Position::Output => types.iter().try_for_each(|ty| self.value(ty, function, position)),
             Type::Generic(name) if name == "Self" => self.owner_value(function),
             Type::ResolvedPath(_) if position == Position::Output && self.byte_destination(ty).is_some() => Ok(()),
+            Type::BorrowedRef { is_mutable: false, type_, .. }
+                if position == Position::Output && self.cloned_byte_destination(type_).is_some() => Ok(()),
             Type::ResolvedPath(path) => self.resolved(path, function, position),
             Type::BorrowedRef { lifetime: Some(lifetime), .. } if position == Position::Input && lifetime == "'static" => {
                 Err(Reason::new(Category::Borrowed, "the input must live for 'static"))
