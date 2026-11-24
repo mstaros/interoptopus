@@ -46,7 +46,13 @@ fn main() {
     }
     for mode in 0..4 {
         let result = match repo.calibration(mode) {
-            Ok(Some(data)) => format!("{}|{}|{}|{}", data.number, data.caption.as_deref().unwrap_or("-"), csv(&data.bytes), repo.verify_calibration(&data)),
+            Ok(Some(data)) => {
+                let reading = |r: &demo::gauges::Reading| format!("{}:{}:{}", r.value, csv(&r.bytes), r.note.as_deref().unwrap_or("-"));
+                let readings = data.readings.iter().map(reading).collect::<Vec<_>>().join("/");
+                let selected = data.selected.as_ref().map_or_else(|| "-".into(), reading);
+                let pairs = data.pairs.iter().map(|(key, bytes)| format!("{key}={}", csv(bytes))).collect::<Vec<_>>().join("/");
+                format!("{}|{}|{}|{}|{readings}|{selected}|{pairs}", data.number, data.caption.as_deref().unwrap_or("-"), csv(&data.bytes), repo.verify_calibration(&data))
+            },
             Ok(None) => "none".to_owned(), Err(_) => "error".to_owned(),
         };
         println!("calibration={result}");
@@ -382,9 +388,19 @@ static class Program
                 if (data is null) { Console.WriteLine("calibration=none"); continue; }
                 using var bytes = data.Bytes();
                 using var caption = data.Caption();
+                using var readings = data.Readings();
+                using var selected = data.Selected();
+                using var pairs = data.Pairs();
+                using var independent = data.Pairs();
                 uint number = data.Number(), guard = repo.VerifyCalibration(data);
                 data.Dispose();
-                Console.WriteLine($"calibration={number}|{(caption.IsNone ? "-" : caption.AsSome().String)}|{Csv(bytes.ToArray())}|{guard}");
+                independent.Dispose();
+                static string Reading(GaugesReading r) => $"{r.value_}:{Csv(r.bytes.ToArray())}:{(r.note.IsNone ? "-" : r.note.AsSome().String)}";
+                var values = new List<string>();
+                for (int i = 0; i < readings.Count; ++i) { using var r = readings[i]; values.Add(Reading(r)); }
+                var entries = new List<string>();
+                for (int i = 0; i < pairs.Count; ++i) { using var pair = pairs[i]; entries.Add($"{pair.item0.String}={Csv(pair.item1.ToArray())}"); }
+                Console.WriteLine($"calibration={number}|{(caption.IsNone ? "-" : caption.AsSome().String)}|{Csv(bytes.ToArray())}|{guard}|{string.Join("/", values)}|{(selected.IsNone ? "-" : Reading(selected.AsSome()))}|{string.Join("/", entries)}");
             }
             catch (EnumException<Error>) { Console.WriteLine("calibration=error"); }
         }

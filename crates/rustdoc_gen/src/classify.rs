@@ -1670,28 +1670,49 @@ impl<'a> Classifier<'a> {
         }
         let name = self.available_record_name(source)?;
         let fields: Vec<_> = def.fields.iter().filter(|(field, ty)| {
-            exposed.contains(field) && self.copyable_field(ty)
+            exposed.contains(field) && self.copyable_field(ty, &mut BTreeSet::new())
                 && !self.exclude_paths.iter().any(|prefix| is_under(&format!("{public}::{field}"), prefix))
         }).cloned().collect();
         (!fields.is_empty()).then_some((name, fields))
     }
 
-    /// Standalone field values already supported by the borrowed record-field converters.
-    fn copyable_field(&self, ty: &Type) -> bool {
+    /// A retained field must copy in full through a shared borrow, including every nested field.
+    fn copyable_field(&self, ty: &Type, visiting: &mut BTreeSet<String>) -> bool {
         match ty {
             Type::Primitive(name) => PRIMITIVES.contains(&name.as_str()),
+            Type::Tuple(items) => !items.is_empty() && items.iter().all(|ty| self.copyable_field(ty, visiting)),
             Type::ResolvedPath(path) => {
                 let canonical = self.renderer.path(path);
+                if let Some(mapping) = self.mapping(&canonical) {
+                    return matches!(plain_args(path), Some([])) && matches!(mapping, Mapping::Bytes | Mapping::Path | Mapping::String | Mapping::Custom(_));
+                }
                 match (canonical.as_str(), plain_args(path)) {
-                    ("core::option::Option", Some([GenericArg::Type(inner)])) if self.mapping(&canonical).is_none() => self.copyable_field(inner),
-                    ("alloc::vec::Vec", Some([GenericArg::Type(inner)])) if self.mapping(&canonical).is_none() => is_byte(inner),
-                    ("std::ffi::os_str::OsString", Some([])) if self.mapping(&canonical).is_none() => true,
-                    (_, Some([])) => matches!(self.mapping(&canonical), Some(Mapping::Bytes | Mapping::Path | Mapping::String)),
+                    ("core::option::Option" | "alloc::vec::Vec", Some([GenericArg::Type(inner)])) => self.copyable_field(inner, visiting),
+                    ("std::ffi::os_str::OsString", Some([])) => true,
+                    (_, Some([])) => self.copyable_field_mirror(&canonical, visiting),
                     _ => false,
                 }
             }
             _ => false,
         }
+    }
+
+    fn copyable_field_mirror(&self, path: &str, visiting: &mut BTreeSet<String>) -> bool {
+        let facts = self.implementations;
+        if facts.mirror(path).is_none() || !facts.is_concrete_value(path) || !visiting.insert(path.to_owned()) {
+            return false;
+        }
+        let complete = if let Some(def) = facts.struct_def(path) {
+            facts.field_records.get(path).is_some_and(|(public, fields)| {
+                !def.fields.is_empty() && fields.len() == def.fields.len() && def.fields.iter().all(|(field, ty)| {
+                    !self.exclude_paths.iter().any(|prefix| is_under(&format!("{public}::{field}"), prefix)) && self.copyable_field(ty, visiting)
+                })
+            })
+        } else {
+            facts.enum_def(path).is_some_and(|def| !def.open && !def.variants.is_empty() && def.variants.iter().all(|v| v.fields.is_empty()))
+        };
+        visiting.remove(path);
+        complete
     }
 
     pub(crate) fn retain_result(&mut self, source: &str, name: &str) {

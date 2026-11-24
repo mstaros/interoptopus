@@ -1947,6 +1947,11 @@ pub struct Calibration {
     pub caption: Option<String>,
     pub bytes: Vec<u8>,
     pub r#match: u16,
+    pub readings: Vec<Reading>,
+    pub selected: Option<Reading>,
+    pub pairs: Vec<(String, Vec<u8>)>,
+    pub children: Vec<Calibration>,
+    pub locked: Vec<std::sync::Mutex<u32>>,
     pub suppressed: u8,
     #[deprecated] pub obsolete: u8,
     pub dispose: u8,
@@ -1959,11 +1964,15 @@ impl Calibration {
     pub fn new(mode: u8) -> Self {
         Self { guard: std::sync::Mutex::new(80 + u32::from(mode)), number: u32::from(mode),
             caption: (mode == 2).then(|| "café".to_owned()), bytes: vec![mode, 0xff, 0],
+            readings: Readings::new(mode == 1).0, selected: Readings::new(mode == 1).0.pop(),
+            pairs: if mode == 1 { vec![] } else { vec![("k".into(), vec![3, 0xff]), ("k".into(), vec![])] },
+            children: vec![], locked: vec![],
             r#match: 20, suppressed: 8, obsolete: 3, dispose: 4, level_value: 5, levelValue: 6, repo_calibration: 7 }
     }
 }
 #[repr(C, packed)]
 pub struct PackedProbe { pub number: u32, pub callback: fn(u8) -> u8 }
+pub struct CalibrationPairsField { pub number: u32 }
 pub struct LocalProbe { pub number: u32, pub local: std::rc::Rc<u8> }
 pub struct Counter(u32);
 impl Counter {
@@ -2288,14 +2297,14 @@ impl Local {
         assert!(source.contains("runtime::Repo::from(std::clone::Clone::clone(item_key.source_repo()))"),
             "the handle stores the result of the rebuilt receiver's method");
         assert!(!source.contains("pub fn permanent(") && !source.contains("pub fn unchecked("));
-        for field in ["obsolete", "dispose", "suppressed", "level_value", "levelValue", "repo_calibration"] {
+        for field in ["obsolete", "dispose", "suppressed", "level_value", "levelValue", "repo_calibration", "guard", "locked", "children"] {
             assert!(!source.contains(&format!("Wraps `demo::gauges::Calibration::{field}`")), "unavailable field {field}");
         }
         assert!(source.contains("pub fn match_(&self)") && source.contains(".r#match;"));
         assert!(source.contains("pub struct GaugesReading {") && !source.contains("service!(GaugesReading)"));
         // Generator-owned mode registers all vector helper exports used by the
         // converted surface. The target deliberately registers none by hand.
-        for element in ["u8", "u16", "u32", "ffi::String", "GaugesReading"] {
+        for element in ["u8", "u16", "u32", "ffi::String", "GaugesReading", "GaugesCalibrationPairsField2"] {
             assert!(source.contains(&format!(".register(builtins_vec!({element}))")), "missing native helper for {element}: {source}");
         }        assert!(source.contains("pub fn demo_small_numbers() -> ffi::Result<ffi::Vec<u32>, runtime::Error>"), "smallvec snapshots use vector carriers: {source}");
         assert!(source.contains("pub fn demo_nonzero_count() -> ffi::Result<u32, runtime::Error>"), "nonzero output uses the underlying primitive: {source}");

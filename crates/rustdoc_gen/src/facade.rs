@@ -473,11 +473,12 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
             }
         }
     }
+    let mut field_tuple_names = BTreeSet::new();
     for (source, fields) in &context.classifier.retained_fields {
         let name = emitter.owned_name(source).map_err(|why| (source.clone(), why))?;
         if !kept.values().any(|m| m.owned_type.as_ref().is_some_and(|(ty, _)| ty == &name)) { continue; }
         for (field, ty) in fields {
-            methods.push(emitter.field_member(source, field, ty).map_err(|why| (format!("{source}::{field}"), why))?);
+            methods.push(emitter.field_member(source, field, ty, &mut field_tuple_names).map_err(|why| (format!("{source}::{field}"), why))?);
         }
     }
     let members: Vec<&Member> = kept.values().chain(&methods).collect();
@@ -776,7 +777,7 @@ fn infer_field_results(classifier: &mut Classifier<'_>, renderer: &Renderer, fun
         let mut members = BTreeMap::<String, Vec<(String, Type)>>::new();
         for (field, ty) in fields {
             let member = pascal(&mirror_field(&field));
-            if available_service_member(&member, &name, &factories) && emitter.field_member(&source, &field, &ty).is_ok() {
+            if available_service_member(&member, &name, &factories) && emitter.field_member(&source, &field, &ty, &mut BTreeSet::new()).is_ok() {
                 members.entry(member).or_default().push((field, ty));
             }
         }
@@ -1210,19 +1211,34 @@ impl Emitter<'_> {
             tuples,
         })))
     }
-    fn field_member(&self, record: &str, field: &str, ty: &Type) -> Result<Member, String> {
+    fn field_member(&self, record: &str, field: &str, ty: &Type, tuple_names: &mut BTreeSet<String>) -> Result<Member, String> {
         self.reset();
         let owner = self.owned_name(record)?;
         let native = self.owned_rust_type(record);
         let name = mirror_field(field);
         let path = format!("{native}::{field}");
         let setup = format!("let field = &self.inner.as_ref().expect(\"owned Rust object already consumed\").{};", raw(field));
-        let (returns, value) = self.payload_out(ty, "field")?;
+        // Member and mirror tuple names end in Tuple. Keep getter tuples distinct, including
+        // when two owner/field pairs or an existing public type would claim the same name.
+        let stem = format!("{owner}{}Field", pascal(&name));
+        let mut tuple = stem.clone();
+        let mut suffix = 2;
+        while tuple == self.service || tuple_names.contains(&tuple) || self.context.classifier.claims_type_name(&tuple) {
+            tuple = format!("{stem}{suffix}");
+            suffix += 1;
+        }
+        let doc = format!("The tuple in the field `{field}` of `{native}`.");
+        let (returns, value) = self.with_field_tuple(tuple.clone(), doc, || self.payload_out(ty, "field"))?;
+        let mut tuples = Vec::new();
+        if let Some(definition) = self.field_tuples.borrow_mut().remove(&tuple) {
+            tuple_names.insert(tuple.clone());
+            tuples.push((tuple, definition));
+        }
         let requirements = self.requirements.take();
         let source = wrapper(Place::Owned, &path, &name, &["&self".to_owned()], &returns, &[], &[setup], &value, &requirements);
         Ok(Member {
             place: Place::Owned, owned_type: Some((owner, native)), owned_inputs: BTreeMap::new(), requires_handle: false,
-            name, rank: 0, path, source, mirrors: self.used.take(), requirements, tuples: self.tuples.take(),
+            name, rank: 0, path, source, mirrors: self.used.take(), requirements, tuples,
         })
     }
 
@@ -2063,8 +2079,11 @@ impl Emitter<'_> {
     /// Runs `body`, which lowers the field `field` of the mirror `mirror` of `path`, with the name
     /// a tuple in the field takes: `{Mirror}{Field}Tuple`.
     fn in_field<T>(&self, mirror: &str, field: &str, path: &str, body: impl FnOnce() -> T) -> T {
-        let record = (format!("{mirror}{}Tuple", pascal(&mirror_field(field))), format!("The tuple in the field `{field}` of `{path}`."));
-        let outer = self.field_tuple.replace(Some(record));
+        self.with_field_tuple(format!("{mirror}{}Tuple", pascal(&mirror_field(field))), format!("The tuple in the field `{field}` of `{path}`."), body)
+    }
+
+    fn with_field_tuple<T>(&self, name: String, doc: String, body: impl FnOnce() -> T) -> T {
+        let outer = self.field_tuple.replace(Some((name, doc)));
         let lowered = body();
         *self.field_tuple.borrow_mut() = outer;
         lowered
