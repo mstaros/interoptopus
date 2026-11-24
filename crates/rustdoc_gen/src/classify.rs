@@ -463,8 +463,8 @@ pub struct Implementations {
     enums: BTreeMap<String, EnumDef>,
     /// Public structs whose named fields are all public, by canonical path.
     structs: BTreeMap<String, StructDef>,
-    /// Public methods on borrowed receivers of opaque dependency structs, with canonical output types from their defining document.
-    pub(crate) dependency_methods: BTreeMap<String, Vec<Function>>,
+    /// All public inherent methods, including names that shadow a deref target's methods.
+    pub(crate) dependency_inherent: BTreeMap<String, Vec<Function>>,
     /// Concrete dependency records with fields that can be borrowed, and their public paths.
     field_records: BTreeMap<String, (String, BTreeSet<String>)>,
     /// Candidate service representations and their public Rust paths.
@@ -714,7 +714,7 @@ impl Implementations {
                 for method in &mut methods {
                     method.output = method.output.as_ref().map(|ty| portable(ty, renderer));
                 }
-                if !methods.is_empty() { self.dependency_methods.insert(canonical.clone(), methods); }
+                self.dependency_inherent.insert(canonical.clone(), methods);
             }
             self.services.insert(canonical, (Mapping::Owned, public.to_owned()));
         }
@@ -745,7 +745,7 @@ impl Implementations {
             if canonical.split("::").next() == self.root.as_deref() || self.shareable_types.get(&canonical) != Some(&0) || fields.is_empty() { return None; }
             Some((canonical, (self.path_from_root(&public)?, fields)))
         }).collect();
-        self.dependency_methods.retain(|canonical, methods| {
+        self.dependency_inherent.retain(|canonical, methods| {
             if canonical.split("::").next() == self.root.as_deref() { return false; }
             let Some((Mapping::Owned, public)) = self.services.get(canonical) else { return false };
             for method in methods {
@@ -764,6 +764,27 @@ impl Implementations {
             [owner] => Some((owner.clone(), name)),
             _ => None,
         }).collect();
+    }
+
+    /// Follow a single unconditional, concrete Deref edge and keep the target borrow inside the call.
+    pub(crate) fn dependency_methods(&self, source: &str) -> Vec<Function> {
+        let Some(direct) = self.dependency_inherent.get(source) else { return Vec::new() };
+        let mut methods: Vec<_> = direct.iter().filter(|f| f.dependency_method()).cloned().collect();
+        let mut targets = self.deref_sources.iter().filter_map(|(target, sources)| sources.contains(source).then_some(target));
+        let Some(readers) = targets.next().and_then(|target| self.dependency_inherent.get(target)) else { return methods };
+        if targets.next().is_some() { return methods; }
+        let public = &self.services[source].1;
+        let reserved: BTreeSet<_> = direct.iter().map(|f| pascal(&f.name)).collect();
+        for reader in readers.iter().filter(|f| f.receiver == Receiver::Shared && f.dependency_method() && !reserved.contains(&pascal(&f.name))) {
+            methods.push(Function {
+                deref_owner: reader.owner_public.clone(),
+                owner_public: Some(public.clone()),
+                owner: Some(source.to_owned()),
+                path: format!("{public}::{}", reader.name),
+                ..reader.clone()
+            });
+        }
+        methods
     }
 
     /// `ty` with every type alias replaced by the type it stands for, its arguments or their
@@ -1122,7 +1143,8 @@ impl<'a> Classifier<'a> {
         if function.deprecated {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::Deprecated, "deprecated")] };
         }
-        if let Some(prefix) = self.exclude_paths.iter().find(|prefix| is_under(&function.path, prefix)) {
+        let declared = function.deref_owner.as_ref().map(|owner| format!("{owner}::{}", function.name));
+        if let Some(prefix) = self.exclude_paths.iter().find(|prefix| is_under(&function.path, prefix) || declared.as_ref().is_some_and(|p| is_under(p, prefix))) {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::ExcludedPath, prefix.clone())] };
         }
         let reasons = self.blockers(&self.transparent(function));
@@ -2700,6 +2722,7 @@ mod tests {
     fn method(receiver: Receiver, params: Vec<(&str, Type)>, output: Option<Type>) -> Function {
         Function {
             path: "demo::Repo::method".to_owned(),
+            deref_owner: None,
             name: "method".to_owned(),
             owner: Some(REPO.to_owned()),
             owner_public: Some("demo::Repo".to_owned()),

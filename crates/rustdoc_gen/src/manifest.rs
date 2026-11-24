@@ -432,6 +432,7 @@ mod tests {
             name: path.rsplit("::").next().unwrap_or_default().to_owned(),
             owner: Some("demo::Repo".to_owned()),
             owner_public: None,
+            deref_owner: None,
             receiver,
             scoped_receiver: true,
             params: Vec::new(),

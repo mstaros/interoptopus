@@ -277,6 +277,7 @@ mod tests {
             name: path.rsplit("::").next().unwrap_or(path).to_owned(),
             owner: owner.map(str::to_owned),
             owner_public: owner.map(str::to_owned),
+            deref_owner: None,
             scoped_receiver: true,
             receiver,
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),

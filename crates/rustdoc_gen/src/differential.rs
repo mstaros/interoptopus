@@ -40,7 +40,8 @@ fn main() {
     }
     for mode in 0..3 {
         let value = match repo.take_mark(mode) {
-            Ok(Some(mark)) => format!("{}|{}", csv(mark.octets()), mark.label().unwrap_or("-")), Ok(None) => "none".into(), Err(_) => "error".into(),
+            Ok(Some(mark)) => format!("{}|{}|{}", csv(mark.octets()), mark.label().unwrap_or("-"), mark.raw_level()),
+            Ok(None) => "none".into(), Err(_) => "error".into(),
         };
         println!("mark={value}");
     }
@@ -385,7 +386,7 @@ static class Program
                 else
                 {
                     using var label = mark.Label();
-                    Console.WriteLine("mark=" + Csv(bytes!.ToArray()) + "|" + (label.IsNone ? "-" : label.AsSome().String));
+                    Console.WriteLine("mark=" + Csv(bytes!.ToArray()) + "|" + (label.IsNone ? "-" : label.AsSome().String) + "|" + mark.RawLevel());
                 }
             }
             catch (EnumException<Error>) { Console.WriteLine("mark=error"); }

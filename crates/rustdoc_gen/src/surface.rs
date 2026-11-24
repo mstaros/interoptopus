@@ -37,6 +37,8 @@ pub struct Function {
     pub owner: Option<String>,
     /// Public path of the type that owns a method.
     pub owner_public: Option<String>,
+    /// Public type declaring a reader called through the service's direct `Deref` implementation.
+    pub deref_owner: Option<String>,
     /// How the method takes `self`.
     pub receiver: Receiver,
     /// A temporary receiver of the configured type can call this method without a specialization.
@@ -64,6 +66,13 @@ pub(crate) const TEST_HEADER: rustdoc_types::FunctionHeader =
     rustdoc_types::FunctionHeader { is_const: false, is_unsafe: false, is_async: false, abi: rustdoc_types::Abi::Rust };
 
 impl Function {
+    /// An inherent dependency method whose receiver can be borrowed for this call.
+    pub(crate) fn dependency_method(&self) -> bool {
+        matches!(self.receiver, Receiver::Shared | Receiver::Exclusive) && self.scoped_receiver && self.params.is_empty()
+            && !self.deprecated && !self.header.is_unsafe && !self.header.is_async && !self.has_other_bounds
+            && self.generics.is_empty() && self.consts.is_empty()
+    }
+
     /// A ready member with this signature uses the borrowed byte-slice trait implementation.
     #[must_use]
     pub fn has_borrowed_generic_input(&self) -> bool {
@@ -135,7 +144,7 @@ pub fn collect(krate: &Crate, renderer: &Renderer, facts: &Implementations) -> V
     functions
 }
 
-/// Public, argument-free methods on borrowed receivers in the inherent impls of a concrete dependency type.
+/// Public inherent methods on a concrete dependency type. Even an unrepresentable method can shadow a deref target's reader.
 pub fn dependency_methods(krate: &Crate, renderer: &Renderer, impls: &[Id], canonical: &str, public: &str) -> Vec<Function> {
     let mut methods = Vec::new();
     for implementation in impls.iter().filter_map(|id| krate.index.get(id)) {
@@ -145,9 +154,6 @@ pub fn dependency_methods(krate: &Crate, renderer: &Renderer, impls: &[Id], cano
             || renderer.path(owner) != canonical || !general_receiver(krate, imp, owner) { continue; }
         for item in imp.items.iter().filter_map(|id| krate.index.get(id)) {
             let Some(mut method) = function(item, public, renderer, None) else { continue };
-            if !matches!(method.receiver, Receiver::Shared | Receiver::Exclusive) || !method.scoped_receiver || !method.params.is_empty()
-                || method.deprecated || method.header.is_unsafe || method.header.is_async || method.has_other_bounds
-                || !method.generics.is_empty() || !method.consts.is_empty() { continue; }
             method.owner = Some(canonical.to_owned());
             method.owner_public = Some(public.to_owned());
             methods.push(method);
@@ -278,6 +284,7 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer, facts: Option<&Imple
         name,
         owner: None,
         owner_public: None,
+        deref_owner: None,
         receiver,
         scoped_receiver,
         params: params.to_vec(),

@@ -714,7 +714,7 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
     for f in functions.iter().filter(|f| !decided.contains(f.path.as_str())) {
         let Some(output) = &f.output else { continue };
         let Some((source, _)) = factory_target(&lookup.resolve_type(output), f.owner.as_deref(), f, &lookup, renderer) else { continue };
-        if facts.dependency_methods.contains_key(&source) && !classifier.has_opaque_data_conversion(&source)
+        if facts.dependency_inherent.contains_key(&source) && !classifier.has_opaque_data_conversion(&source)
             && (classifier.mapping(&source).is_none() || classifier.inferred_service_path(&source).is_some()) {
             producers.entry(source).or_default().push(f);
         }
@@ -736,17 +736,15 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
         let mut factories = emitter.factory_names(&functions, &name);
         if factories.is_empty() { continue; }
         if trial.uses_default_constructor(&name) { factories.insert("Default".to_owned()); }
-        let mut methods = BTreeMap::<String, Vec<&Function>>::new();
-        for f in &facts.dependency_methods[&source] {
-            if !trial.dependency_method_output(f) || emitter.callable_member(f).is_none() { continue; }
+        let mut methods = BTreeMap::<String, Vec<Function>>::new();
+        for f in facts.dependency_methods(&source) {
+            if !trial.dependency_method_output(&f) || emitter.callable_member(&f).is_none() { continue; }
             let member = pascal(&escaped(&f.name));
             if available_service_member(&member, &name, &factories) {
                 methods.entry(member).or_default().push(f);
             }
         }
-        let methods: Vec<_> = methods.into_values().filter_map(|group| match group.as_slice() {
-            [f] => Some((*f).clone()), _ => None,
-        }).collect();
+        let methods: Vec<_> = methods.into_values().filter(|group| group.len() == 1).flatten().collect();
         if !methods.is_empty() { candidates.entry(name).or_default().push((source, methods)); }
     }
     for (name, mut group) in candidates {
@@ -1186,7 +1184,10 @@ impl Emitter<'_> {
             ))
         } else {
             let borrow = if receiver == "&mut self" { "as_mut" } else { "as_ref" };
-            let call = format!("self.inner.{borrow}().expect(\"owned Rust object already consumed\").{call}");
+            let inner = format!("self.inner.{borrow}().expect(\"owned Rust object already consumed\")");
+            let call = if let Some(owner) = &function.deref_owner {
+                format!("{owner}::{method}(std::ops::Deref::deref({inner}))")
+            } else { format!("{inner}.{call}") };
             let unit = Type::Tuple(Vec::new());
             *self.current.borrow_mut() = (function.name.clone(), item_path(&function.path).to_owned());
             if returns_mut_self && receiver == "&mut self" {
@@ -3255,6 +3256,7 @@ mod tests {
             name: last_segment(path).to_owned(),
             owner: owner.map(str::to_owned),
             owner_public: owner.map(str::to_owned),
+            deref_owner: None,
             scoped_receiver: true,
             receiver,
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),

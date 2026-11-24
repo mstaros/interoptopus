@@ -1953,14 +1953,20 @@ impl Scale {
     pub fn new(value: i32) -> Self { Self(value) }
     pub fn raw_level(&self) -> i32 { self.0 }
     pub fn next_level(&self) -> i32 { self.0.saturating_add(1) }
+    pub fn clear(&mut self) { self.0 = 0; }
     pub fn permanent(&'static self) -> i32 { self.0 }
     /// # Safety
     /// The stored value must differ from `i32::MIN`.
     pub unsafe fn unchecked(&self) -> i32 { unsafe { self.0.checked_abs().unwrap_unchecked() } }
 }
-pub struct Mark { octets: Vec<u8>, label: Option<String> }
+pub struct Mark { octets: Vec<u8>, label: Option<String>, scale: Scale }
+impl std::ops::Deref for Mark {
+    type Target = Scale;
+    fn deref(&self) -> &Scale { &self.scale }
+}
 impl Mark {
-    pub fn sample() -> Self { Self { octets: vec![0, 0xff, 7], label: Some("café".into()) } }
+    pub fn sample() -> Self { Self { octets: vec![0, 0xff, 7], label: Some("café".into()), scale: Scale::new(-12) } }
+    pub fn next_level(&self, step: i32) -> i32 { self.scale.raw_level().saturating_add(step) }
     pub fn octets(&self) -> &[u8] { &self.octets }
     pub fn label(&self) -> Option<&str> { self.label.as_deref() }
 }
@@ -2335,6 +2341,10 @@ impl Local {
         assert!(source.contains("runtime::Repo::from(std::clone::Clone::clone(item_key.source_repo()))"),
             "the handle stores the result of the rebuilt receiver's method");
         assert!(!source.contains("pub fn permanent(") && !source.contains("pub fn unchecked("));
+        assert!(source.contains("demo::gauges::Scale::raw_level(std::ops::Deref::deref("));
+        for name in ["next_level", "clear", "permanent", "unchecked"] {
+            assert!(!source.contains(&format!("Wraps `demo::gauges::Mark::{name}`")), "ineligible delegated method {name}");
+        }
         assert!(source.contains("Wraps `demo::gauges::Readings::first_owned`"));
         for name in ["opaque_error", "incomplete", "repo_readings"] {
             assert!(!source.contains(&format!("Wraps `demo::gauges::Readings::{name}`")));
