@@ -1766,11 +1766,17 @@ pub fn mixed_slots(_: MixedSlots<Level>) {}
 pub fn restricted_slots(_: RestrictedSlots<Level>) {}
 
 pub use demo_gauges as gauges;
+pub fn reading_batch() -> (&'static [gauges::Reading], bool) {
+    static ROWS: [gauges::Reading; 1] = [gauges::Reading { value: -12, bytes: Vec::new(), note: None }];
+    (&ROWS, true)
+}
 impl Repo {
     pub fn scale(&self, value: i32) -> gauges::Scale { gauges::Scale::new(value) }
     pub fn take_mark(&mut self, mode: u8) -> std::io::Result<Option<gauges::Mark>> {
         match mode { 0 => Ok(None), 1 => Ok(Some(gauges::Mark::sample())), _ => Err(std::io::Error::other("mark unavailable")) }
     }
+    pub fn counter(&self, start: u32) -> gauges::Counter { gauges::Counter::new(start) }
+    pub fn readings(&self, empty: bool) -> gauges::Readings { gauges::Readings::new(empty) }
     pub fn no_reader(&self) -> gauges::Unread { gauges::Unread::sample() }
     pub fn local_scale(&self) -> gauges::Local { gauges::Local::sample() }
 }
@@ -1927,11 +1933,33 @@ impl Mark {
     pub fn octets(&self) -> &[u8] { &self.octets }
     pub fn label(&self) -> Option<&str> { self.label.as_deref() }
 }
+pub struct Counter(u32);
+impl Counter {
+    pub fn new(start: u32) -> Self { Self(start) }
+    pub fn step(&mut self) -> u32 { self.0 += 1; self.0 }
+    pub fn reset(&mut self) { self.0 = 0; }
+}
+pub struct Reading { pub value: i32, pub bytes: Vec<u8>, pub note: Option<String> }
+pub struct Readings(Vec<Reading>);
+impl Readings {
+    pub fn new(empty: bool) -> Self {
+        Self(if empty { vec![] } else { vec![
+            Reading { value: 4, bytes: vec![0xff, 0], note: None },
+            Reading { value: -9, bytes: vec![], note: Some("café".into()) },
+            Reading { value: 4, bytes: vec![0xff, 0], note: None },
+        ] })
+    }
+    pub fn rows(&self) -> &[Reading] { &self.0 }
+    pub fn maybe_rows(&self) -> Option<&[Reading]> { (!self.0.is_empty()).then_some(self.rows()) }
+}
 pub struct Unread(u8);
 impl Unread {
     pub fn sample() -> Self { Self(3) }
     #[deprecated] pub fn old(&self) -> u8 { self.0 }
     pub fn permanent(&'static self) -> u8 { self.0 }
+    pub fn set_permanently(&'static mut self) { self.0 = 0; }
+    pub fn mutable(&mut self) -> &mut u8 { &mut self.0 }
+    pub fn opaque_slice(&self) -> &[Scale] { &[] }
 }
 pub struct Local(std::rc::Rc<u8>);
 impl Local {
@@ -2034,7 +2062,7 @@ impl Local {
         for name in ["permanent_weight", "aliased_weight", "mutable_weight", "orphan_weight", "local_weight", "weigh_local"] {
             assert_eq!(status(&format!("demo::Repo::{name}")), Status::Unresolved, "{name}");
         }
-        for path in ["demo::Repo::scale", "demo::Repo::take_mark"] { assert_eq!(status(path), Status::Ready, "{path}"); }
+        for path in ["demo::Repo::scale", "demo::Repo::take_mark", "demo::Repo::counter", "demo::Repo::readings", "demo::reading_batch"] { assert_eq!(status(path), Status::Ready, "{path}"); }
         for path in ["demo::Repo::no_reader", "demo::Repo::local_scale"] { assert_eq!(status(path), Status::Unresolved, "{path}"); }
         for path in ["demo::read_locator", "demo::read_slots"] { assert_eq!(status(path), Status::Ready, "{path}"); }
         for path in ["demo::static_locator", "demo::aliased_locator", "demo::mixed_slots", "demo::restricted_slots"] {
@@ -2221,7 +2249,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (175, 139),
+            (178, 139),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -2230,7 +2258,7 @@ impl Local {
         assert!(!source.contains("pub fn permanent(") && !source.contains("pub fn unchecked("));
         // Generator-owned mode registers all vector helper exports used by the
         // converted surface. The target deliberately registers none by hand.
-        for element in ["u8", "u16", "u32", "ffi::String"] {
+        for element in ["u8", "u16", "u32", "ffi::String", "GaugesReading"] {
             assert!(source.contains(&format!(".register(builtins_vec!({element}))")), "missing native helper for {element}: {source}");
         }        assert!(source.contains("pub fn demo_small_numbers() -> ffi::Result<ffi::Vec<u32>, runtime::Error>"), "smallvec snapshots use vector carriers: {source}");
         assert!(source.contains("pub fn demo_nonzero_count() -> ffi::Result<u32, runtime::Error>"), "nonzero output uses the underlying primitive: {source}");

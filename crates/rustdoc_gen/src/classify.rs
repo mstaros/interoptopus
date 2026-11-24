@@ -461,8 +461,8 @@ pub struct Implementations {
     enums: BTreeMap<String, EnumDef>,
     /// Public structs whose named fields are all public, by canonical path.
     structs: BTreeMap<String, StructDef>,
-    /// Public readers of opaque dependency structs, with canonical output types from their defining document.
-    pub(crate) readers: BTreeMap<String, Vec<Function>>,
+    /// Public methods on borrowed receivers of opaque dependency structs, with canonical output types from their defining document.
+    pub(crate) dependency_methods: BTreeMap<String, Vec<Function>>,
     /// Candidate service representations and their public Rust paths.
     services: BTreeMap<String, (Mapping, String)>,
     /// Documented types that are `Send + Sync + 'static` when all their type arguments are.
@@ -524,11 +524,11 @@ impl Implementations {
                     } else if structure.generics.params.is_empty() && has_hidden_state(krate, structure) {
                         let canonical = summary.path.join("::");
                         if item.deprecation.is_none() && self.root.as_ref() != Some(&name) {
-                            let mut readers = surface::readers(krate, &renderer, &structure.impls, &canonical, public);
-                            for reader in &mut readers {
-                                reader.output = reader.output.as_ref().map(|ty| portable(ty, &renderer));
+                            let mut methods = surface::dependency_methods(krate, &renderer, &structure.impls, &canonical, public);
+                            for method in &mut methods {
+                                method.output = method.output.as_ref().map(|ty| portable(ty, &renderer));
                             }
-                            if !readers.is_empty() { self.readers.insert(canonical.clone(), readers); }
+                            if !methods.is_empty() { self.dependency_methods.insert(canonical.clone(), methods); }
                         }
                         self.services.insert(canonical, (Mapping::Owned, public.clone()));
                     }
@@ -722,12 +722,12 @@ impl Implementations {
             };
             eligible.then_some((canonical, (mapping, public)))
         }).collect();
-        self.readers.retain(|canonical, readers| {
+        self.dependency_methods.retain(|canonical, methods| {
             if canonical.split("::").next() == self.root.as_deref() { return false; }
             let Some((Mapping::Owned, public)) = self.services.get(canonical) else { return false };
-            for reader in readers {
-                reader.path = format!("{public}::{}", reader.name);
-                reader.owner_public = Some(public.clone());
+            for method in methods {
+                method.path = format!("{public}::{}", method.name);
+                method.owner_public = Some(public.clone());
             }
             true
         });
@@ -982,8 +982,8 @@ pub struct Classifier<'a> {
     types: BTreeMap<String, Mapping>,
     /// Canonical paths, chosen FFI names, and whether the constructor uses `Default`.
     inferred_services: BTreeMap<String, (Option<String>, bool)>,
-    /// Readers emitted with a retained dependency service, keyed by its FFI type name.
-    pub(crate) retained_readers: BTreeMap<String, Vec<Function>>,
+    /// Methods emitted with a retained dependency service, keyed by its FFI type name.
+    pub(crate) retained_methods: BTreeMap<String, Vec<Function>>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -1001,7 +1001,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_services: BTreeMap::new(), retained_readers: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -1638,8 +1638,18 @@ impl<'a> Classifier<'a> {
         self.infer_as(source, Mapping::Owned, Some(name), false);
     }
 
-    /// A dependency reader returns an ordinary scalar or lends bytes, text or a path that can be copied.
-    pub(crate) fn reader_output(&self, ty: &Type) -> bool {
+    /// Exclusive operations may update the stored value and return a scalar or unit.
+    /// Shared operations must return a value that can be copied while the borrow is live.
+    pub(crate) fn dependency_method_output(&self, method: &Function) -> bool {
+        if method.receiver == Receiver::Exclusive {
+            return match &method.output {
+                None => true,
+                Some(Type::Tuple(parts)) => parts.is_empty(),
+                Some(Type::Primitive(name)) => PRIMITIVES.contains(&name.as_str()),
+                _ => false,
+            };
+        }
+        let Some(ty) = &method.output else { return false };
         let ty = match ty {
             Type::ResolvedPath(p) if self.renderer.path(p) == "core::option::Option" => {
                 let Some([GenericArg::Type(inner)]) = plain_args(p) else { return false };
@@ -1651,7 +1661,7 @@ impl<'a> Classifier<'a> {
             Type::Primitive(name) => PRIMITIVES.contains(&name.as_str()),
             Type::BorrowedRef { is_mutable: false, type_, .. } => match type_.as_ref() {
                 Type::Primitive(name) => name == "str",
-                Type::Slice(elem) => is_byte(elem),
+                Type::Slice(elem) => is_byte(elem) || self.slice_record(elem),
                 Type::ResolvedPath(p) if matches!(plain_args(p), Some([])) => matches!(self.mapping(&self.renderer.path(p)), Some(Mapping::Bytes | Mapping::Path)),
                 _ => false,
             },
@@ -1925,14 +1935,24 @@ impl<'a> Classifier<'a> {
         }
     }
 
+    /// A slice can be copied element by element through an owned public record mirror.
+    pub(crate) fn slice_record(&self, element: &Type) -> bool {
+        let Type::ResolvedPath(path) = element else { return false };
+        let canonical = self.renderer.path(path);
+        matches!(plain_args(path), Some([])) && self.mapping(&canonical).is_none()
+            && self.implementations.mirror(&canonical).is_some()
+            && self.implementations.struct_def(&canonical).is_some_and(|def| {
+                !def.generic && !def.borrows && !def.fields.is_empty() && def.fields.iter().all(|(_, ty)| !self.holds_handle(ty))
+            })
+    }
+
     /// A shared borrow is fine when the target is copied across, or is the runtime handle as a
     /// result; a parameter borrowing the handle waits until the emitter passes the service.
     fn borrowed(&self, inner: &Type, function: &Function, position: Position) -> Result<(), Reason> {
         match inner {
             Type::Primitive(name) if name == "str" || PRIMITIVES.contains(&name.as_str()) => Ok(()),
             Type::Slice(element) if is_byte(element) => Ok(()),
-            // A slice parameter crosses as a slice of its items.
-            Type::Slice(element) if position == Position::Input => self.value(element, function, position),
+            Type::Slice(element) if position == Position::Input || self.slice_record(element) => self.value(element, function, position),
             Type::ResolvedPath(path) if self.renderer.path(path) == SYSTEM_TIME && !self.types.contains_key(SYSTEM_TIME) => Ok(()),
             Type::ResolvedPath(path) if self.renderer.path(path) == "core::ops::range::Range"
                 && !self.types.contains_key(&self.renderer.path(path))

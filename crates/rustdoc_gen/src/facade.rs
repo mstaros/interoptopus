@@ -464,16 +464,16 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
     dropped.sort();
     let mut paths: Vec<String> = kept.values().map(|member| member.path.clone()).collect();
     paths.sort();
-    let mut readers = Vec::new();
-    for (name, functions) in &context.classifier.retained_readers {
+    let mut methods = Vec::new();
+    for (name, functions) in &context.classifier.retained_methods {
         if !kept.values().any(|m| m.owned_type.as_ref().is_some_and(|(ty, _)| ty == name) || m.owned_inputs.contains_key(name)) { continue; }
         for f in functions {
-            if let Planned::Member(reader) = emitter.member(f).map_err(|why| (f.path.clone(), why))? {
-                readers.push(*reader);
+            if let Planned::Member(member) = emitter.member(f).map_err(|why| (f.path.clone(), why))? {
+                methods.push(*member);
             }
         }
     }
-    let members: Vec<&Member> = kept.values().chain(&readers).collect();
+    let members: Vec<&Member> = kept.values().chain(&methods).collect();
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
 }
 
@@ -697,7 +697,7 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
     infer_dependency_results(classifier, renderer, functions, &decided);
 }
 
-/// Keep an opaque value only when a callable producer and a named dependency reader are both available.
+/// Keep an opaque value only when a callable producer and a callable dependency method are both available.
 fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decided: &BTreeSet<&str>) {
     let lookup = classifier.with_service_candidates();
     let facts = lookup.implementations();
@@ -705,7 +705,7 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
     for f in functions.iter().filter(|f| !decided.contains(f.path.as_str())) {
         let Some(output) = &f.output else { continue };
         let Some((source, _)) = factory_target(&lookup.resolve_type(output), f.owner.as_deref(), f, &lookup, renderer) else { continue };
-        if facts.readers.contains_key(&source) && classifier.mapping(&source).is_none() && !classifier.has_opaque_data_conversion(&source) {
+        if facts.dependency_methods.contains_key(&source) && classifier.mapping(&source).is_none() && !classifier.has_opaque_data_conversion(&source) {
             producers.entry(source).or_default().push(f);
         }
     }
@@ -720,24 +720,24 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
         let factories: BTreeSet<_> = functions.into_iter().filter_map(|f| emitter.callable_member(f)).filter(|m|
             m.owned_type.as_ref().is_some_and(|(ty, _)| ty == &name) && !m.owned_inputs.contains_key(&name)).map(|m| pascal(&m.name)).collect();
         if factories.is_empty() { continue; }
-        let mut readers = BTreeMap::<String, Vec<&Function>>::new();
-        for f in &facts.readers[&source] {
-            if !f.output.as_ref().is_some_and(|ty| trial.reader_output(ty)) || emitter.callable_member(f).is_none() { continue; }
+        let mut methods = BTreeMap::<String, Vec<&Function>>::new();
+        for f in &facts.dependency_methods[&source] {
+            if !trial.dependency_method_output(f) || emitter.callable_member(f).is_none() { continue; }
             let member = pascal(&escaped(&f.name));
             if member != name && !factories.contains(&member) && !matches!(member.as_str(), "Dispose" | "GetType" | "GetHashCode" | "ToString" | "Finalize" | "MemberwiseClone") {
-                readers.entry(member).or_default().push(f);
+                methods.entry(member).or_default().push(f);
             }
         }
-        let readers: Vec<_> = readers.into_values().filter_map(|group| match group.as_slice() {
+        let methods: Vec<_> = methods.into_values().filter_map(|group| match group.as_slice() {
             [f] => Some((*f).clone()), _ => None,
         }).collect();
-        if !readers.is_empty() { candidates.entry(name).or_default().push((source, readers)); }
+        if !methods.is_empty() { candidates.entry(name).or_default().push((source, methods)); }
     }
     for (name, mut group) in candidates {
         if group.len() == 1 {
-            let (source, readers) = group.pop().expect("one dependency service");
+            let (source, methods) = group.pop().expect("one dependency service");
             classifier.infer_service(&source, Some(&name), false);
-            classifier.retained_readers.insert(name, readers);
+            classifier.retained_methods.insert(name, methods);
         }
     }
 }
@@ -1635,6 +1635,7 @@ impl Emitter<'_> {
                 Type::Primitive(name) if name == "str" => Ok(text_out(value)),
                 Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("*{value}"))),
                 Type::Slice(element) if is_byte(element) => Ok(bytes_out(value)),
+                Type::Slice(element) if self.context.classifier.slice_record(element) => self.payload_sequence(element, value),
                 Type::ResolvedPath(path) => self.range_output(path, value).map_or_else(
                     || self.mapped_output(&self.context.renderer.path(path), value, ty)
                         .or_else(|why| self.cloned_byte_output(type_, value).unwrap_or(Err(why))),
@@ -2042,6 +2043,7 @@ impl Emitter<'_> {
                 Type::Primitive(name) if name == "str" => Ok(text_out(binding)),
                 Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("**{binding}"))),
                 Type::Slice(element) if is_byte(element) => Ok(bytes_out(binding)),
+                Type::Slice(element) if self.context.classifier.slice_record(element) => self.payload_sequence(element, binding),
                 Type::ResolvedPath(path) => self.payload_path(path, binding, ty)
                     .or_else(|why| self.cloned_byte_output(type_, &format!("*({binding})")).unwrap_or(Err(why))),
                 _ => Err(self.rendered(ty)),
@@ -2083,7 +2085,7 @@ impl Emitter<'_> {
         }
     }
 
-    /// Copy a collection from a borrowed mirror field, never moving out of its owner.
+    /// Copy a borrowed collection while its owner is live.
     fn payload_sequence(&self, item: &Type, binding: &str) -> Result<(String, String), String> {
         let (ffi, convert) = self.payload_out(item, "item")?;
         self.requirements.borrow_mut().note_carrier(&format!("ffi::Vec<{ffi}>"));

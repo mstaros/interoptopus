@@ -44,6 +44,19 @@ fn main() {
         };
         println!("mark={value}");
     }
+    let mut counter = repo.counter(19);
+    println!("step={},{}", counter.step(), counter.step());
+    counter.reset();
+    println!("reset={}", counter.step());
+    for empty in [true, false] {
+        let readings = repo.readings(empty);
+        let rows = readings.rows().iter().map(|r|
+            format!("{}:{}:{}", r.value, csv(&r.bytes), r.note.as_deref().unwrap_or("-"))).collect::<Vec<_>>();
+        println!("rows={}", rows.join("|"));
+        println!("optional_rows={:?}", readings.maybe_rows().map(|v| v.len()));
+    }
+    let (batch, present) = demo::reading_batch();
+    println!("batch={},{}", batch[0].value, present);
     for overlay in [None, Some(""), Some("süd/leaf")] {
         let locator = demo::Locator { anchor: "café".as_ref(), overlay: overlay.map(std::path::Path::new),
             roots: ["beta", "a"].map(std::path::PathBuf::from).to_vec(), flag: overlay.is_some() };
@@ -354,6 +367,30 @@ static class Program
             }
             catch (EnumException<Error>) { Console.WriteLine("mark=error"); }
         }
+        using (var counter = GaugesCounter.RepoCounter(repo, 19))
+        {
+            Console.WriteLine($"step={counter.Step()},{counter.Step()}");
+            counter.Reset();
+            Console.WriteLine($"reset={counter.Step()}");
+        }
+        foreach (bool empty in new[] { true, false })
+        {
+            using var readings = GaugesReadings.RepoReadings(repo, empty);
+            using var rows = readings.Rows();
+            using var optionalRows = readings.MaybeRows();
+            readings.Dispose();
+            var copied = new List<string>();
+            for (int i = 0; i < rows.Count; ++i)
+            {
+                using var row = rows[i];
+                copied.Add($"{row.value_}:{Csv(row.bytes.ToArray())}:{(row.note.IsNone ? "-" : row.note.AsSome().String)}");
+            }
+            Console.WriteLine("rows=" + string.Join("|", copied));
+            Console.WriteLine("optional_rows=" + (optionalRows.IsNone ? "None" : $"Some({optionalRows.AsSome().Count})"));
+        }
+        using (var batch = Interop.demo_reading_batch().AsOk())
+        using (var row = batch.item0[0])
+            Console.WriteLine($"batch={row.value_},{(batch.item1 ? "true" : "false")}");
         foreach (string? overlay in new string?[] { null, "", "süd/leaf" })
         {
             using var beta = VecByte.From("beta"u8);
