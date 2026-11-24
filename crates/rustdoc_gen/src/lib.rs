@@ -1967,6 +1967,7 @@ impl<'v> TryFrom<&'v str> for &'v Scale {
     }
 }
 impl Scale {
+    pub fn scale_only(mut self) -> Self { self.0 = 17; self }
     pub fn new(value: i32) -> Self { Self(value) }
     pub fn raw_level(&self) -> i32 { self.0 }
     #[allow(non_snake_case)]
@@ -2000,6 +2001,7 @@ impl std::ops::Deref for Mark {
     fn deref(&self) -> &Scale { &self.scale }
 }
 impl Mark {
+    pub fn retune(mut self, step: i32) -> Mark { self.scale = Scale::new(step); self }
     pub fn sample() -> Self { Self { octets: vec![0, 0xff, 7], label: Some("café".into()), scale: Scale::new(-12) } }
     pub fn next_level(&self, step: i32) -> i32 { self.scale.raw_level().saturating_add(step) }
     pub fn octets(&self) -> &[u8] { &self.octets }
@@ -2029,7 +2031,27 @@ pub struct Calibration {
     pub levelValue: u8,
     pub repo_calibration: u8,
 }
+pub type CalibrationStep = u32;
+pub type AdjustedCalibration = Calibration;
 impl Calibration {
+    pub fn advance(mut self, step: CalibrationStep) -> Self {
+        self.number = self.number.wrapping_add(step);
+        let hidden = self.guard.get_mut().unwrap();
+        *hidden = hidden.wrapping_add(self.number);
+        self
+    }
+    pub fn rewind(mut self) -> AdjustedCalibration { self.bytes.reverse(); self }
+    pub fn number(self) -> Self { self }
+    #[allow(non_snake_case)] pub fn repoCalibration(self) -> Self { self }
+    pub fn set_dial(self) -> Self { self }
+    #[allow(non_snake_case)] pub fn setDial(self) -> Self { self }
+    pub fn conditional(self) -> Option<Self> { Some(self) }
+    pub fn constrained(self) -> Self where Self: Sized { self }
+    pub fn generic_dial<T>(self) -> Self { self }
+    pub async fn deferred_dial(self) -> Self { self }
+    /// # Safety
+    /// The calibration number must be nonzero.
+    pub unsafe fn unchecked_dial(self) -> Self { self }
     #[allow(deprecated)]
     pub fn new(mode: u8) -> Self {
         Self { guard: std::sync::Mutex::new(80 + u32::from(mode)), number: u32::from(mode),
@@ -2398,6 +2420,14 @@ impl Local {
             assert!(!source.contains(&format!("Wraps `demo::gauges::Mark::{name}`")), "ineligible delegated method {name}");
         }
         assert!(source.contains("Wraps `demo::gauges::Readings::first_owned`"));
+        for member in ["advance", "rewind"] {
+            assert!(source.contains(&format!("Wraps `demo::gauges::Calibration::{member}`")));
+        }
+        for member in ["repoCalibration", "set_dial", "setDial", "conditional", "constrained", "generic_dial", "deferred_dial", "unchecked_dial"] {
+            assert!(!source.contains(&format!("Wraps `demo::gauges::Calibration::{member}`")));
+        }
+        assert!(source.contains("Wraps `demo::gauges::Mark::retune`"));
+        assert!(!source.contains("Wraps `demo::MarkSnapshot::retune`") && !source.contains("Wraps `demo::gauges::Mark::scale_only`"));
         for name in ["opaque_error", "incomplete", "repo_readings"] {
             assert!(!source.contains(&format!("Wraps `demo::gauges::Readings::{name}`")));
         }

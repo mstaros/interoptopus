@@ -64,6 +64,11 @@ fn main() {
         };
         println!("calibration={result}");
     }
+    let mut calibrated = repo.calibration(2).unwrap().unwrap().rewind();
+    for step in [5, u32::MAX, 11] {
+        calibrated = calibrated.advance(step);
+        println!("advanced={}:{}:{}", calibrated.number, repo.verify_calibration(&calibrated), csv(&calibrated.bytes));
+    }
     let mut counter = repo.counter(19);
     println!("step={},{}", counter.step(), counter.step());
     counter.reset();
@@ -461,6 +466,16 @@ static class Program
                 Console.WriteLine($"calibration={number}|{(caption.IsNone ? "-" : caption.AsSome().String)}|{Csv(bytes.ToArray())}|{guard}|{string.Join("/", values)}|{(selected.IsNone ? "-" : Reading(selected.AsSome()))}|{string.Join("/", entries)}");
             }
             catch (EnumException<Error>) { Console.WriteLine("calibration=error"); }
+        }
+        using (var calibrated = GaugesCalibration.RepoCalibration(repo, 2)!)
+        {
+            calibrated.Rewind();
+            foreach (uint step in new uint[] { 5, uint.MaxValue, 11 })
+            {
+                calibrated.Advance(step);
+                using var bytes = calibrated.Bytes();
+                Console.WriteLine($"advanced={calibrated.Number()}:{repo.VerifyCalibration(calibrated)}:{Csv(bytes.ToArray())}");
+            }
         }
         using (var counter = GaugesCounter.RepoCounter(repo, 19))
         {

@@ -74,6 +74,12 @@ impl Function {
             && self.generics.is_empty() && self.consts.is_empty()
     }
 
+    /// A directly declared move whose argument and return types can be checked after resolving aliases.
+    pub(crate) fn dependency_builder_candidate(&self) -> bool {
+        self.receiver == Receiver::Value && self.scoped_receiver && !self.deprecated && !self.header.is_unsafe && !self.header.is_async
+            && self.output.is_some()
+    }
+
     /// A ready member with this signature uses the borrowed byte-slice trait implementation.
     #[must_use]
     pub fn has_borrowed_generic_input(&self) -> bool {
@@ -156,6 +162,9 @@ pub fn dependency_methods(krate: &Crate, renderer: &Renderer, impls: &[Id], cano
         for item in imp.items.iter().filter_map(|id| krate.index.get(id)) {
             let Some(mut method) = function(item, public, renderer, None) else { continue };
             if let ItemEnum::Function(declaration) = &item.inner {
+                if method.receiver == Receiver::Value {
+                    method.scoped_receiver = declaration.generics.params.is_empty() && declaration.generics.where_predicates.is_empty();
+                }
                 method.scoped_receiver &= method.params.iter().all(|(_, ty)| {
                     !matches!(ty, Type::BorrowedRef { .. }) || local_borrow_target(declaration, ty, false).is_some()
                 });

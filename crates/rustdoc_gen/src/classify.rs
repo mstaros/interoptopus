@@ -733,17 +733,21 @@ impl Implementations {
                     self.field_records.insert(canonical.clone(), (public.to_owned(), readable));
                 }
             }
-            self.structs.insert(canonical, def);
+            self.structs.insert(canonical.clone(), def);
         } else if structure.generics.params.is_empty() && has_hidden_state(krate, structure) {
-            if item.deprecation.is_none() && dependency {
-                let mut methods = surface::dependency_methods(krate, renderer, &structure.impls, &canonical, public);
-                for method in &mut methods {
-                    for (_, ty) in &mut method.params { *ty = portable(ty, renderer); }
-                    method.output = method.output.as_ref().map(|ty| portable(ty, renderer));
-                }
-                self.dependency_inherent.insert(canonical.clone(), methods);
+            self.services.insert(canonical.clone(), (Mapping::Owned, public.to_owned()));
+        }
+        let record = self.field_records.contains_key(&canonical);
+        if dependency && item.deprecation.is_none() && (record || self.services.contains_key(&canonical)) {
+            let mut methods = surface::dependency_methods(krate, renderer, &structure.impls, &canonical, public);
+            if record { methods.retain(Function::dependency_builder_candidate); }
+            for method in &mut methods {
+                for (_, ty) in &mut method.params { *ty = portable(ty, renderer); }
+                method.output = method.output.as_ref().map(|ty| portable(ty, renderer));
             }
-            self.services.insert(canonical, (Mapping::Owned, public.to_owned()));
+            if !record || !methods.is_empty() {
+                self.dependency_inherent.insert(canonical, methods);
+            }
         }
     }
 
@@ -774,7 +778,9 @@ impl Implementations {
         }).collect();
         self.dependency_inherent.retain(|canonical, methods| {
             if canonical.split("::").next() == self.root.as_deref() { return false; }
-            let Some((Mapping::Owned, public)) = self.services.get(canonical) else { return false };
+            let public = self.services.get(canonical).and_then(|(mapping, public)| (mapping == &Mapping::Owned).then_some(public))
+                .or_else(|| self.field_records.get(canonical).map(|(public, _)| public));
+            let Some(public) = public else { return false };
             for method in methods {
                 method.path = format!("{public}::{}", method.name);
                 method.owner_public = Some(public.clone());
@@ -795,12 +801,12 @@ impl Implementations {
 
     /// Follow a single unconditional, concrete Deref edge and keep the target borrow inside the call.
     pub(crate) fn dependency_methods(&self, source: &str) -> Vec<Function> {
+        let Some((Mapping::Owned, public)) = self.services.get(source) else { return Vec::new() };
         let Some(direct) = self.dependency_inherent.get(source) else { return Vec::new() };
         let mut methods: Vec<_> = direct.iter().filter(|f| f.dependency_method()).cloned().collect();
         let mut targets = self.deref_sources.iter().filter_map(|(target, sources)| sources.contains(source).then_some(target));
         let Some(readers) = targets.next().and_then(|target| self.dependency_inherent.get(target)) else { return methods };
         if targets.next().is_some() { return methods; }
-        let public = &self.services[source].1;
         let reserved: BTreeSet<_> = direct.iter().map(|f| pascal(&f.name)).collect();
         for reader in readers.iter().filter(|f| f.receiver == Receiver::Shared && f.dependency_method() && !reserved.contains(&pascal(&f.name))) {
             methods.push(Function {
@@ -1162,6 +1168,10 @@ impl<'a> Classifier<'a> {
     #[must_use]
     pub const fn implementations(&self) -> &'a Implementations {
         self.implementations
+    }
+
+    pub(crate) fn excludes(&self, path: &str) -> bool {
+        self.exclude_paths.iter().any(|prefix| is_under(path, prefix))
     }
 
     /// The verdict for one function.
@@ -1747,7 +1757,7 @@ impl<'a> Classifier<'a> {
         }
         self.implementations.dependency_methods(&target.path).into_iter().filter_map(|mut reader| {
             if reader.receiver != Receiver::Shared || reserved.contains(&pascal(&reader.name))
-                || self.exclude_paths.iter().any(|prefix| is_under(&reader.path, prefix)) { return None; }
+                || self.excludes(&reader.path) { return None; }
             reader.deref_owner = reader.deref_owner.or(reader.owner_public);
             reader.owner = Some(source.to_owned());
             reader.owner_public = Some(public.to_owned());

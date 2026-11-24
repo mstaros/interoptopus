@@ -94,6 +94,8 @@
 //! Only a present value becomes an owned handle. Absence crosses as `ffi::Option::None`.
 //! An immutable borrow of a concrete owned service or runtime handle can cross as an owned
 //! clone when rustdoc records an unconditional standard `Clone` implementation on the value.
+//! An owned dependency value can forward inherent builders that take it by value and return
+//! the same type. Their primitive arguments pass directly, and the returned value replaces the original.
 //! A concrete owned builder with no usable inherent factory can start from its standard
 //! `Default` implementation. A factory-produced value can also become an owned service
 //! when a method on a separate runtime handle takes it as its sole mutable argument.
@@ -483,7 +485,8 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
             methods.push(emitter.field_member(source, field, ty, &mut field_tuple_names).map_err(|why| (format!("{source}::{field}"), why))?);
         }
     }
-    let members: Vec<&Member> = kept.values().chain(&methods).collect();
+    let builders = emitter.dependency_builders(kept.values().chain(&methods));
+    let members: Vec<&Member> = kept.values().chain(&methods).chain(&builders).collect();
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
 }
 
@@ -951,6 +954,40 @@ impl<'a> Emitter<'a> {
 }
 
 impl Emitter<'_> {
+    /// Add builders only to native values already owned by the selected surface.
+    fn dependency_builders<'m>(&self, members: impl Iterator<Item = &'m Member>) -> Vec<Member> {
+        let mut reserved = BTreeMap::<(&str, &str), BTreeSet<String>>::new();
+        for member in members {
+            if let Some((owner, native)) = &member.owned_type {
+                reserved.entry((owner, native)).or_default().insert(pascal(&member.name));
+            }
+        }
+        let classifier = self.context.classifier;
+        let mut builders = Vec::new();
+        for (source, methods) in &classifier.implementations().dependency_inherent {
+            if self.mapping(source) != Some(Mapping::Owned) { continue; }
+            let Ok(owner) = self.owned_name(source) else { continue };
+            let native = self.owned_rust_type(source);
+            let Some(names) = reserved.get(&(owner.as_str(), native.as_str())) else { continue };
+            let mut candidates = BTreeMap::<String, Vec<Member>>::new();
+            for method in methods.iter().filter(|m| m.dependency_builder_candidate()) {
+                let Some((target, result)) = method.output.as_ref().and_then(|ty|
+                    owned_target(&classifier.resolve_type(ty), Some(source), self.context.renderer)) else { continue };
+                if target != *source || result.fallible || result.optional
+                    || !method.params.iter().all(|(_, ty)| matches!(classifier.resolve_type(ty), Type::Primitive(_))) { continue; }
+                let name = pascal(&escaped(&method.name));
+                if !classifier.excludes(&format!("{source}::{}", method.name)) && available_service_member(&name, &owner, names)
+                    && !(name == "Default" && classifier.uses_default_constructor(&owner))
+                    && let Some(member) = self.callable_member(method)
+                {
+                    candidates.entry(name).or_default().push(*member);
+                }
+            }
+            builders.extend(candidates.into_values().filter(|group| group.len() == 1).flatten());
+        }
+        builders
+    }
+
     fn mapping(&self, canonical: &str) -> Option<Mapping> {
         self.context.classifier.mapping(canonical)
     }
