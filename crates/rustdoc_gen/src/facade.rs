@@ -473,6 +473,13 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
             }
         }
     }
+    for (source, fields) in &context.classifier.retained_fields {
+        let name = emitter.owned_name(source).map_err(|why| (source.clone(), why))?;
+        if !kept.values().any(|m| m.owned_type.as_ref().is_some_and(|(ty, _)| ty == &name)) { continue; }
+        for (field, ty) in fields {
+            methods.push(emitter.field_member(source, field, ty).map_err(|why| (format!("{source}::{field}"), why))?);
+        }
+    }
     let members: Vec<&Member> = kept.values().chain(&methods).collect();
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
 }
@@ -695,6 +702,7 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
     }
     infer_retained_results(classifier, renderer, functions, &decided);
     infer_dependency_results(classifier, renderer, functions, &decided);
+    infer_field_results(classifier, renderer, functions, &decided);
 }
 
 /// Keep an opaque value only when a callable producer and a callable dependency method are both available.
@@ -717,14 +725,13 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
         trial.infer_service(&source, Some(&name), false);
         let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
         let emitter = Emitter::new(&context);
-        let factories: BTreeSet<_> = functions.into_iter().filter_map(|f| emitter.callable_member(f)).filter(|m|
-            m.owned_type.as_ref().is_some_and(|(ty, _)| ty == &name) && !m.owned_inputs.contains_key(&name)).map(|m| pascal(&m.name)).collect();
+        let factories = emitter.factory_names(&functions, &name);
         if factories.is_empty() { continue; }
         let mut methods = BTreeMap::<String, Vec<&Function>>::new();
         for f in &facts.dependency_methods[&source] {
             if !trial.dependency_method_output(f) || emitter.callable_member(f).is_none() { continue; }
             let member = pascal(&escaped(&f.name));
-            if member != name && !factories.contains(&member) && !matches!(member.as_str(), "Dispose" | "GetType" | "GetHashCode" | "ToString" | "Finalize" | "MemberwiseClone") {
+            if available_service_member(&member, &name, &factories) {
                 methods.entry(member).or_default().push(f);
             }
         }
@@ -739,6 +746,46 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
             classifier.infer_service(&source, Some(&name), false);
             classifier.retained_methods.insert(name, methods);
         }
+    }
+}
+
+fn available_service_member(member: &str, service: &str, factories: &BTreeSet<String>) -> bool {
+    member != service && !factories.contains(member) && !matches!(member, "Dispose" | "GetType" | "GetHashCode" | "ToString" | "Finalize" | "MemberwiseClone")
+}
+
+/// Reading a field keeps the original native value available, including its unrepresentable state.
+fn infer_field_results(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decided: &BTreeSet<&str>) {
+    let mut producers = BTreeMap::<String, Vec<&Function>>::new();
+    for f in functions.iter().filter(|f| !decided.contains(f.path.as_str())) {
+        let Some(output) = &f.output else { continue };
+        if let Some((source, _)) = owned_target(&classifier.resolve_type(output), f.owner.as_deref(), renderer) {
+            producers.entry(source).or_default().push(f);
+        }
+    }
+    let mut retained = Vec::new();
+    for (source, producers) in producers {
+        let Some((name, fields)) = classifier.record_field_service(&source, producers[0]) else { continue };
+        if name == service_name(classifier) || classifier.is_inferred_service(name) { continue; }
+        let name = name.to_owned();
+        let mut trial = classifier.clone();
+        trial.retain_result(&source, &name);
+        let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
+        let emitter = Emitter::new(&context);
+        let factories = emitter.factory_names(&producers, &name);
+        if factories.is_empty() { continue; }
+        let mut members = BTreeMap::<String, Vec<(String, Type)>>::new();
+        for (field, ty) in fields {
+            let member = pascal(&mirror_field(&field));
+            if available_service_member(&member, &name, &factories) && emitter.field_member(&source, &field, &ty).is_ok() {
+                members.entry(member).or_default().push((field, ty));
+            }
+        }
+        let fields: Vec<_> = members.into_values().filter(|group| group.len() == 1).flatten().collect();
+        if !fields.is_empty() { retained.push((source, name, fields)); }
+    }
+    for (source, name, fields) in retained {
+        classifier.retain_result(&source, &name);
+        classifier.retained_fields.insert(source, fields);
     }
 }
 
@@ -1163,6 +1210,22 @@ impl Emitter<'_> {
             tuples,
         })))
     }
+    fn field_member(&self, record: &str, field: &str, ty: &Type) -> Result<Member, String> {
+        self.reset();
+        let owner = self.owned_name(record)?;
+        let native = self.owned_rust_type(record);
+        let name = mirror_field(field);
+        let path = format!("{native}::{field}");
+        let setup = format!("let field = &self.inner.as_ref().expect(\"owned Rust object already consumed\").{};", raw(field));
+        let (returns, value) = self.payload_out(ty, "field")?;
+        let requirements = self.requirements.take();
+        let source = wrapper(Place::Owned, &path, &name, &["&self".to_owned()], &returns, &[], &[setup], &value, &requirements);
+        Ok(Member {
+            place: Place::Owned, owned_type: Some((owner, native)), owned_inputs: BTreeMap::new(), requires_handle: false,
+            name, rank: 0, path, source, mirrors: self.used.take(), requirements, tuples: self.tuples.take(),
+        })
+    }
+
     fn member(&self, declared: &Function) -> Result<Planned, String> {
         let mut plan = self.plan_member(declared)?;
         if let Planned::Member(member) = &plan && member.name == "clone_shared"
@@ -1235,6 +1298,13 @@ impl Emitter<'_> {
             member.rank = member.rank.max(conversion_rank);
         }
         Ok(plan)
+    }
+
+    /// Names reserved by callable factories that produce this service without taking it as input.
+    fn factory_names(&self, functions: &[&Function], name: &str) -> BTreeSet<String> {
+        functions.iter().filter_map(|f| self.callable_member(f)).filter(|m|
+            m.owned_type.as_ref().is_some_and(|(ty, _)| ty == name) && !m.owned_inputs.contains_key(name)
+        ).map(|m| pascal(&m.name)).collect()
     }
 
     /// A method that both classification and lowering can expose with the current type mappings.

@@ -44,6 +44,13 @@ fn main() {
         };
         println!("mark={value}");
     }
+    for mode in 0..4 {
+        let result = match repo.calibration(mode) {
+            Ok(Some(data)) => format!("{}|{}|{}|{}", data.number, data.caption.as_deref().unwrap_or("-"), csv(&data.bytes), repo.verify_calibration(&data)),
+            Ok(None) => "none".to_owned(), Err(_) => "error".to_owned(),
+        };
+        println!("calibration={result}");
+    }
     let mut counter = repo.counter(19);
     println!("step={},{}", counter.step(), counter.step());
     counter.reset();
@@ -366,6 +373,20 @@ static class Program
                 }
             }
             catch (EnumException<Error>) { Console.WriteLine("mark=error"); }
+        }
+        for (byte mode = 0; mode < 4; mode++)
+        {
+            try
+            {
+                using var data = GaugesCalibration.RepoCalibration(repo, mode);
+                if (data is null) { Console.WriteLine("calibration=none"); continue; }
+                using var bytes = data.Bytes();
+                using var caption = data.Caption();
+                uint number = data.Number(), guard = repo.VerifyCalibration(data);
+                data.Dispose();
+                Console.WriteLine($"calibration={number}|{(caption.IsNone ? "-" : caption.AsSome().String)}|{Csv(bytes.ToArray())}|{guard}");
+            }
+            catch (EnumException<Error>) { Console.WriteLine("calibration=error"); }
         }
         using (var counter = GaugesCounter.RepoCounter(repo, 19))
         {

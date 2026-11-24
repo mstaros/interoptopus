@@ -1777,6 +1777,13 @@ impl Repo {
     }
     pub fn counter(&self, start: u32) -> gauges::Counter { gauges::Counter::new(start) }
     pub fn readings(&self, empty: bool) -> gauges::Readings { gauges::Readings::new(empty) }
+    pub fn calibration(&self, mode: u8) -> std::io::Result<Option<gauges::Calibration>> {
+        match mode { 0 => Ok(None), 1 | 2 => Ok(Some(gauges::Calibration::new(mode))), _ => Err(std::io::Error::other("bad calibration")) }
+    }
+    pub fn verify_calibration(&self, data: &gauges::Calibration) -> u32 { *data.guard.lock().unwrap() }
+    pub fn packed_probe(&self) -> gauges::PackedProbe { gauges::PackedProbe { number: 4, callback: |n| n } }
+    pub fn local_probe(&self) -> gauges::LocalProbe { gauges::LocalProbe { number: 4, local: std::rc::Rc::new(1) } }
+    pub fn complete_reading(&self) -> gauges::Reading { gauges::Reading { value: -3, bytes: vec![], note: None } }
     pub fn no_reader(&self) -> gauges::Unread { gauges::Unread::sample() }
     pub fn local_scale(&self) -> gauges::Local { gauges::Local::sample() }
 }
@@ -1933,6 +1940,31 @@ impl Mark {
     pub fn octets(&self) -> &[u8] { &self.octets }
     pub fn label(&self) -> Option<&str> { self.label.as_deref() }
 }
+#[allow(non_snake_case)]
+pub struct Calibration {
+    pub guard: std::sync::Mutex<u32>,
+    pub number: u32,
+    pub caption: Option<String>,
+    pub bytes: Vec<u8>,
+    pub r#match: u16,
+    pub suppressed: u8,
+    #[deprecated] pub obsolete: u8,
+    pub dispose: u8,
+    pub level_value: u8,
+    pub levelValue: u8,
+    pub repo_calibration: u8,
+}
+impl Calibration {
+    #[allow(deprecated)]
+    pub fn new(mode: u8) -> Self {
+        Self { guard: std::sync::Mutex::new(80 + u32::from(mode)), number: u32::from(mode),
+            caption: (mode == 2).then(|| "café".to_owned()), bytes: vec![mode, 0xff, 0],
+            r#match: 20, suppressed: 8, obsolete: 3, dispose: 4, level_value: 5, levelValue: 6, repo_calibration: 7 }
+    }
+}
+#[repr(C, packed)]
+pub struct PackedProbe { pub number: u32, pub callback: fn(u8) -> u8 }
+pub struct LocalProbe { pub number: u32, pub local: std::rc::Rc<u8> }
 pub struct Counter(u32);
 impl Counter {
     pub fn new(start: u32) -> Self { Self(start) }
@@ -1997,7 +2029,7 @@ impl Local {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags", "demo::gauges::Calibration::suppressed"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let deps: Vec<_> = extracted.crates.iter().skip(1).map(|c| c.json.clone()).collect();
@@ -2062,8 +2094,8 @@ impl Local {
         for name in ["permanent_weight", "aliased_weight", "mutable_weight", "orphan_weight", "local_weight", "weigh_local"] {
             assert_eq!(status(&format!("demo::Repo::{name}")), Status::Unresolved, "{name}");
         }
-        for path in ["demo::Repo::scale", "demo::Repo::take_mark", "demo::Repo::counter", "demo::Repo::readings", "demo::reading_batch"] { assert_eq!(status(path), Status::Ready, "{path}"); }
-        for path in ["demo::Repo::no_reader", "demo::Repo::local_scale"] { assert_eq!(status(path), Status::Unresolved, "{path}"); }
+        for path in ["demo::Repo::scale", "demo::Repo::take_mark", "demo::Repo::counter", "demo::Repo::readings", "demo::reading_batch", "demo::Repo::calibration", "demo::Repo::verify_calibration", "demo::Repo::complete_reading"] { assert_eq!(status(path), Status::Ready, "{path}"); }
+        for path in ["demo::Repo::no_reader", "demo::Repo::local_scale", "demo::Repo::packed_probe", "demo::Repo::local_probe"] { assert_eq!(status(path), Status::Unresolved, "{path}"); }
         for path in ["demo::read_locator", "demo::read_slots"] { assert_eq!(status(path), Status::Ready, "{path}"); }
         for path in ["demo::static_locator", "demo::aliased_locator", "demo::mixed_slots", "demo::restricted_slots"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
@@ -2249,13 +2281,18 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (178, 139),
+            (181, 141),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
         assert!(source.contains("runtime::Repo::from(std::clone::Clone::clone(item_key.source_repo()))"),
             "the handle stores the result of the rebuilt receiver's method");
         assert!(!source.contains("pub fn permanent(") && !source.contains("pub fn unchecked("));
+        for field in ["obsolete", "dispose", "suppressed", "level_value", "levelValue", "repo_calibration"] {
+            assert!(!source.contains(&format!("Wraps `demo::gauges::Calibration::{field}`")), "unavailable field {field}");
+        }
+        assert!(source.contains("pub fn match_(&self)") && source.contains(".r#match;"));
+        assert!(source.contains("pub struct GaugesReading {") && !source.contains("service!(GaugesReading)"));
         // Generator-owned mode registers all vector helper exports used by the
         // converted surface. The target deliberately registers none by hand.
         for element in ["u8", "u16", "u32", "ffi::String", "GaugesReading"] {

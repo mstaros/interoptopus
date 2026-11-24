@@ -463,6 +463,8 @@ pub struct Implementations {
     structs: BTreeMap<String, StructDef>,
     /// Public methods on borrowed receivers of opaque dependency structs, with canonical output types from their defining document.
     pub(crate) dependency_methods: BTreeMap<String, Vec<Function>>,
+    /// Concrete dependency records with fields that can be borrowed, and their public paths.
+    field_records: BTreeMap<String, (String, BTreeSet<String>)>,
     /// Candidate service representations and their public Rust paths.
     services: BTreeMap<String, (Mapping, String)>,
     /// Documented types that are `Send + Sync + 'static` when all their type arguments are.
@@ -519,19 +521,7 @@ impl Implementations {
                     self.enums.insert(summary.path.join("::"), enum_def(krate, &renderer, item, enumeration, public));
                 }
                 (ItemEnum::Struct(structure), Some((summary, public))) => {
-                    if let Some(def) = struct_def(krate, &renderer, item, structure, public) {
-                        self.structs.insert(summary.path.join("::"), def);
-                    } else if structure.generics.params.is_empty() && has_hidden_state(krate, structure) {
-                        let canonical = summary.path.join("::");
-                        if item.deprecation.is_none() && self.root.as_ref() != Some(&name) {
-                            let mut methods = surface::dependency_methods(krate, &renderer, &structure.impls, &canonical, public);
-                            for method in &mut methods {
-                                method.output = method.output.as_ref().map(|ty| portable(ty, &renderer));
-                            }
-                            if !methods.is_empty() { self.dependency_methods.insert(canonical.clone(), methods); }
-                        }
-                        self.services.insert(canonical, (Mapping::Owned, public.clone()));
-                    }
+                    self.add_struct(krate, &renderer, item, structure, summary.path.join("::"), public);
                 }
                 (ItemEnum::TypeAlias(alias), Some((summary, public))) => {
                     if alias.generics.params.is_empty() {
@@ -701,6 +691,30 @@ impl Implementations {
         self.concrete_types.contains(path)
     }
 
+    fn add_struct(&mut self, krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struct, canonical: String, public: &str) {
+        let dependency = canonical.split("::").next() != self.root.as_deref();
+        if let Some(def) = struct_def(krate, renderer, item, structure, public) {
+            if dependency && item.deprecation.is_none() && structure.generics.params.is_empty()
+                && !item.attrs.iter().any(|attr| matches!(attr, Attribute::Repr(repr) if repr.packed.is_some()))
+                && let StructKind::Plain { fields, .. } = &structure.kind
+            {
+                let readable = fields.iter().filter_map(|id| krate.index.get(id))
+                    .filter(|field| field.deprecation.is_none()).filter_map(|field| field.name.clone()).collect();
+                self.field_records.insert(canonical.clone(), (public.to_owned(), readable));
+            }
+            self.structs.insert(canonical, def);
+        } else if structure.generics.params.is_empty() && has_hidden_state(krate, structure) {
+            if item.deprecation.is_none() && dependency {
+                let mut methods = surface::dependency_methods(krate, renderer, &structure.impls, &canonical, public);
+                for method in &mut methods {
+                    method.output = method.output.as_ref().map(|ty| portable(ty, renderer));
+                }
+                if !methods.is_empty() { self.dependency_methods.insert(canonical.clone(), methods); }
+            }
+            self.services.insert(canonical, (Mapping::Owned, public.to_owned()));
+        }
+    }
+
     /// Adds the root crate: what `add` collects, plus its name, through which other crates' types
     /// are named.
     pub fn add_root(&mut self, krate: &Crate) {
@@ -721,6 +735,10 @@ impl Implementations {
                 _ => false,
             };
             eligible.then_some((canonical, (mapping, public)))
+        }).collect();
+        self.field_records = std::mem::take(&mut self.field_records).into_iter().filter_map(|(canonical, (public, fields))| {
+            if canonical.split("::").next() == self.root.as_deref() || self.shareable_types.get(&canonical) != Some(&0) || fields.is_empty() { return None; }
+            Some((canonical, (self.path_from_root(&public)?, fields)))
         }).collect();
         self.dependency_methods.retain(|canonical, methods| {
             if canonical.split("::").next() == self.root.as_deref() { return false; }
@@ -984,6 +1002,8 @@ pub struct Classifier<'a> {
     inferred_services: BTreeMap<String, (Option<String>, bool)>,
     /// Methods emitted with a retained dependency service, keyed by its FFI type name.
     pub(crate) retained_methods: BTreeMap<String, Vec<Function>>,
+    /// Public fields read from a retained native record, indexed by canonical record path.
+    pub(crate) retained_fields: BTreeMap<String, Vec<(String, Type)>>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -1001,7 +1021,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -1010,6 +1030,7 @@ impl<'a> Classifier<'a> {
         let mut classifier = self.clone();
         classifier.types.insert(canonical.to_owned(), mapping);
         classifier.inferred_services.remove(canonical);
+        classifier.retained_fields.remove(canonical);
         classifier
     }
 
@@ -1071,6 +1092,7 @@ impl<'a> Classifier<'a> {
     pub(crate) fn inferred_service_path(&self, canonical: &str) -> Option<&str> {
         self.inferred_services.get(canonical)?;
         self.implementations.services.get(canonical).map(|(_, path)| path.as_str())
+            .or_else(|| self.implementations.field_records.get(canonical).map(|(public, _)| public.as_str()))
             .or_else(|| self.implementations.enum_def(canonical).map(|def| def.public.as_str()))
             .or_else(|| self.implementations.struct_def(canonical).map(|def| def.public.as_str()))
     }
@@ -1628,10 +1650,48 @@ impl<'a> Classifier<'a> {
             }
             _ => return None,
         }
-        let name = facts.mirror(source)?;
+        self.available_record_name(source)
+    }
+
+    fn available_record_name(&self, source: &str) -> Option<&str> {
+        let name = self.implementations.mirror(source)?;
         let claimed = self.types.iter().any(|(path, mapping)| matches!(mapping, Mapping::Owned | Mapping::Shared | Mapping::Handle)
             && self.service_name(path).as_deref() == Some(name));
         (!claimed).then_some(name)
+    }
+
+    /// Fall back to field access only when the complete record has no working data representation.
+    pub(crate) fn record_field_service(&self, source: &str, producer: &Function) -> Option<(&str, Vec<(String, Type)>)> {
+        let (public, exposed) = self.implementations.field_records.get(source)?;
+        if self.types.contains_key(source) || self.has_opaque_data_conversion(source) { return None; }
+        let def = self.implementations.struct_def(source)?;
+        if [Position::Input, Position::Output].into_iter().any(|position| self.recorded(source, def, producer, position).is_ok()) {
+            return None;
+        }
+        let name = self.available_record_name(source)?;
+        let fields: Vec<_> = def.fields.iter().filter(|(field, ty)| {
+            exposed.contains(field) && self.copyable_field(ty)
+                && !self.exclude_paths.iter().any(|prefix| is_under(&format!("{public}::{field}"), prefix))
+        }).cloned().collect();
+        (!fields.is_empty()).then_some((name, fields))
+    }
+
+    /// Standalone field values already supported by the borrowed record-field converters.
+    fn copyable_field(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Primitive(name) => PRIMITIVES.contains(&name.as_str()),
+            Type::ResolvedPath(path) => {
+                let canonical = self.renderer.path(path);
+                match (canonical.as_str(), plain_args(path)) {
+                    ("core::option::Option", Some([GenericArg::Type(inner)])) if self.mapping(&canonical).is_none() => self.copyable_field(inner),
+                    ("alloc::vec::Vec", Some([GenericArg::Type(inner)])) if self.mapping(&canonical).is_none() => is_byte(inner),
+                    ("std::ffi::os_str::OsString", Some([])) if self.mapping(&canonical).is_none() => true,
+                    (_, Some([])) => matches!(self.mapping(&canonical), Some(Mapping::Bytes | Mapping::Path | Mapping::String)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn retain_result(&mut self, source: &str, name: &str) {
