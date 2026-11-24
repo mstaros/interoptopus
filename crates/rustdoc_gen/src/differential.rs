@@ -314,6 +314,18 @@ fn main() {
     let level = copy.raw_level();
     drop(copy);
     println!("shared_readers={level}:{}", csv(&bytes));
+    for (input, last, limit) in [(vec![], false, 3), (vec![255, 0], false, 0), (vec![255, 0], false, 9), (vec![7, 8], true, 1)] {
+        use demo::gauges::{Sample, SampleEnd};
+        let reader = demo::mark_snapshot();
+        let value = reader.sample_at(&input, if last { SampleEnd::Last } else { SampleEnd::First }, limit);
+        let next = reader.next_level(-3);
+        drop(reader);
+        let sample = match value {
+            None => "-".into(), Some(Sample::Empty) => "empty".into(),
+            Some(Sample::Bytes(v)) => csv(&v), Some(Sample::Cropped { length }) => format!("crop={length}"),
+        };
+        println!("sample={next}:{sample}");
+    }
     for (text, mut bytes) in [("", vec![255]), ("é", vec![255, 0, 128]), ("absent", vec![7])] {
         let reader = demo::mark_snapshot();
         let span = reader.label_span(text);
@@ -878,6 +890,24 @@ static class Program
         var markLevel = markCopy.RawLevel();
         markCopy.Dispose();
         Console.WriteLine($"shared_readers={markLevel}:{Csv(markBytes.ToArray())}");
+        foreach (var (input, last, limit) in new[] { (Array.Empty<byte>(), false, 3), (new byte[] {255, 0}, false, 0),
+            (new byte[] {255, 0}, false, 9), (new byte[] {7, 8}, true, 1) })
+        {
+            using var reader = MarkSnapshot.DemoMarkSnapshot();
+            using var arg = input.Slice();
+            using var result = reader.SampleAt(arg, last ? GaugesSampleEnd.Last : GaugesSampleEnd.First, (nuint)limit);
+            var next = reader.NextLevel(-3);
+            reader.Dispose();
+            arg.Dispose();
+            Array.Fill(input, (byte)42);
+            var sample = "-";
+            if (result.IsSome)
+            {
+                var value = result.AsSome();
+                sample = value.IsEmpty ? "empty" : value.IsBytes ? Csv(value.AsBytes().ToArray()) : $"crop={value.AsCropped()}";
+            }
+            Console.WriteLine($"sample={next}:{sample}");
+        }
         foreach (var (text, input) in new[] { ("", new byte[] {255}), ("é", new byte[] {255,0,128}), ("absent", new byte[] {7}) })
         {
             using var reader = MarkSnapshot.DemoMarkSnapshot();

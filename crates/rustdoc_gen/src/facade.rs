@@ -745,15 +745,23 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
             trial.shared_dependency_readers(&source)
         } else { facts.dependency_methods(&source) };
         for f in readers {
-            if !trial.dependency_method_supported(&f) || emitter.callable_member(&f).is_none() { continue; }
+            if !trial.dependency_method_supported(&f, true) || emitter.callable_member(&f).is_none() { continue; }
             let member = pascal(&escaped(&f.name));
             if available_service_member(&member, &name, &factories) {
                 methods.entry(member).or_default().push(f);
             }
         }
         let methods: Vec<_> = methods.into_values().filter_map(|mut group| {
-            // An existing zero-argument reader keeps its managed name when a query normalizes to it.
-            if group.len() > 1 { group.retain(|f| f.params.is_empty()); }
+            // Preserve established names for no-argument readers, then for single borrowed queries.
+            if group.len() > 1 {
+                let priority = |f: &Function| match f.params.as_slice() {
+                    [] if trial.dependency_method_supported(f, false) => 0,
+                    [(_, Type::BorrowedRef { .. })] if trial.dependency_method_supported(f, false) => 1,
+                    _ => 2,
+                };
+                let best = group.iter().map(priority).min()?;
+                group.retain(|f| priority(f) == best);
+            }
             (group.len() == 1).then(|| group.pop().expect("one reader"))
         }).collect();
         if !methods.is_empty() { candidates.entry(name).or_default().push((source, methods)); }

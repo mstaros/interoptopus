@@ -325,6 +325,12 @@ pub struct EnumDef {
     pub generic: bool,
 }
 
+impl EnumDef {
+    fn fieldless_input(&self) -> bool {
+        !self.generic && !self.open && self.variants.iter().all(|v| v.constructible && v.fields.is_empty())
+    }
+}
+
 /// One variant of an enum.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VariantDef {
@@ -1273,9 +1279,8 @@ impl<'a> Classifier<'a> {
         match function.receiver {
             Receiver::None if record && matches!(&function.output, Some(Type::Generic(name)) if name == "Self") => {}
             Receiver::Shared if record || enumeration.is_some() => {}
-            Receiver::Value if enumeration.is_some_and(|def| {
-                !def.generic && !def.open && def.variants.iter().all(|variant| variant.constructible && variant.fields.is_empty())
-            }) && self.implementations.implements_exactly(owner, "core::marker::Copy") => {}
+            Receiver::Value if enumeration.is_some_and(EnumDef::fieldless_input)
+                && self.implementations.implements_exactly(owner, "core::marker::Copy") => {}
             _ => return None,
         }
         // The call's input types must determine every declared type parameter.
@@ -1718,7 +1723,7 @@ impl<'a> Classifier<'a> {
         }
         let name = self.available_record_name(source)?;
         let fields: Vec<_> = def.fields.iter().filter(|(field, ty)| {
-            exposed.contains(field) && self.copyable_field(ty, &mut BTreeSet::new())
+            exposed.contains(field) && self.copyable_field(ty, &mut BTreeSet::new(), false)
                 && !self.exclude_paths.iter().any(|prefix| is_under(&format!("{public}::{field}"), prefix))
         }).cloned().collect();
         (!fields.is_empty()).then_some((name, fields))
@@ -1767,25 +1772,25 @@ impl<'a> Classifier<'a> {
             if !readable.contains(field) || [Some(alias), Some(&def.public), Some(&record.path), public.as_deref()]
                 .into_iter().flatten().any(|path| self.exclude_paths.iter().any(|prefix| is_under(&format!("{path}::{field}"), prefix))) { continue; }
             let ty = substitute(ty, &bindings);
-            if self.copyable_field(&ty, &mut BTreeSet::new()) { fields.push((field.clone(), ty)); }
+            if self.copyable_field(&ty, &mut BTreeSet::new(), false) { fields.push((field.clone(), ty)); }
         }
         (!fields.is_empty()).then_some(fields)
     }
 
     /// A retained field must copy in full through a shared borrow, including every nested field.
-    fn copyable_field(&self, ty: &Type, visiting: &mut BTreeSet<String>) -> bool {
+    fn copyable_field(&self, ty: &Type, visiting: &mut BTreeSet<String>, enum_payloads: bool) -> bool {
         match ty {
             Type::Primitive(name) => PRIMITIVES.contains(&name.as_str()),
-            Type::Tuple(items) => !items.is_empty() && items.iter().all(|ty| self.copyable_field(ty, visiting)),
+            Type::Tuple(items) => !items.is_empty() && items.iter().all(|ty| self.copyable_field(ty, visiting, enum_payloads)),
             Type::ResolvedPath(path) => {
                 let canonical = self.renderer.path(path);
                 if let Some(mapping) = self.mapping(&canonical) {
                     return matches!(plain_args(path), Some([])) && matches!(mapping, Mapping::Bytes | Mapping::Path | Mapping::String | Mapping::Custom(_));
                 }
                 match (canonical.as_str(), plain_args(path)) {
-                    ("core::option::Option" | "alloc::vec::Vec", Some([GenericArg::Type(inner)])) => self.copyable_field(inner, visiting),
+                    ("core::option::Option" | "alloc::vec::Vec", Some([GenericArg::Type(inner)])) => self.copyable_field(inner, visiting, enum_payloads),
                     ("std::ffi::os_str::OsString", Some([])) => true,
-                    (_, Some([])) => self.copyable_field_mirror(&canonical, visiting),
+                    (_, Some([])) => self.copyable_field_mirror(&canonical, visiting, enum_payloads),
                     _ => false,
                 }
             }
@@ -1793,7 +1798,7 @@ impl<'a> Classifier<'a> {
         }
     }
 
-    fn copyable_field_mirror(&self, path: &str, visiting: &mut BTreeSet<String>) -> bool {
+    fn copyable_field_mirror(&self, path: &str, visiting: &mut BTreeSet<String>, enum_payloads: bool) -> bool {
         let facts = self.implementations;
         if facts.mirror(path).is_none() || !facts.is_concrete_value(path) || !visiting.insert(path.to_owned()) {
             return false;
@@ -1801,11 +1806,14 @@ impl<'a> Classifier<'a> {
         let complete = if let Some(def) = facts.struct_def(path) {
             facts.field_records.get(path).is_some_and(|(public, fields)| {
                 !def.fields.is_empty() && fields.len() == def.fields.len() && def.fields.iter().all(|(field, ty)| {
-                    !self.exclude_paths.iter().any(|prefix| is_under(&format!("{public}::{field}"), prefix)) && self.copyable_field(ty, visiting)
+                    !self.exclude_paths.iter().any(|prefix| is_under(&format!("{public}::{field}"), prefix)) && self.copyable_field(ty, visiting, enum_payloads)
                 })
             })
         } else {
-            facts.enum_def(path).is_some_and(|def| !def.open && !def.variants.is_empty() && def.variants.iter().all(|v| v.fields.is_empty()))
+            facts.enum_def(path).is_some_and(|def| !def.open && !def.variants.is_empty() && def.variants.iter().all(|variant| {
+                variant.fields.is_empty() || (enum_payloads && variant.fields != VariantFields::Hidden
+                    && variant.fields.types().into_iter().all(|ty| self.copyable_field(ty, visiting, enum_payloads)))
+            }))
         };
         visiting.remove(path);
         complete
@@ -1815,12 +1823,16 @@ impl<'a> Classifier<'a> {
         self.infer_as(source, Mapping::Owned, Some(name), false);
     }
 
-    /// Exclusive operations may update the stored value and return a scalar or unit.
-    /// A shared reader can take a text or byte query and must copy its result while both borrows are live.
-    pub(crate) fn dependency_method_supported(&self, method: &Function) -> bool {
-        if let [(_, query)] = method.params.as_slice() {
-            let Type::BorrowedRef { is_mutable: false, type_, .. } = query else { return false };
-            let supported = match type_.as_ref() {
+    fn dependency_reader_input(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Primitive(name) => PRIMITIVES.contains(&name.as_str()),
+            Type::ResolvedPath(path) if matches!(plain_args(path), Some([])) => {
+                let canonical = self.renderer.path(path);
+                let facts = self.implementations;
+                self.mapping(&canonical).is_none() && facts.is_concrete_value(&canonical) && facts.mirror(&canonical).is_some()
+                    && facts.enum_def(&canonical).is_some_and(|def| !def.variants.is_empty() && def.fieldless_input())
+            }
+            Type::BorrowedRef { is_mutable: false, type_, .. } => match type_.as_ref() {
                 Type::Primitive(name) => name == "str",
                 Type::Slice(element) => is_byte(element),
                 Type::ResolvedPath(path) if matches!(plain_args(path), Some([])) => {
@@ -1829,9 +1841,14 @@ impl<'a> Classifier<'a> {
                         && (!self.implementations.documents(&canonical) || self.implementations.borrowed_byte_views.contains(&canonical))
                 }
                 _ => false,
-            };
-            if !supported { return false; }
+            },
+            _ => false,
         }
+    }
+
+    /// A shared reader must copy its result while its receiver and borrowed arguments are live.
+    pub(crate) fn dependency_method_supported(&self, method: &Function, enum_payloads: bool) -> bool {
+        if !method.params.iter().all(|(_, ty)| self.dependency_reader_input(ty)) { return false; }
         if method.receiver == Receiver::Exclusive {
             return match &method.output {
                 None => true,
@@ -1853,7 +1870,7 @@ impl<'a> Classifier<'a> {
             }
             other => other,
         };
-        if self.copyable_field(value, &mut BTreeSet::new()) { return true; }
+        if self.copyable_field(value, &mut BTreeSet::new(), enum_payloads) { return true; }
         let ty = match value {
             Type::ResolvedPath(p) if self.renderer.path(p) == "core::option::Option" => {
                 let Some([GenericArg::Type(inner)]) = plain_args(p) else { return false };

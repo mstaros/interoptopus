@@ -1956,6 +1956,8 @@ impl Repo {
             ("demo-gauges/Cargo.toml", "[package]\nname = \"demo-gauges\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned()),
             ("demo-gauges/src/lib.rs", r#"
 pub struct Scale(i32);
+pub enum SampleEnd { First, Last }
+pub enum Sample { Empty, Bytes(Vec<u8>), Cropped { length: usize } }
 impl<'v> TryFrom<&'v str> for &'v Scale {
     type Error = std::io::Error;
     fn try_from(input: &'v str) -> Result<Self, Self::Error> {
@@ -1970,6 +1972,18 @@ impl Scale {
     #[allow(non_snake_case)]
     pub fn rawLevel(&self, query: &str) -> usize { query.len() }
     pub fn strip_marker<'q>(&self, query: &'q [u8]) -> Option<&'q [u8]> { query.strip_prefix(&[255]) }
+    #[allow(non_snake_case)]
+    pub fn stripMarker(&self) -> Sample { Sample::Empty }
+    pub fn sample_at(&self, query: &[u8], end: SampleEnd, limit: usize) -> Option<Sample> {
+        if query.is_empty() { return Some(Sample::Empty); }
+        match end {
+            SampleEnd::First if limit == 0 => None,
+            SampleEnd::First => Some(Sample::Bytes(query[..limit.min(query.len())].to_vec())),
+            SampleEnd::Last => Some(Sample::Cropped { length: query.len().saturating_sub(limit) }),
+        }
+    }
+    pub fn static_suffix(&self, _: &[u8], suffix: &'static str) -> usize { suffix.len() }
+    pub fn data_argument(&self, _: Sample) -> bool { true }
     pub fn permanent_query(&self, _: &'static [u8]) -> bool { true }
     pub fn change_query(&mut self, _: &[u8]) -> bool { true }
     pub fn writable_query(&self, _: &mut [u8]) -> bool { true }
@@ -1990,6 +2004,8 @@ impl Mark {
     pub fn next_level(&self, step: i32) -> i32 { self.scale.raw_level().saturating_add(step) }
     pub fn octets(&self) -> &[u8] { &self.octets }
     pub fn label(&self) -> Option<&str> { self.label.as_deref() }
+    #[allow(non_snake_case)]
+    pub fn labelSpan(&self, bound: usize) -> usize { bound }
     pub fn label_span(&self, text: &str) -> Option<std::ops::Range<usize>> {
         self.label.as_ref()?.find(text).map(|start| start..start + text.len())
     }
@@ -2368,15 +2384,17 @@ impl Local {
         assert!(source.contains("demo::gauges::Scale::raw_level(std::ops::Deref::deref("));
         assert!(source.contains("Wraps `demo::MarkSnapshot::octets`") && source.contains("Wraps `demo::MarkSnapshot::raw_level`"));
         for owner in ["demo::gauges::Mark", "demo::MarkSnapshot"] {
-            for name in ["strip_marker", "label_span"] { assert!(source.contains(&format!("Wraps `{owner}::{name}`"))); }
-            for name in ["rawLevel", "permanent_query", "change_query", "writable_query"] {
+            for name in ["strip_marker", "label_span", "sample_at", "next_level"] {
+                assert!(source.contains(&format!("Wraps `{owner}::{name}`")), "missing {owner}::{name}");
+            }
+            for name in ["rawLevel", "stripMarker", "labelSpan", "permanent_query", "change_query", "writable_query", "static_suffix", "data_argument"] {
                 assert!(!source.contains(&format!("Wraps `{owner}::{name}`")));
             }
         }
-        for name in ["label", "next_level", "clear", "permanent", "unchecked"] {
+        for name in ["label", "clear", "permanent", "unchecked"] {
             assert!(!source.contains(&format!("Wraps `demo::MarkSnapshot::{name}`")));
         }
-        for name in ["next_level", "clear", "permanent", "unchecked"] {
+        for name in ["clear", "permanent", "unchecked"] {
             assert!(!source.contains(&format!("Wraps `demo::gauges::Mark::{name}`")), "ineligible delegated method {name}");
         }
         assert!(source.contains("Wraps `demo::gauges::Readings::first_owned`"));
