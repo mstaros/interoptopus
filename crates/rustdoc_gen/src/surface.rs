@@ -134,6 +134,27 @@ pub fn collect(krate: &Crate, renderer: &Renderer) -> Vec<Function> {
     functions
 }
 
+/// Public, argument-free readers in the inherent impls of a concrete dependency type.
+pub fn readers(krate: &Crate, renderer: &Renderer, impls: &[Id], canonical: &str, public: &str) -> Vec<Function> {
+    let mut readers = Vec::new();
+    for item in impls.iter().filter_map(|id| krate.index.get(id)) {
+        let ItemEnum::Impl(imp) = &item.inner else { continue };
+        let Type::ResolvedPath(owner) = &imp.for_ else { continue };
+        if imp.trait_.is_some() || imp.is_synthetic || imp.blanket_impl.is_some()
+            || renderer.path(owner) != canonical || !general_receiver(krate, imp, owner) { continue; }
+        for method in imp.items.iter().filter_map(|id| krate.index.get(id)) {
+            let Some(mut reader) = function(method, public, renderer) else { continue };
+            if reader.receiver != Receiver::Shared || !reader.scoped_receiver || !reader.params.is_empty() || reader.output.is_none()
+                || reader.deprecated || reader.header.is_unsafe || reader.header.is_async || reader.has_other_bounds
+                || !reader.generics.is_empty() || !reader.consts.is_empty() { continue; }
+            reader.owner = Some(canonical.to_owned());
+            reader.owner_public = Some(public.to_owned());
+            readers.push(reader);
+        }
+    }
+    readers
+}
+
 /// A rebuild expression specifies a type path, but does not specify particular type arguments
 /// or extend lifetimes. The method must apply to any instantiation that expression returns.
 fn general_receiver(krate: &Crate, imp: &rustdoc_types::Impl, owner: &Path) -> bool {

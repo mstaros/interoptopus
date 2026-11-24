@@ -461,6 +461,8 @@ pub struct Implementations {
     enums: BTreeMap<String, EnumDef>,
     /// Public structs whose named fields are all public, by canonical path.
     structs: BTreeMap<String, StructDef>,
+    /// Public readers of opaque dependency structs, with canonical output types from their defining document.
+    pub(crate) readers: BTreeMap<String, Vec<Function>>,
     /// Candidate service representations and their public Rust paths.
     services: BTreeMap<String, (Mapping, String)>,
     /// Documented types that are `Send + Sync + 'static` when all their type arguments are.
@@ -520,7 +522,15 @@ impl Implementations {
                     if let Some(def) = struct_def(krate, &renderer, item, structure, public) {
                         self.structs.insert(summary.path.join("::"), def);
                     } else if structure.generics.params.is_empty() && has_hidden_state(krate, structure) {
-                        self.services.insert(summary.path.join("::"), (Mapping::Owned, public.clone()));
+                        let canonical = summary.path.join("::");
+                        if item.deprecation.is_none() && self.root.as_ref() != Some(&name) {
+                            let mut readers = surface::readers(krate, &renderer, &structure.impls, &canonical, public);
+                            for reader in &mut readers {
+                                reader.output = reader.output.as_ref().map(|ty| portable(ty, &renderer));
+                            }
+                            if !readers.is_empty() { self.readers.insert(canonical.clone(), readers); }
+                        }
+                        self.services.insert(canonical, (Mapping::Owned, public.clone()));
                     }
                 }
                 (ItemEnum::TypeAlias(alias), Some((summary, public))) => {
@@ -694,8 +704,8 @@ impl Implementations {
     /// Adds the root crate: what `add` collects, plus its name, through which other crates' types
     /// are named.
     pub fn add_root(&mut self, krate: &Crate) {
-        self.add(krate);
         self.root = krate.index.get(&krate.root).and_then(|root| root.name.clone());
+        self.add(krate);
     }
 
     /// Resolves the paths through the root crate and names every mirror, once all crates are
@@ -712,6 +722,15 @@ impl Implementations {
             };
             eligible.then_some((canonical, (mapping, public)))
         }).collect();
+        self.readers.retain(|canonical, readers| {
+            if canonical.split("::").next() == self.root.as_deref() { return false; }
+            let Some((Mapping::Owned, public)) = self.services.get(canonical) else { return false };
+            for reader in readers {
+                reader.path = format!("{public}::{}", reader.name);
+                reader.owner_public = Some(public.clone());
+            }
+            true
+        });
         let mut claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for canonical in self.enums.keys().chain(self.structs.keys()) {
             if let Some(name) = self.nameable(canonical).as_deref().and_then(mirror_name) {
@@ -963,6 +982,8 @@ pub struct Classifier<'a> {
     types: BTreeMap<String, Mapping>,
     /// Canonical paths, chosen FFI names, and whether the constructor uses `Default`.
     inferred_services: BTreeMap<String, (Option<String>, bool)>,
+    /// Readers emitted with a retained dependency service, keyed by its FFI type name.
+    pub(crate) retained_readers: BTreeMap<String, Vec<Function>>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -980,7 +1001,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_services: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeMap::new(), retained_readers: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -1615,6 +1636,27 @@ impl<'a> Classifier<'a> {
 
     pub(crate) fn retain_result(&mut self, source: &str, name: &str) {
         self.infer_as(source, Mapping::Owned, Some(name), false);
+    }
+
+    /// A dependency reader returns an ordinary scalar or lends bytes, text or a path that can be copied.
+    pub(crate) fn reader_output(&self, ty: &Type) -> bool {
+        let ty = match ty {
+            Type::ResolvedPath(p) if self.renderer.path(p) == "core::option::Option" => {
+                let Some([GenericArg::Type(inner)]) = plain_args(p) else { return false };
+                inner
+            }
+            other => other,
+        };
+        match ty {
+            Type::Primitive(name) => PRIMITIVES.contains(&name.as_str()),
+            Type::BorrowedRef { is_mutable: false, type_, .. } => match type_.as_ref() {
+                Type::Primitive(name) => name == "str",
+                Type::Slice(elem) => is_byte(elem),
+                Type::ResolvedPath(p) if matches!(plain_args(p), Some([])) => matches!(self.mapping(&self.renderer.path(p)), Some(Mapping::Bytes | Mapping::Path)),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// A detached result may outlive a receiver rebuilt for this one call.

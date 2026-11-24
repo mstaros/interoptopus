@@ -464,7 +464,16 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
     dropped.sort();
     let mut paths: Vec<String> = kept.values().map(|member| member.path.clone()).collect();
     paths.sort();
-    let members: Vec<&Member> = kept.values().collect();
+    let mut readers = Vec::new();
+    for (name, functions) in &context.classifier.retained_readers {
+        if !kept.values().any(|m| m.owned_type.as_ref().is_some_and(|(ty, _)| ty == name) || m.owned_inputs.contains_key(name)) { continue; }
+        for f in functions {
+            if let Planned::Member(reader) = emitter.member(f).map_err(|why| (f.path.clone(), why))? {
+                readers.push(*reader);
+            }
+        }
+    }
+    let members: Vec<&Member> = kept.values().chain(&readers).collect();
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
 }
 
@@ -643,32 +652,25 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
         let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
         let emitter = Emitter::new(&context);
         let Ok(name) = emitter.owned_name(path) else { continue };
-        let usable = |function: &Function| {
-            if trial.classify(function).class == Class::Automatic && let Ok(Planned::Member(member)) = emitter.member(function) {
-                Some(member)
-            } else {
-                None
-            }
-        };
         // Preserve existing service names. Within each group prefer a factory that can be
         // called without rebuilding its receiver.
         let factory = factories.get(path).into_iter().flatten().filter_map(|factory| {
-            let member = usable(factory)?;
+            let member = emitter.callable_member(factory)?;
             (member.owned_type.as_ref().is_some_and(|(service, _)| service == &name) && !member.owned_inputs.contains_key(&name))
                 .then(|| (member.conversion_rank(), classifier.rebuilt_factory_receiver(factory)))
         }).min();
-        let builder = methods.into_iter().flatten().filter_map(|method| usable(method).map(|member| member.conversion_rank())).min();
+        let builder = methods.into_iter().flatten().filter_map(|method| emitter.callable_member(method).map(|member| member.conversion_rank())).min();
         // First retain existing factory-backed builders and shared aliases. A mutable consumer
         // or a trait constructor is a fallback, and cannot replace a working data conversion.
         let priority = match (factory, builder) {
             (Some((rank, rebuilt)), Some(builder)) => (0, rank.max(builder), rebuilt),
             (Some((rank, rebuilt)), None) if shared => (0, rank, rebuilt),
             _ if classifier.has_opaque_data_conversion(path) => continue,
-            (Some((rank, rebuilt)), None) if consumers.into_iter().flatten().any(|f| usable(f).is_some()) => (1, rank, rebuilt),
+            (Some((rank, rebuilt)), None) if consumers.into_iter().flatten().any(|f| emitter.callable_member(f).is_some()) => (1, rank, rebuilt),
             (None, Some(rank)) if lookup.has_default(path) && name != "Default"
                 && !functions.iter().any(|f| f.owner.as_ref() == Some(path) && pascal(&f.name) == "Default") => (2, rank, false),
-            (Some((rank, rebuilt)), _) if deref.into_iter().flatten().any(|f| usable(f).is_some()) => (3, rank, rebuilt),
-            (Some((rank, rebuilt)), _) if optional.into_iter().flatten().any(|f| usable(f).is_some()) => (4, rank, rebuilt),
+            (Some((rank, rebuilt)), _) if deref.into_iter().flatten().any(|f| emitter.callable_member(f).is_some()) => (3, rank, rebuilt),
+            (Some((rank, rebuilt)), _) if optional.into_iter().flatten().any(|f| emitter.callable_member(f).is_some()) => (4, rank, rebuilt),
             _ => continue,
         };
         // Use the visible module path for a newly exposed dependency service.
@@ -692,6 +694,52 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
         }
     }
     infer_retained_results(classifier, renderer, functions, &decided);
+    infer_dependency_results(classifier, renderer, functions, &decided);
+}
+
+/// Keep an opaque value only when a callable producer and a named dependency reader are both available.
+fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decided: &BTreeSet<&str>) {
+    let lookup = classifier.with_service_candidates();
+    let facts = lookup.implementations();
+    let mut producers = BTreeMap::<String, Vec<&Function>>::new();
+    for f in functions.iter().filter(|f| !decided.contains(f.path.as_str())) {
+        let Some(output) = &f.output else { continue };
+        let Some((source, _)) = factory_target(&lookup.resolve_type(output), f.owner.as_deref(), f, &lookup, renderer) else { continue };
+        if facts.readers.contains_key(&source) && classifier.mapping(&source).is_none() && !classifier.has_opaque_data_conversion(&source) {
+            producers.entry(source).or_default().push(f);
+        }
+    }
+    let mut candidates = BTreeMap::<String, Vec<(String, Vec<Function>)>>::new();
+    for (source, functions) in producers {
+        let Some(name) = lookup.inferred_service_path(&source).and_then(crate::classify::mirror_name) else { continue };
+        if name == service_name(classifier) || classifier.claims_type_name(&name) || classifier.is_inferred_service(&name) { continue; }
+        let mut trial = classifier.clone();
+        trial.infer_service(&source, Some(&name), false);
+        let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
+        let emitter = Emitter::new(&context);
+        let factories: BTreeSet<_> = functions.into_iter().filter_map(|f| emitter.callable_member(f)).filter(|m|
+            m.owned_type.as_ref().is_some_and(|(ty, _)| ty == &name) && !m.owned_inputs.contains_key(&name)).map(|m| pascal(&m.name)).collect();
+        if factories.is_empty() { continue; }
+        let mut readers = BTreeMap::<String, Vec<&Function>>::new();
+        for f in &facts.readers[&source] {
+            if !f.output.as_ref().is_some_and(|ty| trial.reader_output(ty)) || emitter.callable_member(f).is_none() { continue; }
+            let member = pascal(&escaped(&f.name));
+            if member != name && !factories.contains(&member) && !matches!(member.as_str(), "Dispose" | "GetType" | "GetHashCode" | "ToString" | "Finalize" | "MemberwiseClone") {
+                readers.entry(member).or_default().push(f);
+            }
+        }
+        let readers: Vec<_> = readers.into_values().filter_map(|group| match group.as_slice() {
+            [f] => Some((*f).clone()), _ => None,
+        }).collect();
+        if !readers.is_empty() { candidates.entry(name).or_default().push((source, readers)); }
+    }
+    for (name, mut group) in candidates {
+        if group.len() == 1 {
+            let (source, readers) = group.pop().expect("one dependency service");
+            classifier.infer_service(&source, Some(&name), false);
+            classifier.retained_readers.insert(name, readers);
+        }
+    }
 }
 
 /// Pair a callable native producer with an operation on the retained result.
@@ -709,17 +757,14 @@ fn infer_retained_results(classifier: &mut Classifier<'_>, renderer: &Renderer, 
         trial.retain_result(source, name);
         let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
         let emitter = Emitter::new(&context);
-        let usable = |f: &Function| {
-            if trial.classify(f).class == Class::Automatic && let Ok(Planned::Member(member)) = emitter.member(f) { Some(member) } else { None }
-        };
-        if usable(consumer).is_none() { continue; }
+        if emitter.callable_member(consumer).is_none() { continue; }
         let produced = functions.iter().filter(|f| available(f) && matches!(f.receiver, Receiver::None | Receiver::Shared)).any(|f| {
             if f.receiver == Receiver::Shared && f.owner.as_deref() == Some(source) { return false; }
             let Some(output) = f.output.as_ref() else { return false };
             if owned_target(&trial.resolve_type(output), f.owner.as_deref(), renderer).is_none_or(|(path, _)| path != source) {
                 return false;
             }
-            usable(f).is_some_and(|m| m.owned_type.as_ref().is_some_and(|(ty, _)| ty == name) && !m.owned_inputs.contains_key(name))
+            emitter.callable_member(f).is_some_and(|m| m.owned_type.as_ref().is_some_and(|(ty, _)| ty == name) && !m.owned_inputs.contains_key(name))
         });
         if produced { retained.insert(source, name.to_owned()); }
     }
@@ -980,14 +1025,16 @@ impl Emitter<'_> {
         owned_inputs.insert(source_name, self.owned_rust_type(path));
         Ok(Planned::Member(Box::new(Member { place, owned_type: destination, owned_inputs, requires_handle: false, name, rank, path: function.path.clone(), source, mirrors, requirements, tuples })))
     }
-    /// A shared method on a mapped service may manufacture a separate owned object.
-    /// The source service is only borrowed while constructing the detached result.
+    /// A method on a mapped service may manufacture a detached owned object.
+    /// A mutable primary receiver uses the same persistent update as its other methods.
     #[allow(clippy::too_many_lines)]
     fn owned_factory_from_handle(
         &self, function: &Function, owner: &str, name: String, rust_type: String, result: FactoryResult,
     ) -> Result<Planned, String> {
         let source_name = fresh_parameter(function, "source_".to_owned(), &[]);
-        let mut declarations = vec![format!("{source_name}: &{}", self.service)];
+        let exclusive = function.receiver == Receiver::Exclusive;
+        let borrow = if exclusive { "&mut " } else { "&" };
+        let mut declarations = vec![format!("{source_name}: {borrow}{}", self.service)];
         let mut setup = Vec::new();
         let mut consuming = Vec::new();
         let mut arguments = Vec::new();
@@ -1002,8 +1049,10 @@ impl Emitter<'_> {
             arguments.push(argument(&param, &input.conv, &source_name, "", &mut setup));
         }
         let accessor = snake(last_segment(owner));
-        let call = format!("{source_name}.inner.{accessor}().{}({})", raw(&function.name), arguments.join(", "));
-        let (returns, output) = result.wrap(&call, "Some");
+        let receiver = if exclusive { accessor.clone() } else { format!("{source_name}.inner.{accessor}()") };
+        let call = format!("{receiver}.{}({})", raw(&function.name), arguments.join(", "));
+        let (returns, mut output) = result.wrap(&call, "Some");
+        if exclusive { output = format!("{source_name}.inner.update(|{accessor}| Ok({output}))?"); }
         self.requirements.borrow_mut().cloned_result = result.cloned;
         let method_name = escaped(&factory_name(format!("{}_{}", snake(last_segment(owner)), function.name), &name));
         let source = wrapper(Place::Owned, &function.path, &method_name, &declarations, returns, &consuming, &setup, &output, &self.requirements.borrow());
@@ -1188,6 +1237,12 @@ impl Emitter<'_> {
         Ok(plan)
     }
 
+    /// A method that both classification and lowering can expose with the current type mappings.
+    fn callable_member(&self, function: &Function) -> Option<Box<Member>> {
+        if self.context.classifier.classify(function).class == Class::Automatic
+            && let Ok(Planned::Member(member)) = self.member(function) { Some(member) } else { None }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn plan_member(&self, declared: &Function) -> Result<Planned, String> {
         let function = &self.context.classifier.transparent(declared);
@@ -1206,8 +1261,8 @@ impl Emitter<'_> {
             }
         }
         let owner = self.handle_owner(function);
-        if function.receiver == Receiver::Shared
-            && let Some(owner) = owner
+        if let Some(owner) = owner
+            && (function.receiver == Receiver::Shared || (function.receiver == Receiver::Exclusive && function.scoped_receiver && last_segment(owner) == self.service))
             && let Some((name, rust_type, result)) = function.output.as_ref().and_then(|output| self.owned_result(declared, output))
         {
             return self.owned_factory_from_handle(function, owner, name, rust_type, result);

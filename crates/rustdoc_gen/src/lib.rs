@@ -1765,6 +1765,15 @@ pub fn aliased_locator(_: FixedLocator) {}
 pub fn mixed_slots(_: MixedSlots<Level>) {}
 pub fn restricted_slots(_: RestrictedSlots<Level>) {}
 
+pub use demo_gauges as gauges;
+impl Repo {
+    pub fn scale(&self, value: i32) -> gauges::Scale { gauges::Scale::new(value) }
+    pub fn take_mark(&mut self, mode: u8) -> std::io::Result<Option<gauges::Mark>> {
+        match mode { 0 => Ok(None), 1 => Ok(Some(gauges::Mark::sample())), _ => Err(std::io::Error::other("mark unavailable")) }
+    }
+    pub fn no_reader(&self) -> gauges::Unread { gauges::Unread::sample() }
+    pub fn local_scale(&self) -> gauges::Local { gauges::Local::sample() }
+}
 pub struct Page(u32);
 pub struct Packet { first: Page, last: Page, newest: bool }
 impl std::ops::Deref for Packet {
@@ -1897,9 +1906,38 @@ impl Repo {
             csharp.display().to_string()
         );
         let files = [
-            ("Cargo.toml", "[workspace]\nmembers = [\"demo\", \"facade\"]\nresolver = \"3\"\n".to_owned()),
-            ("demo/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsmallvec = \"1\"\nbitflags = \"2\"\n".to_owned()),
+            ("Cargo.toml", "[workspace]\nmembers = [\"demo\", \"demo-gauges\", \"facade\"]\nresolver = \"3\"\n".to_owned()),
+            ("demo/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-gauges = { path = \"../demo-gauges\" }\nsmallvec = \"1\"\nbitflags = \"2\"\n".to_owned()),
             ("demo/src/lib.rs", format!("{DEMO}\n{OWNED_DEMO}")),
+            ("demo-gauges/Cargo.toml", "[package]\nname = \"demo-gauges\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned()),
+            ("demo-gauges/src/lib.rs", r#"
+pub struct Scale(i32);
+impl Scale {
+    pub fn new(value: i32) -> Self { Self(value) }
+    pub fn raw_level(&self) -> i32 { self.0 }
+    pub fn next_level(&self) -> i32 { self.0.saturating_add(1) }
+    pub fn permanent(&'static self) -> i32 { self.0 }
+    /// # Safety
+    /// The stored value must differ from `i32::MIN`.
+    pub unsafe fn unchecked(&self) -> i32 { unsafe { self.0.checked_abs().unwrap_unchecked() } }
+}
+pub struct Mark { octets: Vec<u8>, label: Option<String> }
+impl Mark {
+    pub fn sample() -> Self { Self { octets: vec![0, 0xff, 7], label: Some("café".into()) } }
+    pub fn octets(&self) -> &[u8] { &self.octets }
+    pub fn label(&self) -> Option<&str> { self.label.as_deref() }
+}
+pub struct Unread(u8);
+impl Unread {
+    pub fn sample() -> Self { Self(3) }
+    #[deprecated] pub fn old(&self) -> u8 { self.0 }
+    pub fn permanent(&'static self) -> u8 { self.0 }
+}
+pub struct Local(std::rc::Rc<u8>);
+impl Local {
+    pub fn sample() -> Self { Self(std::rc::Rc::new(4)) }
+    pub fn read(&self) -> u8 { *self.0 }
+}"#.to_owned()),
             ("facade/Cargo.toml", facade_manifest),
             ("facade/src/lib.rs", FACADE_LIB.to_owned()),
             ("facade/src/runtime.rs", FACADE_RUNTIME.to_owned()),
@@ -1934,7 +1972,9 @@ impl Repo {
             r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
-        let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: Vec::new(), probe: None };
+        let deps: Vec<_> = extracted.crates.iter().skip(1).map(|c| c.json.clone()).collect();
+        assert_eq!(deps.len(), 1, "the re-exported dependency is documented");
+        let analysis = AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(manifest_path.clone()), dependency_json: deps.clone(), probe: None };
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let status = |path: &str| manifest.items.iter().find(|item| item.path == path).unwrap().status;
@@ -1956,7 +1996,7 @@ impl Repo {
                 trial.configuration.type_map.insert("demo::Name".to_owned(), Mapping::Bytes);
             }
             trial.write(&path).unwrap();
-            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(path.clone()), dependency_json: Vec::new(), probe: None }).unwrap();
+            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(path.clone()), dependency_json: deps.clone(), probe: None }).unwrap();
             let trial = Manifest::read(&path).unwrap();
             assert_eq!(trial.items.iter().find(|item| item.path == "demo::Repo::window_pair").unwrap().status, Status::Unresolved, "{label}");
             if !only_static {
@@ -1994,6 +2034,8 @@ impl Repo {
         for name in ["permanent_weight", "aliased_weight", "mutable_weight", "orphan_weight", "local_weight", "weigh_local"] {
             assert_eq!(status(&format!("demo::Repo::{name}")), Status::Unresolved, "{name}");
         }
+        for path in ["demo::Repo::scale", "demo::Repo::take_mark"] { assert_eq!(status(path), Status::Ready, "{path}"); }
+        for path in ["demo::Repo::no_reader", "demo::Repo::local_scale"] { assert_eq!(status(path), Status::Unresolved, "{path}"); }
         for path in ["demo::read_locator", "demo::read_slots"] { assert_eq!(status(path), Status::Ready, "{path}"); }
         for path in ["demo::static_locator", "demo::aliased_locator", "demo::mixed_slots", "demo::restricted_slots"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
@@ -2052,7 +2094,7 @@ impl Repo {
                 excluded.decisions.push(Decision { path: factory.path.clone(), signature_hash: factory.signature_hash.clone(), kind: DecisionKind::Exclude, details: BTreeMap::new() });
             }
             excluded.write(&excluded_factory).unwrap();
-            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(excluded_factory.clone()), dependency_json: Vec::new(), probe: None }).unwrap();
+            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(excluded_factory.clone()), dependency_json: deps.clone(), probe: None }).unwrap();
             let excluded = Manifest::read(&excluded_factory).unwrap();
             let builder = excluded.items.iter().find(|item| item.path == "demo::Settings::enable").unwrap();
             assert_eq!(builder.status, Status::Unresolved, "a factory requiring a prior instance cannot create the first one");
@@ -2066,7 +2108,7 @@ impl Repo {
                 excluded.decisions.push(Decision { path: factory.path.clone(), signature_hash: factory.signature_hash.clone(), kind: DecisionKind::Exclude, details: BTreeMap::new() });
             }
             excluded.write(&excluded_factory).unwrap();
-            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(excluded_factory.clone()), dependency_json: Vec::new(), probe: None }).unwrap();
+            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(excluded_factory.clone()), dependency_json: deps.clone(), probe: None }).unwrap();
             let keyed_only = Manifest::read(&excluded_factory).unwrap();
             assert_eq!(keyed_only.items.iter().find(|item| item.path == "demo::Item::optional_token").unwrap().status, Status::Ready,
                 "a reconstructed receiver can create the first shared handle");
@@ -2076,7 +2118,7 @@ impl Repo {
                 slice_only.decisions.push(Decision { path: factory.path.clone(), signature_hash: factory.signature_hash.clone(), kind: DecisionKind::Exclude, details: BTreeMap::new() });
             }
             slice_only.write(&excluded_factory).unwrap();
-            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(excluded_factory.clone()), dependency_json: Vec::new(), probe: None }).unwrap();
+            analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(excluded_factory.clone()), dependency_json: deps.clone(), probe: None }).unwrap();
             let slice_only = Manifest::read(&excluded_factory).unwrap();
             assert_eq!(slice_only.items.iter().find(|item| item.path == "demo::octet_settings").unwrap().status, Status::Ready,
                 "a byte-slice factory can create the first owned service");
@@ -2170,7 +2212,7 @@ impl Repo {
             manifest: manifest_path.clone(),
             worktree: root.to_path_buf(),
             partial: true,
-            dependency_json: Vec::new(),
+            dependency_json: deps.clone(),
         };
         let complete = GenerateRequest { partial: false, ..request.clone() };
         assert_eq!(generate(&complete).unwrap_err().code, ErrorCode::NotReady, "items still await decisions");
@@ -2179,12 +2221,13 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (173, 137),
+            (175, 139),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
         assert!(source.contains("runtime::Repo::from(std::clone::Clone::clone(item_key.source_repo()))"),
             "the handle stores the result of the rebuilt receiver's method");
+        assert!(!source.contains("pub fn permanent(") && !source.contains("pub fn unchecked("));
         // Generator-owned mode registers all vector helper exports used by the
         // converted surface. The target deliberately registers none by hand.
         for element in ["u8", "u16", "u32", "ffi::String"] {

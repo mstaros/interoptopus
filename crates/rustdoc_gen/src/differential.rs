@@ -34,6 +34,16 @@ fn main() {
         println!("inspection={:?}", repo.inspect(mode).answer());
     }
     println!("plain={}", repo.plain_inspection().number);
+    for n in [-17, 0, i32::MAX] {
+        let scale = repo.scale(n);
+        println!("scale={},{}", scale.raw_level(), scale.next_level());
+    }
+    for mode in 0..3 {
+        let value = match repo.take_mark(mode) {
+            Ok(Some(mark)) => format!("{}|{}", csv(mark.octets()), mark.label().unwrap_or("-")), Ok(None) => "none".into(), Err(_) => "error".into(),
+        };
+        println!("mark={value}");
+    }
     for overlay in [None, Some(""), Some("süd/leaf")] {
         let locator = demo::Locator { anchor: "café".as_ref(), overlay: overlay.map(std::path::Path::new),
             roots: ["beta", "a"].map(std::path::PathBuf::from).to_vec(), flag: overlay.is_some() };
@@ -324,6 +334,26 @@ static class Program
             Console.WriteLine("inspection=" + (result.IsNone ? "None" : result.AsSome() ? "Some(true)" : "Some(false)"));
         }
         Console.WriteLine($"plain={repo.PlainInspection().number}");
+        foreach (int n in new[] { -17, 0, int.MaxValue })
+        {
+            using var scale = GaugesScale.RepoScale(repo, n);
+            Console.WriteLine($"scale={scale.RawLevel()},{scale.NextLevel()}");
+        }
+        for (byte mode = 0; mode < 3; mode++)
+        {
+            try
+            {
+                using var mark = GaugesMark.RepoTakeMark(repo, mode);
+                using var bytes = mark?.Octets();
+                if (mark is null) Console.WriteLine("mark=none");
+                else
+                {
+                    using var label = mark.Label();
+                    Console.WriteLine("mark=" + Csv(bytes!.ToArray()) + "|" + (label.IsNone ? "-" : label.AsSome().String));
+                }
+            }
+            catch (EnumException<Error>) { Console.WriteLine("mark=error"); }
+        }
         foreach (string? overlay in new string?[] { null, "", "süd/leaf" })
         {
             using var beta = VecByte.From("beta"u8);
