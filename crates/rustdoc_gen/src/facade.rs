@@ -100,6 +100,8 @@
 //! The mutation acts directly on the owned value, including when the native method fails.
 //! A factory-produced service may also lend its concrete `Deref` target when rustdoc shows
 //! just one eligible source and the shared borrow lasts for a single handle call.
+//! An optional shared reference to an owned service borrows its native value for one call.
+//! A callable producer and such a consumer can establish an otherwise opaque service.
 //! Hash map results and fields copy their key/value pairs in native iteration order.
 //! A concrete thread-safe enum with an owned service payload can remain intact across
 //! calls when a factory produces it and a consuming method moves it into that service.
@@ -307,6 +309,8 @@ struct ConversionRequirements {
     parsed_inputs: Vec<(String, String)>,
     /// Input borrowed through an unconditional standard Deref implementation.
     deref_input: Option<String>,
+    /// Parameters lowered as nullable pointers to owned services.
+    optional_owned_inputs: usize,
     /// A separate service is borrowed mutably for this call.
     mutable_owned_input: Option<String>,
     /// The returned service owns a clone of the borrowed Rust value.
@@ -405,6 +409,8 @@ enum Conv {
     Range { borrowed: bool },
     /// A borrowed opaque owned service passed by reference, without transferring ownership.
     OwnedBorrow,
+    /// A nullable shared reference to a service, borrowed for one call.
+    OptionalOwnedBorrow,
     /// A shared reference to the owned service's Deref target.
     OwnedDeref,
     /// An exclusive borrow of a separate, live service.
@@ -592,10 +598,16 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
     let mut factories = BTreeMap::<String, Vec<&Function>>::new();
     let mut builders = BTreeMap::<String, Vec<&Function>>::new();
     let mut mutators = BTreeMap::<String, Vec<&Function>>::new();
+    let mut optional_consumers = BTreeMap::<String, Vec<&Function>>::new();
     let mut deref_consumers = BTreeMap::<&str, Vec<&Function>>::new();
     for function in functions {
         if decided.contains(function.path.as_str()) {
             continue;
+        }
+        for (_, ty) in &function.params {
+            if let Some(target) = lookup.optional_owned_input(function, ty) {
+                optional_consumers.entry(target).or_default().push(function);
+            }
         }
         if let Some(target) = lookup.mutable_owned_input(function) {
             mutators.entry(target).or_default().push(function);
@@ -621,8 +633,9 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
         let methods = builders.get(path);
         let consumers = mutators.get(path);
         let deref = deref_consumers.get(path.as_str());
+        let optional = optional_consumers.get(path);
         let shared = lookup.mapping(path) == Some(Mapping::Shared);
-        if !shared && methods.is_none() && consumers.is_none() && deref.is_none() { continue; }
+        if !shared && methods.is_none() && consumers.is_none() && deref.is_none() && optional.is_none() { continue; }
         let mut trial = classifier.clone();
         trial.infer_service(path, None, false);
         let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
@@ -653,10 +666,11 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
             (None, Some(rank)) if lookup.has_default(path) && name != "Default"
                 && !functions.iter().any(|f| f.owner.as_ref() == Some(path) && pascal(&f.name) == "Default") => (2, rank, false),
             (Some((rank, rebuilt)), _) if deref.into_iter().flatten().any(|f| usable(f).is_some()) => (3, rank, rebuilt),
+            (Some((rank, rebuilt)), _) if optional.into_iter().flatten().any(|f| usable(f).is_some()) => (4, rank, rebuilt),
             _ => continue,
         };
         // Use the visible module path for a newly exposed dependency service.
-        let name = if priority.0 == 3 {
+        let name = if priority.0 >= 3 {
             let Some(name) = lookup.inferred_service_path(path).and_then(crate::classify::mirror_name) else { continue };
             name
         } else { name };
@@ -1120,6 +1134,16 @@ impl Emitter<'_> {
             }
         }
         if let Planned::Member(member) = &mut plan {
+            if member.requirements.optional_owned_inputs != 0 {
+                // Lowering a data receiver may prepend it to the parameter list.
+                // Every optional service borrow must already be present in the declared signature.
+                let declared_borrows = declared.params.iter().filter(|(_, ty)|
+                    self.context.classifier.optional_owned_input(declared, ty).is_some()).count();
+                if declared_borrows != member.requirements.optional_owned_inputs {
+                    return Err("cannot prove the optional service borrow from its declared parameter".to_owned());
+                }
+                member.rank = member.rank.max(22);
+            }
             if member.requirements.deref_input.is_some() {
                 if self.context.classifier.owned_deref_input(declared).is_none() {
                     return Err("cannot prove the Deref borrow from the declared parameter".to_owned());
@@ -1353,6 +1377,12 @@ impl Emitter<'_> {
     }
 
     fn parameter(&self, function: &Function, index: usize, name: &str, ty: &Type) -> Result<Input, String> {
+        if let Some(path) = self.context.classifier.optional_owned_input(function, ty) {
+            let service = self.owned_name(&path)?;
+            self.used_owned.borrow_mut().insert(service.clone(), self.owned_rust_type(&path));
+            self.requirements.borrow_mut().optional_owned_inputs += 1;
+            return Ok(Input::new(&format!("Option<&{service}>"), Conv::OptionalOwnedBorrow));
+        }
         if let Some(path) = self.context.classifier.owned_deref_input(function) {
             let service = self.owned_name(path)?;
             self.used_owned.borrow_mut().insert(service.clone(), self.owned_rust_type(path));
@@ -2681,6 +2711,7 @@ fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: 
         ),
         Conv::OwnedDeref => format!("std::ops::Deref::deref({name}.inner.as_ref().expect(\"owned Rust object already consumed\"))"),
         Conv::OwnedMut => format!("{name}.inner.as_mut().expect(\"owned Rust object already consumed\")"),
+        Conv::OptionalOwnedBorrow => format!("{name}.map(|service| service.inner.as_ref().expect(\"owned Rust object already consumed\"))"),
         Conv::OwnedBorrow => format!("{name}.inner.as_ref().expect(\"owned Rust object already consumed\")"),
         Conv::OwnedMove => format!("{name}.inner.take().expect(\"owned Rust object already consumed\")"),
         Conv::Keyed { keyed, key, accessor, borrowed, mutable } => {
@@ -2734,7 +2765,7 @@ fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: 
                 Conv::Mirror { function, fallible, .. } => (format!("{function}(value)"), *fallible, ""),
                 Conv::Range { borrowed: false } => ("std::ops::Range { start: value.start, end: value.end }".to_owned(), false, ""),
                 Conv::Option(_) => unreachable!("nested options are rejected when lowering"),
-                Conv::OsStr | Conv::ParsedBytes { .. } | Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::OwnedDeref | Conv::OwnedMut | Conv::OwnedMove | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } | Conv::Range { borrowed: true } => {
+                Conv::OsStr | Conv::ParsedBytes { .. } | Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::OptionalOwnedBorrow | Conv::OwnedDeref | Conv::OwnedMut | Conv::OwnedMove | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } | Conv::Range { borrowed: true } => {
                     unreachable!("only simple optional parameters pass lowering")
                 }
             };

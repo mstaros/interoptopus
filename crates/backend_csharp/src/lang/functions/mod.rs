@@ -10,6 +10,8 @@ pub struct Argument {
     pub ty: TypeId,
     /// Explicit ownership transfer of a registered service parameter.
     pub consuming: bool,
+    /// A nullable native pointer may be omitted from a typed service call.
+    pub nullable: bool,
 }
 
 #[derive(Clone, Debug, Ord, PartialOrd, Eq, PartialEq, Hash)]

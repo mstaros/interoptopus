@@ -169,10 +169,7 @@ impl FunctionModel {
                 let name = param.name.to_string();
                 let ty = &param.ty;
                 let raw = quote_spanned! { param.name.span() =>
-                    ::interoptopus::lang::function::Argument::new(
-                        #name,
-                        <#ty as ::interoptopus::lang::types::TypeInfo>::id()
-                    )
+                    ::interoptopus::lang::function::Argument::of::<#ty>(#name)
                 };
                 if self.args.consume.contains(&name) {
                     quote_spanned! { param.name.span() => #raw.consuming() }

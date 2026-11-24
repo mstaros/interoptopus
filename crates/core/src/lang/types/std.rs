@@ -18,6 +18,10 @@ macro_rules! impl_ptr {
             const SERVICE_CTOR_SAFE: bool = false;
             const OPTION_PTR_SAFE: bool = $ops;
 
+            fn service_pointer_nullable() -> Option<bool> {
+                ($ops && matches!(T::kind(), TypeKind::Service)).then_some(false)
+            }
+
             fn id() -> TypeId {
                 T::id().derive($id)
             }
@@ -364,6 +368,10 @@ unsafe impl<T: TypeInfo> TypeInfo for Option<T> {
     const ASYNC_SAFE: bool = false;
     const SERVICE_SAFE: bool = T::OPTION_PTR_SAFE;
     const SERVICE_CTOR_SAFE: bool = T::OPTION_PTR_SAFE;
+
+    fn service_pointer_nullable() -> Option<bool> {
+        (T::OPTION_PTR_SAFE && T::service_pointer_nullable() == Some(false)).then_some(true)
+    }
 
     fn id() -> TypeId {
         // If T is option-ptr-safe that means over FFI we'll collapse to a transparent pointer.

@@ -1037,7 +1037,7 @@ fn emit_function_registration(
                 let svc_ident = format_ident!("{}", svc_name);
                 quote! { ::interoptopus::lang::function::Argument::new(#pname_str, <*const ::interoptopus::plugin::ServiceHandle<#svc_ident> as ::interoptopus::lang::types::TypeInfo>::id()) }
             } else {
-                quote! { ::interoptopus::lang::function::Argument::new(#pname_str, <#pty as ::interoptopus::lang::types::TypeInfo>::id()) }
+                quote! { ::interoptopus::lang::function::Argument::of::<#pty>(#pname_str) }
             }
         })
         .collect();

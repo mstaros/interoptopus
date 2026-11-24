@@ -29,3 +29,26 @@ fn const_and_mut_pointer_ids_differ() {
     assert_ne!(type_id_ptr(u64::id()), type_id_ptr_mut(u64::id()));
     assert_ne!(<*const u8>::id(), <*mut u8>::id());
 }
+
+#[test]
+fn optional_references_share_the_pointer_id_but_change_the_call_contract() {
+    use interoptopus::lang::function::Argument;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    type Optional<T> = Option<T>;
+    #[interoptopus::ffi(service)]
+    struct Example;
+    let required = Argument::of::<&Example>("value");
+    let optional = Argument::of::<Optional<&Example>>("value");
+    assert!(!Argument::of::<Option<&u32>>("value").nullable);
+    assert_eq!(required.ty, optional.ty);
+    assert!(!required.nullable);
+    assert!(optional.nullable);
+    let hash = |arg: &Argument| {
+        let mut hasher = DefaultHasher::new();
+        arg.hash(&mut hasher);
+        hasher.finish()
+    };
+    assert_ne!(hash(&required), hash(&optional));
+}

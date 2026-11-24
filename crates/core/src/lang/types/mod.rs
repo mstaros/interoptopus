@@ -55,6 +55,13 @@ pub unsafe trait TypeInfo {
     /// Whether `std::Option<Self>` uses a niche and is FFI-safe as a pointer
     /// (e.g., references, `NonNull`, function pointers).
     const OPTION_PTR_SAFE: bool = false;
+    /// Whether a pointer to a service may be absent: `Some(false)` for a required
+    /// pointer, `Some(true)` for a nullable one, and `None` for other types.
+    #[doc(hidden)]
+    #[must_use]
+    fn service_pointer_nullable() -> Option<bool> {
+        None
+    }
 
     /// Produces this return type's FFI panic outcome.
     ///

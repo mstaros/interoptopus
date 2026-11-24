@@ -204,7 +204,7 @@ macro_rules! callback {
             fn kind() -> $crate::lang::types::TypeKind {
                 let sig = $crate::lang::function::Signature {
                     arguments: vec![
-                        $($crate::lang::function::Argument::new(stringify!($param), <$ty>::id()),)*
+                        $($crate::lang::function::Argument::of::<$ty>(stringify!($param)),)*
                     ],
                     rval: <$rval>::id(),
                 };
@@ -222,7 +222,7 @@ macro_rules! callback {
 
                 let sig = $crate::lang::function::Signature {
                     arguments: vec![
-                        $($crate::lang::function::Argument::new(stringify!($param), <$ty>::id()),)*
+                        $($crate::lang::function::Argument::of::<$ty>(stringify!($param)),)*
                     ],
                     rval: <$rval>::id(),
                 };

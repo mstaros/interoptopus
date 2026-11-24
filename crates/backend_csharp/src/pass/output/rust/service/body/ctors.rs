@@ -122,6 +122,7 @@ fn build_args(args: &[crate::lang::functions::Argument], types: &model::common::
             let arg_type = types.get(arg.ty)?;
             let decorated = match &arg_type.decorators.param {
                 Some(d) => format!("{d} {}", arg_type.name),
+                None if arg.nullable && matches!(arg_type.kind, crate::lang::types::kind::TypeKind::Service) => format!("{}?", arg_type.name),
                 None => arg_type.name.clone(),
             };
             let mut m = HashMap::new();

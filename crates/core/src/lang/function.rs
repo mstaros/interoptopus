@@ -37,23 +37,34 @@ pub struct Argument {
     /// Such a parameter must be a mutable reference to a registered service.
     #[cfg_attr(feature = "serde", serde(default))]
     pub consuming: bool,
+    /// The declared parameter may receive a null service pointer.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub nullable: bool,
 }
 
 impl std::hash::Hash for Argument {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Preserve existing library API guards for non-consuming arguments.
+        // Preserve legacy guards for required arguments without ownership transfer.
         std::hash::Hash::hash(&self.name, state);
         std::hash::Hash::hash(&self.ty, state);
         if self.consuming {
-            // Only an explicit ownership transfer changes the wire contract hash.
             std::hash::Hash::hash(&true, state);
+        }
+        if self.nullable {
+            std::hash::Hash::hash("nullable-pointer", state);
         }
     }
 }
 
 impl Argument {
     pub fn new(name: impl AsRef<str>, ty: TypeId) -> Self {
-        Self { name: name.as_ref().to_string(), ty, consuming: false }
+        Self { name: name.as_ref().to_string(), ty, consuming: false, nullable: false }
+    }
+
+    /// Records the declared parameter type before a nullable pointer shares its ABI type ID.
+    #[must_use]
+    pub fn of<T: crate::lang::types::TypeInfo>(name: impl AsRef<str>) -> Self {
+        Self { nullable: T::service_pointer_nullable() == Some(true), ..Self::new(name, T::id()) }
     }
 
     /// Marks this service parameter as consumed by an FFI call. The generated bindings

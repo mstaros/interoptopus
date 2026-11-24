@@ -171,6 +171,7 @@ fn build_args(args: &[crate::lang::functions::Argument], types: &model::common::
             let is_ref = matches!(&arg_type.kind, TypeKind::Pointer(p) if p.kind == PointerKind::ByRef);
             let decorated = match &arg_type.decorators.param {
                 Some(d) => format!("{d} {}", arg_type.name),
+                None if arg.nullable && matches!(arg_type.kind, TypeKind::Service) => format!("{}?", arg_type.name),
                 None => types.managed_name(arg.ty).expect("resolved argument type"),
             };
             let mut m = make_arg(&arg.name, &decorated, is_ref);

@@ -34,6 +34,16 @@ fn main() {
         println!("inspection={:?}", repo.inspect(mode).answer());
     }
     println!("plain={}", repo.plain_inspection().number);
+    let first = repo.weight(9);
+    let second = repo.maybe_weight(2);
+    let absent = repo.maybe_weight(0);
+    for (left, right, reject) in [(absent.as_ref(), None, false), (Some(&first), None, false),
+        (None, second.as_ref(), false), (Some(&first), second.as_ref(), false), (Some(&first), Some(&first), false),
+        (Some(&first), second.as_ref(), true)] {
+        let output = repo.weighted(left, right, reject).map_or_else(|_| "error".to_owned(), |v| v.to_string());
+        println!("weighted={output}");
+    }
+    println!("weight={}", repo.required_weight(&first));
     let mut ledger = repo.ledger();
     for _ in 0..3 {
         let outcome = if repo.update_ledger(&mut ledger).is_ok() { "ok" } else { "error" };
@@ -304,6 +314,26 @@ static class Program
             Console.WriteLine("inspection=" + (result.IsNone ? "None" : result.AsSome() ? "Some(true)" : "Some(false)"));
         }
         Console.WriteLine($"plain={repo.PlainInspection().number}");
+        using (var first = Weight.RepoWeight(repo, 9))
+        using (var second = Weight.RepoMaybeWeight(repo, 2))
+        using (var absent = Weight.RepoMaybeWeight(repo, 0))
+        {
+            foreach (var (left, right, reject) in new (Weight?, Weight?, bool)[] {
+                (absent, null, false), (first, null, false), (null, second, false), (first, second, false),
+                (first, first, false), (first, second, true) })
+            {
+                try { Console.WriteLine($"weighted={repo.Weighted(left, right, reject)}"); }
+                catch (EnumException<Error>) { Console.WriteLine("weighted=error"); }
+            }
+            second!.Dispose();
+            try { repo.Weighted(first, second, false); throw new InvalidOperationException("disposed borrow succeeded"); }
+            catch (ObjectDisposedException) { }
+            Console.WriteLine($"weight={repo.RequiredWeight(first)}");
+            var nullability = new System.Reflection.NullabilityInfoContext();
+            var parameters = typeof(Repo).GetMethod(nameof(Repo.Weighted))!.GetParameters();
+            if (parameters.Take(2).Any(p => nullability.Create(p).ReadState != System.Reflection.NullabilityState.Nullable))
+                throw new InvalidOperationException("optional service argument lost its nullable annotation");
+        }
         using (var ledger = Ledger.RepoLedger(repo))
         {
             for (int i = 0; i < 3; i++)

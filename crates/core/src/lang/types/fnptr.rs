@@ -100,11 +100,7 @@ macro_rules! impl_fnptr {
                     let mut args = Vec::new();
                     let mut counter = 1;
                     $(
-                        args.push(Argument {
-                            name: format!("x{}", counter),
-                            ty: $t::id(),
-                            consuming: false
-                        });
+                        args.push(Argument::of::<$t>(format!("x{}", counter)));
                         counter += 1;
                     )+
                     args
@@ -130,11 +126,7 @@ macro_rules! impl_fnptr {
                     let mut args = Vec::new();
                     let mut counter = 1;
                     $(
-                        args.push(Argument {
-                            name: format!("x{}", counter),
-                            ty: $t::id(),
-                            consuming: false
-                        });
+                        args.push(Argument::of::<$t>(format!("x{}", counter)));
                         counter += 1;
                     )+
                     args

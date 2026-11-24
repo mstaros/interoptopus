@@ -1634,6 +1634,20 @@ impl<'a> Classifier<'a> {
         self.deref_source(function).filter(|source| self.inferred_services.contains_key(*source))
     }
 
+    /// A direct option of a shared, call-scoped reference to a concrete owned service.
+    pub(crate) fn optional_owned_input(&self, function: &Function, ty: &Type) -> Option<String> {
+        if !matches!(function.receiver, Receiver::Shared | Receiver::None) || !self.can_choose_local_input(function)
+            || !function.generics.is_empty() || !function.consts.is_empty() { return None; }
+        let Type::ResolvedPath(option) = ty else { return None };
+        if self.renderer.path(option) != "core::option::Option" { return None; }
+        let [GenericArg::Type(Type::BorrowedRef { lifetime, is_mutable: false, type_ })] = plain_args(option)? else { return None };
+        if lifetime.as_deref().is_some_and(|lt| lt != "'_") { return None; }
+        let Type::ResolvedPath(path) = type_.as_ref() else { return None };
+        let canonical = self.renderer.path(path);
+        (matches!(plain_args(path), Some([])) && self.types.get(&canonical) == Some(&Mapping::Owned)
+            && self.implementations.is_concrete_value(&canonical)).then_some(canonical)
+    }
+
     /// A separate owned object can be borrowed mutably by a handle method for one call.
     /// A single argument and distinct service types prevent aliasing the exclusive borrow.
     pub(crate) fn mutable_owned_input(&self, function: &Function) -> Option<String> {

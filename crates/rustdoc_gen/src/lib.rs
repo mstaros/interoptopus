@@ -1708,7 +1708,10 @@ impl LocalLevel {
     pub fn finish(self) -> Level { match self { Self::Direct(level) => level, Self::Local(level) => Level(level.0) } }
 }
 pub struct PlainInspection { pub number: u8 }
-impl PlainInspection { pub fn answer(&self) -> bool { self.number != 0 } }
+impl PlainInspection {
+    pub fn answer(&self) -> bool { self.number != 0 }
+    pub fn weigh(&self, value: Option<&Weight>) -> u32 { u32::from(self.number) + value.map_or(0, |w| w.0) }
+}
 impl Repo {
     pub fn select_level(&self, mode: u8) -> std::io::Result<Option<SelectedLevel>> {
         Ok(match mode {
@@ -1721,6 +1724,26 @@ impl Repo {
     pub fn inspect(&self, mode: u8) -> RepoInspect { RepoInspect { flag: HiddenFlag(mode) } }
     pub fn local_level(&self) -> LocalLevel { LocalLevel::Direct(Level::default()) }
     pub fn plain_inspection(&self) -> PlainInspection { PlainInspection { number: 5 } }
+}
+
+pub struct Weight(u32);
+pub struct OrphanWeight(u32);
+pub struct LocalWeight(std::rc::Rc<u32>);
+pub type PermanentWeight = Option<&'static Weight>;
+impl Repo {
+    pub fn weight(&self, value: u32) -> Weight { Weight(value) }
+    pub fn maybe_weight(&self, value: u32) -> Option<Weight> { (value != 0).then_some(Weight(value)) }
+    pub fn weighted(&self, left: Option<&Weight>, right: Option<&Weight>, reject: bool) -> std::io::Result<u32> {
+        if reject { return Err(std::io::Error::other("rejected")); }
+        Ok(left.map_or(101, |w| w.0) + 2 * right.map_or(31, |w| w.0))
+    }
+    pub fn required_weight(&self, value: &Weight) -> u32 { value.0 }
+    pub fn permanent_weight(&self, value: Option<&'static Weight>) -> u32 { value.map_or(0, |w| w.0) }
+    pub fn aliased_weight(&self, value: PermanentWeight) -> u32 { value.map_or(0, |w| w.0) }
+    pub fn mutable_weight(&self, value: Option<&mut Weight>) { if let Some(w) = value { w.0 += 1; } }
+    pub fn orphan_weight(&self, value: Option<&OrphanWeight>) -> u32 { value.map_or(0, |w| w.0) }
+    pub fn local_weight(&self) -> LocalWeight { LocalWeight(std::rc::Rc::new(31)) }
+    pub fn weigh_local(&self, value: Option<&LocalWeight>) -> u32 { value.map_or(0, |w| *w.0) }
 }
 
 pub struct Page(u32);
@@ -1940,11 +1963,17 @@ impl Repo {
             assert_eq!(status(&format!("demo::Repo::{path}")), Status::Unresolved, "{path}");
         }
         for path in ["demo::Repo::select_level", "demo::SelectedLevel::finish", "demo::Repo::inspect",
-            "demo::RepoInspect::answer", "demo::Repo::plain_inspection", "demo::PlainInspection::answer"] {
+            "demo::RepoInspect::answer", "demo::Repo::plain_inspection", "demo::PlainInspection::answer", "demo::PlainInspection::weigh"] {
             assert_eq!(status(path), Status::Ready, "{path}");
         }
         for path in ["demo::OrphanLevel::finish", "demo::LocalLevel::finish", "demo::Repo::local_level"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
+        }
+        for name in ["weight", "maybe_weight", "weighted", "required_weight"] {
+            assert_eq!(status(&format!("demo::Repo::{name}")), Status::Ready, "{name}");
+        }
+        for name in ["permanent_weight", "aliased_weight", "mutable_weight", "orphan_weight", "local_weight", "weigh_local"] {
+            assert_eq!(status(&format!("demo::Repo::{name}")), Status::Unresolved, "{name}");
         }
         assert_eq!(status("demo::Settings::enable"), Status::Ready);
         assert_eq!(status("demo::Settings::empty_repo"), Status::Ready);
@@ -2127,7 +2156,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (166, 127),
+            (171, 133),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");

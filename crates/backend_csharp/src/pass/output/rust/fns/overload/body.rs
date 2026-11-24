@@ -182,16 +182,17 @@ fn render(
                 indented.push_str(line);
                 indented.push('\n');
             }
+            let (access, fallback) = if arg.nullable { ("?.", " ?? IntPtr.Zero") } else { (".", "") };
             let cleanup = if original_args[index].consuming {
-                if exclusive != "true" {
+                if exclusive != "true" || arg.nullable {
                     return Err(crate::Error::from(format!("Consumed service `{}` must be passed as an exclusive pointer", arg.name)));
                 }
                 format!("try {{ {name}.Dispose(); }} finally {{ {name}.__ReleaseCall(true); }}", name = arg.name)
             } else {
-                format!("{name}.__ReleaseCall({exclusive});", name = arg.name)
+                format!("{name}{access}__ReleaseCall({exclusive});", name = arg.name)
             };
             call_body = format!(
-                "var {context_name} = {name}.__AcquireCall({exclusive});\ntry\n{{\n{indented}}}\nfinally\n{{\n    {cleanup}\n}}\n",
+                "var {context_name} = {name}{access}__AcquireCall({exclusive}){fallback};\ntry\n{{\n{indented}}}\nfinally\n{{\n    {cleanup}\n}}\n",
                 name = arg.name,
             );
         }
@@ -272,7 +273,8 @@ fn resolve_args(
                 let service_ty = types
                     .get(arg.ty)
                     .ok_or_else(|| crate::Error::from(format!("service type for arg `{}` of overload `{}`", arg.name, fn_name)))?;
-                m.insert("ty", Value::normal_string(&service_ty.name));
+                let ty = if arg.nullable { format!("{}?", service_ty.name) } else { service_ty.name.clone() };
+                m.insert("ty", Value::normal_string(&ty));
                 m.insert("is_ref", Value::normal_string("false"));
                 m.insert("is_wrap", Value::normal_string("false"));
             }
