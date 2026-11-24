@@ -28,6 +28,12 @@ fn main() {
             println!("hash={}", entries.join("|"));
         }
     }
+    for mode in 0..4 {
+        let selected = repo.select_level(mode).map(|item| item.map(|item| item.finish().current()));
+        println!("selection={}", match selected { Ok(Some(n)) => n.to_string(), Ok(None) => "none".into(), Err(_) => "error".into() });
+        println!("inspection={:?}", repo.inspect(mode).answer());
+    }
+    println!("plain={}", repo.plain_inspection().number);
     let mut ledger = repo.ledger();
     for _ in 0..3 {
         let outcome = if repo.update_ledger(&mut ledger).is_ok() { "ok" } else { "error" };
@@ -278,6 +284,26 @@ static class Program
                 Console.WriteLine("hash=" + string.Join("|", entries));
             }
         }
+        for (byte mode = 0; mode < 4; mode++)
+        {
+            try
+            {
+                using var selected = SelectedLevel.RepoSelectLevel(repo, mode);
+                if (selected is null) Console.WriteLine("selection=none");
+                else
+                {
+                    using var level = Level.SelectedLevelFinish(selected);
+                    Console.WriteLine($"selection={level.Current()}");
+                    try { using var again = Level.SelectedLevelFinish(selected); throw new InvalidOperationException("second transfer succeeded"); }
+                    catch (ObjectDisposedException) { }
+                }
+            }
+            catch (EnumException<Error>) { Console.WriteLine("selection=error"); }
+            using var inspection = RepoInspect.FromRepoInspect(repo, mode);
+            var result = inspection.Answer();
+            Console.WriteLine("inspection=" + (result.IsNone ? "None" : result.AsSome() ? "Some(true)" : "Some(false)"));
+        }
+        Console.WriteLine($"plain={repo.PlainInspection().number}");
         using (var ledger = Ledger.RepoLedger(repo))
         {
             for (int i = 0; i < 3; i++)

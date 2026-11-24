@@ -1688,6 +1688,41 @@ impl ShadowedDefault {
     pub fn advance(mut self) -> Self { self.0 += 1; self }
 }
 
+pub enum SelectedLevel { Direct(Level), Deferred { base: Box<Level>, extra: u8 } }
+impl SelectedLevel {
+    pub fn finish(self) -> Level {
+        match self { Self::Direct(level) => level, Self::Deferred { base, extra } => base.increment(extra) }
+    }
+}
+pub struct HiddenFlag(u8);
+pub struct RepoInspect { pub flag: HiddenFlag }
+impl RepoInspect {
+    pub fn answer(&self) -> Option<bool> {
+        match self.flag.0 { 0 => None, n => Some(n > 1) }
+    }
+}
+pub enum OrphanLevel { Direct(Level) }
+impl OrphanLevel { pub fn finish(self) -> Level { let Self::Direct(level) = self; level } }
+pub enum LocalLevel { Direct(Level), Local(std::rc::Rc<Level>) }
+impl LocalLevel {
+    pub fn finish(self) -> Level { match self { Self::Direct(level) => level, Self::Local(level) => Level(level.0) } }
+}
+pub struct PlainInspection { pub number: u8 }
+impl PlainInspection { pub fn answer(&self) -> bool { self.number != 0 } }
+impl Repo {
+    pub fn select_level(&self, mode: u8) -> std::io::Result<Option<SelectedLevel>> {
+        Ok(match mode {
+            0 => None,
+            1 => Some(SelectedLevel::Direct(Level::default().increment(2))),
+            2 => Some(SelectedLevel::Deferred { base: Box::new(Level::default()), extra: 9 }),
+            _ => return Err(std::io::Error::other("selection failed")),
+        })
+    }
+    pub fn inspect(&self, mode: u8) -> RepoInspect { RepoInspect { flag: HiddenFlag(mode) } }
+    pub fn local_level(&self) -> LocalLevel { LocalLevel::Direct(Level::default()) }
+    pub fn plain_inspection(&self) -> PlainInspection { PlainInspection { number: 5 } }
+}
+
 pub struct Page(u32);
 pub struct Packet { first: Page, last: Page, newest: bool }
 impl std::ops::Deref for Packet {
@@ -1904,6 +1939,13 @@ impl Repo {
         for path in ["static_page", "aliased_page", "mutable_page", "alpha", "beta", "ambiguous_value", "take_counts"] {
             assert_eq!(status(&format!("demo::Repo::{path}")), Status::Unresolved, "{path}");
         }
+        for path in ["demo::Repo::select_level", "demo::SelectedLevel::finish", "demo::Repo::inspect",
+            "demo::RepoInspect::answer", "demo::Repo::plain_inspection", "demo::PlainInspection::answer"] {
+            assert_eq!(status(path), Status::Ready, "{path}");
+        }
+        for path in ["demo::OrphanLevel::finish", "demo::LocalLevel::finish", "demo::Repo::local_level"] {
+            assert_eq!(status(path), Status::Unresolved, "{path}");
+        }
         assert_eq!(status("demo::Settings::enable"), Status::Ready);
         assert_eq!(status("demo::Settings::empty_repo"), Status::Ready);
         assert_eq!(status("demo::Settings::selected"), Status::Unresolved);
@@ -2085,7 +2127,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (160, 124),
+            (166, 127),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");

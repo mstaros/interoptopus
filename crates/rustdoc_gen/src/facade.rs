@@ -101,6 +101,9 @@
 //! A factory-produced service may also lend its concrete `Deref` target when rustdoc shows
 //! just one eligible source and the shared borrow lasts for a single handle call.
 //! Hash map results and fields copy their key/value pairs in native iteration order.
+//! A concrete thread-safe enum with an owned service payload can remain intact across
+//! calls when a factory produces it and a consuming method moves it into that service.
+//! A record without a working data mirror can likewise stay owned for a shared scalar query.
 //! A method on an inferred owned service returning `&mut Self` can similarly clone the actual
 //! referent. Its constructor takes the original service mutably and preserves its mutations.
 //! An opaque result with a unique standard `From` conversion to a mapped byte type can be
@@ -672,6 +675,41 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
             }
         }
     }
+    infer_retained_results(classifier, renderer, functions, &decided);
+}
+
+/// Pair a callable native producer with an operation on the retained result.
+/// Determine eligible types from the same preceding set of services, independent of iteration order.
+fn infer_retained_results(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decided: &BTreeSet<&str>) {
+    let available = |f: &Function| !decided.contains(f.path.as_str());
+    let primary = service_name(classifier);
+    let mut retained = BTreeMap::new();
+    for consumer in functions.iter().filter(|f| available(f)) {
+        let Some(source) = consumer.owner.as_deref() else { continue };
+        if retained.contains_key(source) { continue; }
+        let Some(name) = classifier.retained_result_name(consumer) else { continue };
+        if name == primary { continue; }
+        let mut trial = classifier.clone();
+        trial.retain_result(source, name);
+        let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
+        let emitter = Emitter::new(&context);
+        let usable = |f: &Function| {
+            if trial.classify(f).class == Class::Automatic && let Ok(Planned::Member(member)) = emitter.member(f) { Some(member) } else { None }
+        };
+        if usable(consumer).is_none() { continue; }
+        let produced = functions.iter().filter(|f| available(f) && matches!(f.receiver, Receiver::None | Receiver::Shared)).any(|f| {
+            if f.receiver == Receiver::Shared && f.owner.as_deref() == Some(source) { return false; }
+            let Some(output) = f.output.as_ref() else { return false };
+            if owned_target(&trial.resolve_type(output), f.owner.as_deref(), renderer).is_none_or(|(path, _)| path != source) {
+                return false;
+            }
+            usable(f).is_some_and(|m| m.owned_type.as_ref().is_some_and(|(ty, _)| ty == name) && !m.owned_inputs.contains_key(name))
+        });
+        if produced { retained.insert(source, name.to_owned()); }
+    }
+    for (source, name) in retained {
+        classifier.retain_result(source, &name);
+    }
 }
 
 /// The verdict for an item decided `rebuilt`: a `&mut self` method of a keyed type is no longer
@@ -895,9 +933,8 @@ impl Emitter<'_> {
         Some((self.owned_name(&canonical).ok()?, self.owned_rust_type(&canonical), result))
     }
 
-    /// Moves a source owned service into a constructor of the primary handle service.
-    /// The moved wrapper remains valid for destruction but has no inner Rust value.
-    fn owned_into_handle(&self, function: &Function, path: &str, result: FactoryResult) -> Result<Planned, String> {
+    /// Moves a source owned service into a constructor. The source wrapper remains valid for destruction.
+    fn owned_conversion(&self, function: &Function, path: &str, result: FactoryResult, destination: Option<(String, String)>) -> Result<Planned, String> {
         let source_name = self.owned_name(path)?;
         let owner_name = fresh_parameter(function, "owner_".to_owned(), &[]);
         let mut declarations = vec![format!("{owner_name}: &mut {source_name}")];
@@ -913,14 +950,19 @@ impl Emitter<'_> {
             arguments.push(argument(&name, &input.conv, &owner_name, "", &mut setup));
         }
         let call = format!("{owner_name}.inner.take().expect(\"owned Rust object already consumed\").{}({})", raw(&function.name), arguments.join(", "));
-        let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service));
-        let name = escaped(&format!("{}_{}", snake(&source_name), function.name));
-        let source = wrapper(Place::Service, &function.path, &name, &declarations, returns, &consuming, &setup, &holder, &self.requirements.borrow());
+        let (place, store, rank) = if destination.is_some() {
+            (Place::Owned, "Some".to_owned(), 21)
+        } else {
+            (Place::Service, format!("runtime::{}::from", self.service), if result.optional { 8 } else { 0 })
+        };
+        let (returns, holder) = result.wrap(&call, &store);
+        let target = destination.as_ref().map_or(self.service.as_str(), |(name, _)| name.as_str());
+        let name = escaped(&factory_name(format!("{}_{}", snake(&source_name), function.name), target));
+        let source = wrapper(place, &function.path, &name, &declarations, returns, &consuming, &setup, &holder, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         let mut owned_inputs = self.used_owned.take();
         owned_inputs.insert(source_name, self.owned_rust_type(path));
-        let rank = if result.optional { 8 } else { 0 };
-        Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs, requires_handle: false, name, rank, path: function.path.clone(), source, mirrors, requirements, tuples })))
+        Ok(Planned::Member(Box::new(Member { place, owned_type: destination, owned_inputs, requires_handle: false, name, rank, path: function.path.clone(), source, mirrors, requirements, tuples })))
     }
     /// A shared method on a mapped service may manufacture a separate owned object.
     /// The source service is only borrowed while constructing the detached result.
@@ -947,7 +989,7 @@ impl Emitter<'_> {
         let call = format!("{source_name}.inner.{accessor}().{}({})", raw(&function.name), arguments.join(", "));
         let (returns, output) = result.wrap(&call, "Some");
         self.requirements.borrow_mut().cloned_result = result.cloned;
-        let method_name = escaped(&format!("{}_{}", snake(last_segment(owner)), function.name));
+        let method_name = escaped(&factory_name(format!("{}_{}", snake(last_segment(owner)), function.name), &name));
         let source = wrapper(Place::Owned, &function.path, &method_name, &declarations, returns, &consuming, &setup, &output, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         Ok(Planned::Member(Box::new(Member {
@@ -963,7 +1005,7 @@ impl Emitter<'_> {
         if function.receiver == Receiver::Value
             && let Some(result) = function.output.as_ref().and_then(|output| self.handle_result(function, output))
         {
-            return self.owned_into_handle(function, path, result);
+            return self.owned_conversion(function, path, result, None);
         }
         let service_name = self.owned_name(path)?;
         let rust_type = self.owned_rust_type(path);
@@ -1125,6 +1167,10 @@ impl Emitter<'_> {
         let function = &self.context.classifier.transparent(declared);
         self.reset();
         if let Some(path) = [&function.owner, &function.owner_public].into_iter().flatten().find(|path| self.mapping(path) == Some(Mapping::Owned)) {
+            if let Some(target) = self.context.classifier.transfer_target(declared) {
+                let destination = (self.owned_name(&target)?, self.owned_rust_type(&target));
+                return self.owned_conversion(function, path, FactoryResult { fallible: false, optional: false, cloned: false }, Some(destination));
+            }
             let inferred = self.context.classifier.inferred_service_path(path).is_some();
             let self_result = function.output.as_ref().and_then(|ty| factory_target(ty, Some(path), declared, self.context.classifier, self.context.renderer))
                 .filter(|(target, _)| target == path).map(|(_, result)| result);
@@ -1268,17 +1314,13 @@ impl Emitter<'_> {
         let (place, name, receiver, returns, value) = if let Some(result) = constructor {
             self.requirements.borrow_mut().cloned_result = result.cloned;
             let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service));
-            let name = if (secondary_factory || result.optional || result.cloned) && pascal(&member_name) == self.service { format!("from_{member_name}") } else { member_name };
+            let name = if secondary_factory || result.optional || result.cloned { factory_name(member_name, &self.service) } else { member_name };
             (Place::Service, escaped(&name), "", returns.to_owned(), holder)
         } else if let Some((destination, _, result)) = &owned_constructor {
             self.requirements.borrow_mut().cloned_result = result.cloned;
             let (returns, holder) = result.wrap(&call, "Some");
-            let name = if rebuilt_factory {
-                // A factory and its enclosing type must have distinct managed names.
-                if pascal(&member_name) == *destination { format!("from_{member_name}") } else { member_name }
-            } else {
-                free_name(&function.path, mirror_member)
-            };
+            let member = if rebuilt_factory { member_name } else { free_name(&function.path, mirror_member) };
+            let name = factory_name(member, destination);
             (Place::Owned, escaped(&name), "", returns.to_owned(), holder)
         } else {
             let unit = Type::Tuple(Vec::new());
@@ -2827,6 +2869,11 @@ fn fresh_parameter(function: &Function, mut name: String, reserved: &[&str]) -> 
         name.push('_');
     }
     name
+}
+
+/// A factory and its enclosing type must have distinct managed names.
+fn factory_name(member: String, destination: &str) -> String {
+    if pascal(&member) == destination { format!("from_{member}") } else { member }
 }
 
 /// `head_prior_names` becomes `HeadPriorNames`.

@@ -1016,7 +1016,11 @@ impl<'a> Classifier<'a> {
     }
 
     pub(crate) fn infer_service(&mut self, canonical: &str, name: Option<&str>, use_default: bool) {
-        self.types.insert(canonical.to_owned(), self.implementations.services[canonical].0.clone());
+        self.infer_as(canonical, self.implementations.services[canonical].0.clone(), name, use_default);
+    }
+
+    fn infer_as(&mut self, canonical: &str, mapping: Mapping, name: Option<&str>, use_default: bool) {
+        self.types.insert(canonical.to_owned(), mapping);
         self.inferred_services.insert(canonical.to_owned(), (name.map(str::to_owned), use_default));
     }
 
@@ -1042,7 +1046,10 @@ impl<'a> Classifier<'a> {
 
     /// Use the reachable Rust path even when a private module defines an inferred service.
     pub(crate) fn inferred_service_path(&self, canonical: &str) -> Option<&str> {
-        self.inferred_services.contains_key(canonical).then(|| self.implementations.services[canonical].1.as_str())
+        self.inferred_services.get(canonical)?;
+        self.implementations.services.get(canonical).map(|(_, path)| path.as_str())
+            .or_else(|| self.implementations.enum_def(canonical).map(|def| def.public.as_str()))
+            .or_else(|| self.implementations.struct_def(canonical).map(|def| def.public.as_str()))
     }
 
     pub(crate) fn is_inferred_service(&self, name: &str) -> bool {
@@ -1501,6 +1508,59 @@ impl<'a> Classifier<'a> {
         [&function.owner, &function.owner_public].into_iter().flatten().find_map(|path| self.types.get(path).cloned())
     }
 
+    /// A direct move into a separate concrete, already available owned service.
+    pub(crate) fn transfer_target(&self, function: &Function) -> Option<String> {
+        if function.receiver != Receiver::Value || !function.params.is_empty() || function.has_other_bounds
+            || !function.generics.is_empty() || !function.consts.is_empty() { return None; }
+        let source = function.owner.as_deref()?;
+        let Type::ResolvedPath(path) = function.output.as_ref()? else { return None };
+        let target = self.renderer.path(path);
+        (target != source && matches!(plain_args(path), Some([])) && self.types.get(&target) == Some(&Mapping::Owned)
+            && self.implementations.is_concrete_value(source) && self.implementations.is_concrete_value(&target)).then_some(target)
+    }
+
+    /// A root type eligible for native ownership because a consumer can use its hidden state.
+    /// Keep public records as data whenever either direction already works.
+    pub(crate) fn retained_result_name(&self, function: &Function) -> Option<&str> {
+        let source = function.owner.as_deref()?;
+        let facts = self.implementations;
+        if self.types.contains_key(source) || self.has_opaque_data_conversion(source) || !facts.is_concrete_value(source)
+            || facts.shareable_types.get(source) != Some(&0) || source.split("::").next() != facts.root.as_deref() { return None; }
+        match function.receiver {
+            Receiver::Value => {
+                let target = self.transfer_target(function)?;
+                if !facts.enum_def(source)?.variants.iter().flat_map(|v| v.fields.types()).any(|ty|
+                    matches!(ty, Type::ResolvedPath(path) if matches!(plain_args(path), Some([])) && self.renderer.path(path) == target)) {
+                    return None;
+                }
+            }
+            Receiver::Shared if function.scoped_receiver && function.params.is_empty() && !function.has_other_bounds
+                && function.generics.is_empty() && function.consts.is_empty() => {
+                let def = facts.struct_def(source)?;
+                let output = function.output.as_ref()?;
+                let scalar = match output {
+                    Type::ResolvedPath(path) if self.renderer.path(path) == "core::option::Option" => {
+                        let [GenericArg::Type(inner)] = plain_args(path)? else { return None };
+                        inner
+                    }
+                    other => other,
+                };
+                if !matches!(scalar, Type::Primitive(name) if PRIMITIVES.contains(&name.as_str())) || def.fields.is_empty()
+                    || self.recorded(source, def, function, Position::Output).is_ok()
+                    || self.recorded(source, def, function, Position::Input).is_ok() { return None; }
+            }
+            _ => return None,
+        }
+        let name = facts.mirror(source)?;
+        let claimed = self.types.iter().any(|(path, mapping)| matches!(mapping, Mapping::Owned | Mapping::Shared | Mapping::Handle)
+            && self.service_name(path).as_deref() == Some(name));
+        (!claimed).then_some(name)
+    }
+
+    pub(crate) fn retain_result(&mut self, source: &str, name: &str) {
+        self.infer_as(source, Mapping::Owned, Some(name), false);
+    }
+
     /// A detached result may outlive a receiver rebuilt for this one call.
     pub(crate) fn rebuilt_factory_receiver(&self, function: &Function) -> bool {
         function.receiver == Receiver::Shared && function.scoped_receiver && !function.has_other_bounds
@@ -1518,6 +1578,7 @@ impl<'a> Classifier<'a> {
             (Receiver::Shared | Receiver::Exclusive, Some(Mapping::Owned)) => Ok(()),
             (Receiver::Value, Some(Mapping::Owned)) if function.output.as_ref().is_some_and(|output| {
                 function.owner.as_deref().is_some_and(|owner| self.returns_type(output, owner)) || self.returns_handle(output)
+                    || self.transfer_target(function).is_some()
             }) => Ok(()),
             (Receiver::Value | Receiver::Other(_), Some(Mapping::Owned)) => {
                 Err(Reason::new(Category::Receiver, "owned service methods consuming self must return Self"))
