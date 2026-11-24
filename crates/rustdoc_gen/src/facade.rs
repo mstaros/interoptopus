@@ -771,15 +771,22 @@ fn infer_field_results(classifier: &mut Classifier<'_>, renderer: &Renderer, fun
     }
     let mut retained = Vec::new();
     for (source, producers) in producers {
-        let Some((name, fields)) = classifier.record_field_service(&source, producers[0]) else { continue };
-        if name == service_name(classifier) || classifier.is_inferred_service(name) { continue; }
-        let name = name.to_owned();
         let mut trial = classifier.clone();
-        trial.retain_result(&source, &name);
+        let shared = classifier.mapping(&source) == Some(Mapping::Shared);
+        let (name, fields) = if shared {
+            let (Some(name), Some(fields)) = (classifier.service_name(&source), classifier.shared_record_fields(&source)) else { continue };
+            (name, fields)
+        } else {
+            let Some((name, fields)) = classifier.record_field_service(&source, producers[0]) else { continue };
+            if name == service_name(classifier) || classifier.is_inferred_service(name) { continue; }
+            trial.retain_result(&source, name);
+            (name.to_owned(), fields)
+        };
         let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
         let emitter = Emitter::new(&context);
-        let factories = emitter.factory_names(&producers, &name);
+        let mut factories = emitter.factory_names(&producers, &name);
         if factories.is_empty() { continue; }
+        if shared { factories.insert("CloneShared".to_owned()); }
         let mut members = BTreeMap::<String, Vec<(String, Type)>>::new();
         for (field, ty) in fields {
             let member = pascal(&mirror_field(&field));
@@ -791,7 +798,7 @@ fn infer_field_results(classifier: &mut Classifier<'_>, renderer: &Renderer, fun
         if !fields.is_empty() { retained.push((source, name, fields)); }
     }
     for (source, name, fields) in retained {
-        classifier.retain_result(&source, &name);
+        if classifier.mapping(&source).is_none() { classifier.retain_result(&source, &name); }
         classifier.retained_fields.insert(source, fields);
     }
 }
@@ -1226,7 +1233,10 @@ impl Emitter<'_> {
         let native = self.owned_rust_type(record);
         let name = mirror_field(field);
         let path = format!("{native}::{field}");
-        let setup = format!("let field = &self.inner.as_ref().expect(\"owned Rust object already consumed\").{};", raw(field));
+        let record = if self.context.classifier.mapping(record) == Some(Mapping::Shared) {
+            "std::ops::Deref::deref(std::sync::Arc::as_ref(self.inner.as_ref().expect(\"shared value already consumed\")))"
+        } else { "self.inner.as_ref().expect(\"owned Rust object already consumed\")" };
+        let setup = format!("let field = &{record}.{};", raw(field));
         // Member and mirror tuple names end in Tuple. Keep getter tuples distinct, including
         // when two owner/field pairs or an existing public type would claim the same name.
         let stem = format!("{owner}{}Field", pascal(&name));

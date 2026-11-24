@@ -451,6 +451,8 @@ pub struct Implementations {
     deref_targets: BTreeMap<String, String>,
     /// Concrete services implementing unconditional Deref, indexed by the exact target type.
     deref_sources: BTreeMap<String, BTreeSet<String>>,
+    /// Whether every documented definition dereferences to its own type argument for the whole domain.
+    argument_derefs: BTreeMap<String, bool>,
     /// The concrete primitive `Flags::Bits` type of a bitflags implementation.
     flag_bits: BTreeMap<String, String>,
     /// Types declared with generic parameters, and whether any of those are lifetimes.
@@ -467,6 +469,8 @@ pub struct Implementations {
     pub(crate) dependency_inherent: BTreeMap<String, Vec<Function>>,
     /// Concrete dependency records with fields that can be borrowed, and their public paths.
     field_records: BTreeMap<String, (String, BTreeSet<String>)>,
+    /// Readable fields on single-parameter record definitions, including records outside the root's re-exports.
+    generic_field_records: BTreeMap<String, BTreeSet<String>>,
     /// Candidate service representations and their public Rust paths.
     services: BTreeMap<String, (Mapping, String)>,
     /// Documented types that are `Send + Sync + 'static` when all their type arguments are.
@@ -698,14 +702,22 @@ impl Implementations {
 
     fn add_struct(&mut self, krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struct, canonical: String, public: &str) {
         let dependency = canonical.split("::").next() != self.root.as_deref();
+        if structure.generics.params.len() == 1 {
+            let proven = item.deprecation.is_none() && derefs_to_argument(krate, renderer, item.id, structure);
+            self.argument_derefs.entry(canonical.clone()).and_modify(|prior| *prior &= proven).or_insert(proven);
+        }
         if let Some(def) = struct_def(krate, renderer, item, structure, public) {
-            if dependency && item.deprecation.is_none() && structure.generics.params.is_empty()
+            if item.deprecation.is_none() && (def.sole_type_parameter.is_some() || (dependency && structure.generics.params.is_empty()))
                 && !item.attrs.iter().any(|attr| matches!(attr, Attribute::Repr(repr) if repr.packed.is_some()))
                 && let StructKind::Plain { fields, .. } = &structure.kind
             {
                 let readable = fields.iter().filter_map(|id| krate.index.get(id))
                     .filter(|field| field.deprecation.is_none()).filter_map(|field| field.name.clone()).collect();
-                self.field_records.insert(canonical.clone(), (public.to_owned(), readable));
+                if def.sole_type_parameter.is_some() {
+                    self.generic_field_records.insert(canonical.clone(), readable);
+                } else {
+                    self.field_records.insert(canonical.clone(), (public.to_owned(), readable));
+                }
             }
             self.structs.insert(canonical, def);
         } else if structure.generics.params.is_empty() && has_hidden_state(krate, structure) {
@@ -1703,6 +1715,29 @@ impl<'a> Classifier<'a> {
         (!fields.is_empty()).then_some((name, fields))
     }
 
+    /// Copy documented fields through `Arc<Wrapper<Record<T>>>` without naming the record in the facade.
+    pub(crate) fn shared_record_fields(&self, source: &str) -> Option<Vec<(String, Type)>> {
+        let facts = self.implementations;
+        let alias = self.inferred_service_path(source)?;
+        let Type::ResolvedPath(wrapper) = facts.shared_pointee(source)? else { return None };
+        if facts.argument_derefs.get(&wrapper.path) != Some(&true) { return None; }
+        let [GenericArg::Type(Type::ResolvedPath(record))] = plain_args(&wrapper)? else { return None };
+        if self.mapping(&wrapper.path).is_some() || self.mapping(&record.path).is_some() { return None; }
+        let [GenericArg::Type(value)] = plain_args(record)? else { return None };
+        let def = facts.struct_def(&record.path)?;
+        let readable = facts.generic_field_records.get(&record.path)?;
+        let bindings = BTreeMap::from([(def.sole_type_parameter.clone()?, value.clone())]);
+        let public = facts.path_from_root(&def.public);
+        let mut fields = Vec::new();
+        for (field, ty) in &def.fields {
+            if !readable.contains(field) || [Some(alias), Some(&def.public), Some(&record.path), public.as_deref()]
+                .into_iter().flatten().any(|path| self.exclude_paths.iter().any(|prefix| is_under(&format!("{path}::{field}"), prefix))) { continue; }
+            let ty = substitute(ty, &bindings);
+            if self.copyable_field(&ty, &mut BTreeSet::new()) { fields.push((field.clone(), ty)); }
+        }
+        (!fields.is_empty()).then_some(fields)
+    }
+
     /// A retained field must copy in full through a shared borrow, including every nested field.
     fn copyable_field(&self, ty: &Type, visiting: &mut BTreeSet<String>) -> bool {
         match ty {
@@ -2500,6 +2535,27 @@ pub fn plain_args(path: &Path) -> Option<&[GenericArg]> {
         Some(GenericArgs::AngleBracketed { args, constraints }) if constraints.is_empty() => Some(args),
         _ => None,
     }
+}
+
+/// A single standard Deref impl for Wrapper<P> with Target = P. Any extra obligation could specialize the impl.
+fn derefs_to_argument(krate: &Crate, renderer: &Renderer, owner: Id, def: &Struct) -> bool {
+    let [formal] = def.generics.params.as_slice() else { return false };
+    let GenericParamDefKind::Type { bounds: declared, .. } = &formal.kind else { return false };
+    // An outer public field can take precedence over a field on its deref target.
+    if let StructKind::Plain { fields, .. } = &def.kind
+        && fields.iter().any(|id| krate.index.get(id).is_some_and(|f| matches!(f.visibility, rustdoc_types::Visibility::Public))) { return false; }
+    let mut impls = def.impls.iter().filter_map(|id| match &krate.index.get(id)?.inner {
+        ItemEnum::Impl(imp) if imp.trait_.as_ref().is_some_and(|p| renderer.path(p) == DEREF && matches!(plain_args(p), Some([]))) => Some(imp),
+        _ => None,
+    });
+    let Some(imp) = impls.next() else { return false };
+    if impls.next().is_some() || imp.is_negative || imp.is_synthetic || imp.blanket_impl.is_some() { return false; }
+    let (Type::ResolvedPath(path), [param]) = (&imp.for_, imp.generics.params.as_slice()) else { return false };
+    let GenericParamDefKind::Type { bounds, .. } = &param.kind else { return false };
+    if path.id != owner || !matches!(plain_args(path), Some([GenericArg::Type(Type::Generic(name))]) if name == &param.name)
+        || bounds != declared || imp.generics.where_predicates != def.generics.where_predicates { return false; }
+    imp.items.iter().filter_map(|id| krate.index.get(id)).any(|i| i.name.as_deref() == Some("Target")
+        && matches!(&i.inner, ItemEnum::AssocType { type_: Some(Type::Generic(name)), .. } if name == &param.name))
 }
 
 /// An impl for the whole type, with at most `Send` or `Sync` obligations on its type parameters.

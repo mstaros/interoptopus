@@ -301,6 +301,12 @@ fn main() {
     let retained = std::sync::Arc::clone(&copy);
     drop(copy);
     println!("shared_detached={}", demo::shared_token_count(&retained));
+    for empty in [true, false] {
+        let snapshot = demo::reading_snapshot(empty);
+        let kept = std::sync::Arc::clone(&snapshot);
+        drop(snapshot);
+        println!("shared_fields={}:{}:{}", kept.label, kept.left.value, csv(&kept.left.bytes));
+    }
 }
 "#;
 
@@ -840,6 +846,16 @@ static class Program
         using var retained = SharingToken.CloneShared(copy);
         copy.Dispose();
         Console.WriteLine("shared_detached=" + Interop.demo_shared_token_count(retained).AsOk().ToString(CultureInfo.InvariantCulture));
+        foreach (bool empty in new[] { true, false })
+        {
+            using var snapshot = ReadingSnapshot.DemoReadingSnapshot(empty);
+            using var kept = ReadingSnapshot.CloneShared(snapshot);
+            snapshot.Dispose();
+            using var reading = kept.Left();
+            var label = kept.Label();
+            kept.Dispose();
+            Console.WriteLine($"shared_fields={label}:{reading.value_}:{Csv(reading.bytes.ToArray())}");
+        }
     }
 }
 "#;

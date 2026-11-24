@@ -1553,6 +1553,10 @@ pub fn unsupported_sorted_values() -> std::collections::BTreeSet<OpaqueSortedVal
 }
 mod sharing {
     pub struct Snapshot<T>(pub T);
+    impl<U> std::ops::Deref for Snapshot<U> {
+        type Target = U;
+        fn deref(&self) -> &U { &self.0 }
+    }
     pub(super) fn share<T>(value: T) -> std::sync::Arc<Snapshot<T>> { std::sync::Arc::new(Snapshot(value)) }
     pub type Token = std::sync::Arc<Snapshot<super::Settings>>;
     pub type LocalSnapshot = std::sync::Arc<Snapshot<super::OpaqueSortedValue>>;
@@ -1561,6 +1565,12 @@ mod sharing {
 }
 pub use sharing::{BorrowedSnapshot, ExistingOnly, LocalSnapshot, Snapshot, Token};
 pub type ProducedSettings = std::sync::Arc<Snapshot<u32>>;
+pub type ReadingSnapshot = std::sync::Arc<Snapshot<MixedSlots<gauges::Reading>>>;
+
+pub fn reading_snapshot(empty: bool) -> ReadingSnapshot {
+    let left = gauges::Reading { value: -3, bytes: if empty { vec![] } else { vec![0, 255] }, note: None };
+    sharing::share(MixedSlots { left, label: if empty { 2 } else { 9 } })
+}
 
 pub fn create_shared_token() -> sharing::Token {
     sharing::share(produced::Settings::from_repo())
@@ -2330,7 +2340,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (184, 144),
+            (185, 144),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -2382,6 +2392,7 @@ impl Local {
         assert!(source.contains("pub fn update_ledger(&self, target: &mut Ledger)"));
         assert!(source.contains("inner: Option<demo::Settings>"), "inferred services use the exported Rust path: {source}");
         assert!(source.contains("pub struct SharingToken { inner: Option<demo::Token> }"), "the shared service uses the reachable alias: {source}");
+        assert!(source.contains("Wraps `demo::ReadingSnapshot::left`") && source.contains("Wraps `demo::ReadingSnapshot::label`"));
         assert!(source.contains("pub fn clone_shared(source: &Self) -> ffi::Result<Self, runtime::Error>"), "reference cloning must be explicit: {source}");
         assert!(source.contains("std::sync::Arc::clone(source.inner.as_ref()"), "only Arc is cloned, not its pointee: {source}");
         assert!(source.contains("pub fn repo_shared_token(source_: &Repo) -> ffi::Result<Self, runtime::Error>"), "factory returns shared service: {source}");
