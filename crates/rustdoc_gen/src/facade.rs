@@ -146,6 +146,8 @@ use crate::surface::{Function, Receiver};
 
 /// The std text type, which `string` maps unchanged.
 const STRING: &str = "alloc::string::String";
+/// Borrow the target of a retained Arc's documented, single-argument Deref wrapper.
+const SHARED_DEREF: &str = "std::ops::Deref::deref(std::sync::Arc::as_ref(self.inner.as_ref().expect(\"shared value already consumed\")))";
 
 const OS_STR_INPUT: &str = r#"
 
@@ -714,7 +716,8 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
     for f in functions.iter().filter(|f| !decided.contains(f.path.as_str())) {
         let Some(output) = &f.output else { continue };
         let Some((source, _)) = factory_target(&lookup.resolve_type(output), f.owner.as_deref(), f, &lookup, renderer) else { continue };
-        if facts.dependency_inherent.contains_key(&source) && !classifier.has_opaque_data_conversion(&source)
+        if (facts.dependency_inherent.contains_key(&source) || classifier.mapping(&source) == Some(Mapping::Shared))
+            && !classifier.has_opaque_data_conversion(&source)
             && (classifier.mapping(&source).is_none() || classifier.inferred_service_path(&source).is_some()) {
             producers.entry(source).or_default().push(f);
         }
@@ -737,7 +740,11 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
         if factories.is_empty() { continue; }
         if trial.uses_default_constructor(&name) { factories.insert("Default".to_owned()); }
         let mut methods = BTreeMap::<String, Vec<Function>>::new();
-        for f in facts.dependency_methods(&source) {
+        let readers = if classifier.mapping(&source) == Some(Mapping::Shared) {
+            factories.insert("CloneShared".to_owned());
+            trial.shared_dependency_readers(&source)
+        } else { facts.dependency_methods(&source) };
+        for f in readers {
             if !trial.dependency_method_output(&f) || emitter.callable_member(&f).is_none() { continue; }
             let member = pascal(&escaped(&f.name));
             if available_service_member(&member, &name, &factories) {
@@ -1193,7 +1200,8 @@ impl Emitter<'_> {
             let borrow = if receiver == "&mut self" { "as_mut" } else { "as_ref" };
             let inner = format!("self.inner.{borrow}().expect(\"owned Rust object already consumed\")");
             let call = if let Some(owner) = &function.deref_owner {
-                format!("{owner}::{method}(std::ops::Deref::deref({inner}))")
+                let target = if self.mapping(path) == Some(Mapping::Shared) { SHARED_DEREF.to_owned() } else { format!("std::ops::Deref::deref({inner})") };
+                format!("{owner}::{method}({target})")
             } else { format!("{inner}.{call}") };
             let unit = Type::Tuple(Vec::new());
             *self.current.borrow_mut() = (function.name.clone(), item_path(&function.path).to_owned());
@@ -1234,7 +1242,7 @@ impl Emitter<'_> {
         let name = mirror_field(field);
         let path = format!("{native}::{field}");
         let record = if self.context.classifier.mapping(record) == Some(Mapping::Shared) {
-            "std::ops::Deref::deref(std::sync::Arc::as_ref(self.inner.as_ref().expect(\"shared value already consumed\")))"
+            SHARED_DEREF
         } else { "self.inner.as_ref().expect(\"owned Rust object already consumed\")" };
         let setup = format!("let field = &{record}.{};", raw(field));
         // Member and mirror tuple names end in Tuple. Keep getter tuples distinct, including
@@ -1358,7 +1366,9 @@ impl Emitter<'_> {
     fn plan_member(&self, declared: &Function) -> Result<Planned, String> {
         let function = &self.context.classifier.transparent(declared);
         self.reset();
-        if let Some(path) = [&function.owner, &function.owner_public].into_iter().flatten().find(|path| self.mapping(path) == Some(Mapping::Owned)) {
+        if let Some(path) = [&function.owner, &function.owner_public].into_iter().flatten().find(|path| {
+            self.mapping(path) == Some(Mapping::Owned) || (function.deref_owner.is_some() && self.mapping(path) == Some(Mapping::Shared))
+        }) {
             if let Some(target) = self.context.classifier.transfer_target(declared) {
                 let destination = (self.owned_name(&target)?, self.owned_rust_type(&target));
                 return self.owned_conversion(function, path, FactoryResult { fallible: false, optional: false, cloned: false }, Some(destination));

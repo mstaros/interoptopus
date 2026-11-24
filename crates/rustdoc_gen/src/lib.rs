@@ -1566,6 +1566,11 @@ mod sharing {
 pub use sharing::{BorrowedSnapshot, ExistingOnly, LocalSnapshot, Snapshot, Token};
 pub type ProducedSettings = std::sync::Arc<Snapshot<u32>>;
 pub type ReadingSnapshot = std::sync::Arc<Snapshot<MixedSlots<gauges::Reading>>>;
+pub type MarkSnapshot = std::sync::Arc<Snapshot<gauges::Mark>>;
+pub fn mark_snapshot() -> MarkSnapshot { sharing::share(gauges::Mark::sample()) }
+impl Snapshot<gauges::Mark> {
+    pub fn label(&self, fallback: u8) -> u8 { fallback }
+}
 
 pub fn reading_snapshot(empty: bool) -> ReadingSnapshot {
     let left = gauges::Reading { value: -3, bytes: if empty { vec![] } else { vec![0, 255] }, note: None };
@@ -2340,7 +2345,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (185, 144),
+            (186, 145),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -2352,6 +2357,10 @@ impl Local {
             "the handle stores the result of the rebuilt receiver's method");
         assert!(!source.contains("pub fn permanent(") && !source.contains("pub fn unchecked("));
         assert!(source.contains("demo::gauges::Scale::raw_level(std::ops::Deref::deref("));
+        assert!(source.contains("Wraps `demo::MarkSnapshot::octets`") && source.contains("Wraps `demo::MarkSnapshot::raw_level`"));
+        for name in ["label", "next_level", "clear", "permanent", "unchecked"] {
+            assert!(!source.contains(&format!("Wraps `demo::MarkSnapshot::{name}`")));
+        }
         for name in ["next_level", "clear", "permanent", "unchecked"] {
             assert!(!source.contains(&format!("Wraps `demo::gauges::Mark::{name}`")), "ineligible delegated method {name}");
         }

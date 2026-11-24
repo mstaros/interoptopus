@@ -307,6 +307,13 @@ fn main() {
         drop(snapshot);
         println!("shared_fields={}:{}:{}", kept.label, kept.left.value, csv(&kept.left.bytes));
     }
+    let mark = demo::mark_snapshot();
+    let copy = std::sync::Arc::clone(&mark);
+    drop(mark);
+    let bytes = copy.octets().to_vec();
+    let level = copy.raw_level();
+    drop(copy);
+    println!("shared_readers={level}:{}", csv(&bytes));
 }
 "#;
 
@@ -856,6 +863,13 @@ static class Program
             kept.Dispose();
             Console.WriteLine($"shared_fields={label}:{reading.value_}:{Csv(reading.bytes.ToArray())}");
         }
+        using var markSnapshot = MarkSnapshot.DemoMarkSnapshot();
+        using var markCopy = MarkSnapshot.CloneShared(markSnapshot);
+        markSnapshot.Dispose();
+        using var markBytes = markCopy.Octets();
+        var markLevel = markCopy.RawLevel();
+        markCopy.Dispose();
+        Console.WriteLine($"shared_readers={markLevel}:{Csv(markBytes.ToArray())}");
     }
 }
 "#;

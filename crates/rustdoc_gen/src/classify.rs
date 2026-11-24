@@ -451,8 +451,8 @@ pub struct Implementations {
     deref_targets: BTreeMap<String, String>,
     /// Concrete services implementing unconditional Deref, indexed by the exact target type.
     deref_sources: BTreeMap<String, BTreeSet<String>>,
-    /// Whether every documented definition dereferences to its own type argument for the whole domain.
-    argument_derefs: BTreeMap<String, bool>,
+    /// Unconditional derefs to the wrapper's sole type argument, with inherent names that shadow its readers.
+    argument_derefs: BTreeMap<String, Option<BTreeSet<String>>>,
     /// The concrete primitive `Flags::Bits` type of a bitflags implementation.
     flag_bits: BTreeMap<String, String>,
     /// Types declared with generic parameters, and whether any of those are lifetimes.
@@ -703,8 +703,16 @@ impl Implementations {
     fn add_struct(&mut self, krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struct, canonical: String, public: &str) {
         let dependency = canonical.split("::").next() != self.root.as_deref();
         if structure.generics.params.len() == 1 {
-            let proven = item.deprecation.is_none() && derefs_to_argument(krate, renderer, item.id, structure);
-            self.argument_derefs.entry(canonical.clone()).and_modify(|prior| *prior &= proven).or_insert(proven);
+            let entry = self.argument_derefs.entry(canonical.clone()).or_insert_with(|| Some(BTreeSet::new()));
+            if item.deprecation.is_some() || !derefs_to_argument(krate, renderer, item.id, structure) {
+                *entry = None;
+            } else if let Some(names) = entry {
+                for imp in structure.impls.iter().filter_map(|id| krate.index.get(id)) {
+                    if let ItemEnum::Impl(imp) = &imp.inner && imp.trait_.is_none() {
+                        names.extend(imp.items.iter().filter_map(|id| krate.index.get(id)?.name.as_deref()).map(pascal));
+                    }
+                }
+            }
         }
         if let Some(def) = struct_def(krate, renderer, item, structure, public) {
             if item.deprecation.is_none() && (def.sole_type_parameter.is_some() || (dependency && structure.generics.params.is_empty()))
@@ -1715,15 +1723,40 @@ impl<'a> Classifier<'a> {
         (!fields.is_empty()).then_some((name, fields))
     }
 
+    /// The target and shadowed method names of the documented deref under an Arc alias.
+    fn shared_deref_target(&self, source: &str) -> Option<(Path, &BTreeSet<String>)> {
+        let Type::ResolvedPath(wrapper) = self.implementations.shared_pointee(source)? else { return None };
+        if self.mapping(&wrapper.path).is_some() { return None; }
+        let reserved = self.implementations.argument_derefs.get(&wrapper.path)?.as_ref()?;
+        let [GenericArg::Type(Type::ResolvedPath(target))] = plain_args(&wrapper)? else { return None };
+        Some((target.clone(), reserved))
+    }
+
+    /// A retained Arc may lend its concrete target to the same readers as an owned dependency service.
+    pub(crate) fn shared_dependency_readers(&self, source: &str) -> Vec<Function> {
+        let Some(public) = self.inferred_service_path(source) else { return Vec::new() };
+        let Some((target, reserved)) = self.shared_deref_target(source) else { return Vec::new() };
+        if !matches!(plain_args(&target), Some([])) || (self.mapping(&target.path).is_some() && self.inferred_service_path(&target.path).is_none()) {
+            return Vec::new();
+        }
+        self.implementations.dependency_methods(&target.path).into_iter().filter_map(|mut reader| {
+            if reader.receiver != Receiver::Shared || reserved.contains(&pascal(&reader.name))
+                || self.exclude_paths.iter().any(|prefix| is_under(&reader.path, prefix)) { return None; }
+            reader.deref_owner = reader.deref_owner.or(reader.owner_public);
+            reader.owner = Some(source.to_owned());
+            reader.owner_public = Some(public.to_owned());
+            reader.path = format!("{public}::{}", reader.name);
+            Some(reader)
+        }).collect()
+    }
+
     /// Copy documented fields through `Arc<Wrapper<Record<T>>>` without naming the record in the facade.
     pub(crate) fn shared_record_fields(&self, source: &str) -> Option<Vec<(String, Type)>> {
         let facts = self.implementations;
         let alias = self.inferred_service_path(source)?;
-        let Type::ResolvedPath(wrapper) = facts.shared_pointee(source)? else { return None };
-        if facts.argument_derefs.get(&wrapper.path) != Some(&true) { return None; }
-        let [GenericArg::Type(Type::ResolvedPath(record))] = plain_args(&wrapper)? else { return None };
-        if self.mapping(&wrapper.path).is_some() || self.mapping(&record.path).is_some() { return None; }
-        let [GenericArg::Type(value)] = plain_args(record)? else { return None };
+        let (record, _) = self.shared_deref_target(source)?;
+        if self.mapping(&record.path).is_some() { return None; }
+        let [GenericArg::Type(value)] = plain_args(&record)? else { return None };
         let def = facts.struct_def(&record.path)?;
         let readable = facts.generic_field_records.get(&record.path)?;
         let bindings = BTreeMap::from([(def.sole_type_parameter.clone()?, value.clone())]);
@@ -1839,6 +1872,7 @@ impl<'a> Classifier<'a> {
                 Err(Reason::new(Category::Receiver, "takes the runtime handle by value or wrapped"))
             }
             (Receiver::Shared | Receiver::Exclusive, Some(Mapping::Owned)) => Ok(()),
+            (Receiver::Shared, Some(Mapping::Shared)) if function.deref_owner.is_some() => Ok(()),
             (Receiver::Value, Some(Mapping::Owned)) if function.output.as_ref().is_some_and(|output| {
                 function.owner.as_deref().is_some_and(|owner| self.returns_type(output, owner)) || self.returns_handle(output)
                     || self.transfer_target(function).is_some()

@@ -37,7 +37,7 @@ pub struct Function {
     pub owner: Option<String>,
     /// Public path of the type that owns a method.
     pub owner_public: Option<String>,
-    /// Public type declaring a reader called through the service's direct `Deref` implementation.
+    /// Public type declaring a reader reached through documented `Deref` implementations.
     pub deref_owner: Option<String>,
     /// How the method takes `self`.
     pub receiver: Receiver,
