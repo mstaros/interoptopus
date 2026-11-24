@@ -445,6 +445,8 @@ pub struct Implementations {
     borrowed_parsers: BTreeMap<String, BTreeMap<String, BorrowedParser>>,
     /// `Deref` targets by implementing type.
     deref_targets: BTreeMap<String, String>,
+    /// Concrete services implementing unconditional Deref, indexed by the exact target type.
+    deref_sources: BTreeMap<String, BTreeSet<String>>,
     /// The concrete primitive `Flags::Bits` type of a bitflags implementation.
     flag_bits: BTreeMap<String, String>,
     /// Types declared with generic parameters, and whether any of those are lifetimes.
@@ -604,6 +606,14 @@ impl Implementations {
         };
         if trait_path == DEREF && let Some(target) = associated_type("Target") {
             self.deref_targets.insert(base(&implementer).to_owned(), renderer.ty(target));
+            if !implementation.is_synthetic && implementation.blanket_impl.is_none()
+                && implementation.generics.params.is_empty() && implementation.generics.where_predicates.is_empty()
+                && matches!(plain_args(trait_), Some([]))
+                && let (Type::ResolvedPath(source), Type::ResolvedPath(target)) = (&implementation.for_, target)
+                && matches!(plain_args(source), Some([])) && matches!(plain_args(target), Some([]))
+            {
+                self.deref_sources.entry(renderer.path(target)).or_default().insert(renderer.path(source));
+            }
         }
         if trait_path == "bitflags::traits::Flags"
             && implementation.generics.params.is_empty()
@@ -949,8 +959,8 @@ impl Implementations {
 pub struct Classifier<'a> {
     renderer: &'a Renderer,
     types: BTreeMap<String, Mapping>,
-    /// Canonical service paths and whether the constructor is supplied by `Default`.
-    inferred_services: BTreeMap<String, bool>,
+    /// Canonical paths, chosen FFI names, and whether the constructor uses `Default`.
+    inferred_services: BTreeMap<String, (Option<String>, bool)>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -996,7 +1006,7 @@ impl<'a> Classifier<'a> {
                     continue;
                 }
             }
-            lookup.infer_service(path, false);
+            lookup.infer_service(path, None, false);
         }
         lookup
     }
@@ -1005,9 +1015,13 @@ impl<'a> Classifier<'a> {
         self.implementations.resolve_mapped(ty, self.renderer, &self.types)
     }
 
-    pub(crate) fn infer_service(&mut self, canonical: &str, use_default: bool) {
+    pub(crate) fn infer_service(&mut self, canonical: &str, name: Option<&str>, use_default: bool) {
         self.types.insert(canonical.to_owned(), self.implementations.services[canonical].0.clone());
-        self.inferred_services.insert(canonical.to_owned(), use_default);
+        self.inferred_services.insert(canonical.to_owned(), (name.map(str::to_owned), use_default));
+    }
+
+    pub(crate) fn service_name(&self, path: &str) -> Option<String> {
+        self.inferred_services.get(path).and_then(|(name, _)| name.clone()).or_else(|| mirror_name(path))
     }
 
     pub(crate) fn has_default(&self, path: &str) -> bool {
@@ -1015,7 +1029,7 @@ impl<'a> Classifier<'a> {
     }
 
     pub(crate) fn uses_default_constructor(&self, name: &str) -> bool {
-        self.inferred_services.iter().any(|(path, use_default)| *use_default && mirror_name(path).as_deref() == Some(name))
+        self.inferred_services.iter().any(|(path, (_, use_default))| *use_default && self.service_name(path).as_deref() == Some(name))
     }
 
     /// Preserve conversions for opaque types that already cross as data.
@@ -1032,7 +1046,7 @@ impl<'a> Classifier<'a> {
     }
 
     pub(crate) fn is_inferred_service(&self, name: &str) -> bool {
-        self.inferred_services.keys().any(|path| mirror_name(path).as_deref() == Some(name))
+        self.inferred_services.keys().any(|path| self.service_name(path).as_deref() == Some(name))
     }
 
     pub(crate) fn shared_types(&self) -> impl Iterator<Item = &str> {
@@ -1538,6 +1552,27 @@ impl<'a> Classifier<'a> {
         Some((facts.path_from_root(&parser.target_public)?, public))
     }
 
+    /// The sole eligible opaque service that lends this handle method its concrete Deref target.
+    pub(crate) fn deref_source(&self, function: &Function) -> Option<&str> {
+        let [(_, Type::BorrowedRef { lifetime, is_mutable: false, type_ })] = function.params.as_slice() else { return None };
+        let Type::ResolvedPath(path) = type_.as_ref() else { return None };
+        if function.receiver != Receiver::Shared || !function.scoped_receiver || function.has_other_bounds
+            || !function.generics.is_empty() || !function.consts.is_empty() || self.owner_mapping(function) != Some(Mapping::Handle)
+            || lifetime.as_deref().is_some_and(|lt| lt != "'_") || !matches!(plain_args(path), Some([])) { return None; }
+        let target = self.renderer.path(path);
+        let facts = self.implementations;
+        if self.types.contains_key(&target) || self.has_opaque_data_conversion(&target)
+            || facts.services.get(&target)?.0 != Mapping::Owned { return None; }
+        let mut sources = facts.deref_sources.get(&target)?.iter()
+            .filter(|source| facts.services.get(*source).is_some_and(|(mapping, _)| *mapping == Mapping::Owned));
+        let source = sources.next()?;
+        sources.next().is_none().then_some(source.as_str())
+    }
+
+    pub(crate) fn owned_deref_input(&self, function: &Function) -> Option<&str> {
+        self.deref_source(function).filter(|source| self.inferred_services.contains_key(*source))
+    }
+
     /// A separate owned object can be borrowed mutably by a handle method for one call.
     /// A single argument and distinct service types prevent aliasing the exclusive borrow.
     pub(crate) fn mutable_owned_input(&self, function: &Function) -> Option<String> {
@@ -1551,7 +1586,7 @@ impl<'a> Classifier<'a> {
     }
 
     fn input(&self, ty: &Type, function: &Function, independent: bool) -> Result<(), Reason> {
-        if self.mutable_owned_input(function).is_some() { return Ok(()); }
+        if self.mutable_owned_input(function).is_some() || self.owned_deref_input(function).is_some() { return Ok(()); }
         if self.byte_parser(ty, function).is_some() { return Ok(()); }
         if self.slice_reader(ty, function, independent) { return Ok(()); }
         if self.is_os_str_borrow(ty) {
@@ -1671,7 +1706,13 @@ impl<'a> Classifier<'a> {
 
     fn resolved(&self, path: &Path, function: &Function, position: Position) -> Result<(), Reason> {
         let canonical = self.renderer.path(path);
-        match (canonical.as_str(), type_args(path).as_slice()) {
+        let args = type_args(path);
+        if position == Position::Output && !self.types.contains_key(&canonical)
+            && let Some((key, value)) = map_items(&canonical, &args) {
+            self.value(key, function, position)?;
+            return self.value(value, function, position);
+        }
+        match (canonical.as_str(), args.as_slice()) {
             ("core::option::Option" | "alloc::boxed::Box", [inner]) => self.value(inner, function, position),
             ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(()),
             ("alloc::vec::Vec", [inner]) => self.value(inner, function, position),
@@ -1683,12 +1724,6 @@ impl<'a> Classifier<'a> {
             // SmallVec<[T; N]> becomes an owned vector snapshot on output only.
             ("smallvec::SmallVec", [Type::Array { type_: inner, .. }])
                 if position == Position::Output && !self.types.contains_key(&canonical) => self.value(inner, function, position),
-            // An ordered map result is a snapshot of key/value records; inputs are not inferred.
-            ("alloc::collections::btree::map::BTreeMap", [key, value])
-                if position == Position::Output && !self.types.contains_key(&canonical) => {
-                self.value(key, function, position)?;
-                self.value(value, function, position)
-            }
             // A set result becomes an ordered snapshot; set input semantics are not inferred.
             ("alloc::collections::btree::set::BTreeSet", [inner]) if position == Position::Output => {
                 self.value(inner, function, position)
@@ -2112,6 +2147,16 @@ fn from_opaque<'i>(krate: &Crate, renderer: &Renderer, imp: &'i Impl) -> Option<
         _ => false,
     };
     universal.then_some((source, dest))
+}
+
+/// The two payload types of a supported map. Hash state and allocator do not cross the boundary.
+pub fn map_items<'a>(canonical: &str, args: &[&'a Type]) -> Option<(&'a Type, &'a Type)> {
+    match (canonical, args) {
+        ("alloc::collections::btree::map::BTreeMap", [key, value])
+        | ("std::collections::hash::map::HashMap" | "hashbrown::map::HashMap", [key, value] | [key, value, _])
+        | ("hashbrown::map::HashMap", [key, value, _, _]) => Some((*key, *value)),
+        _ => None,
+    }
 }
 
 /// Generic arguments on a type path without associated-type constraints.

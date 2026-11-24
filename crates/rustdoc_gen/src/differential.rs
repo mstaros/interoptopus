@@ -19,6 +19,15 @@ fn main() {
     let level = demo::Level::default();
     println!("level={}", level.current());
     println!("raised={}", level.increment(4).current());
+    for newest in [false, true] {
+        let packet = repo.packet(newest);
+        println!("deref={}", repo.page_value(&packet));
+        for counts in [repo.count_map(newest), repo.totals(newest).counts] {
+            let mut entries = counts.into_iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>();
+            entries.sort();
+            println!("hash={}", entries.join("|"));
+        }
+    }
     let mut ledger = repo.ledger();
     for _ in 0..3 {
         let outcome = if repo.update_ledger(&mut ledger).is_ok() { "ok" } else { "error" };
@@ -247,6 +256,27 @@ static class Program
             Console.WriteLine($"level={level.Current()}");
             level.Increment(4);
             Console.WriteLine($"raised={level.Current()}");
+        }
+        foreach (bool newest in new[] { false, true })
+        {
+            using var packet = Packet.RepoPacket(repo, newest);
+            Console.WriteLine($"deref={repo.PageValue(packet)}");
+            using var counts = repo.CountMap(newest);
+            using var totals = repo.Totals(newest);
+            var direct = new List<string>();
+            for (int i = 0; i < counts.Count; i++) {
+                using var entry = counts[i];
+                direct.Add($"{entry.item0.String}={entry.item1}");
+            }
+            var nested = new List<string>();
+            for (int i = 0; i < totals.counts.Count; i++) {
+                using var entry = totals.counts[i];
+                nested.Add($"{entry.item0.String}={entry.item1}");
+            }
+            foreach (var entries in new[] { direct, nested }) {
+                entries.Sort(StringComparer.Ordinal);
+                Console.WriteLine("hash=" + string.Join("|", entries));
+            }
         }
         using (var ledger = Ledger.RepoLedger(repo))
         {

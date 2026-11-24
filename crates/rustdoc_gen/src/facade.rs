@@ -98,6 +98,9 @@
 //! `Default` implementation. A factory-produced value can also become an owned service
 //! when a method on a separate runtime handle takes it as its sole mutable argument.
 //! The mutation acts directly on the owned value, including when the native method fails.
+//! A factory-produced service may also lend its concrete `Deref` target when rustdoc shows
+//! just one eligible source and the shared borrow lasts for a single handle call.
+//! Hash map results and fields copy their key/value pairs in native iteration order.
 //! A method on an inferred owned service returning `&mut Self` can similarly clone the actual
 //! referent. Its constructor takes the original service mutably and preserves its mutations.
 //! An opaque result with a unique standard `From` conversion to a mapped byte type can be
@@ -129,7 +132,7 @@ use rustdoc_types::{GenericArg, GenericArgs, GenericBound, Path, Type};
 
 use crate::classify::{
     AS_REF_BYTES, Carrier, Class, Classifier, Conversion, DISPLAY, EnumDef, FROM_BYTE_VEC, FROM_BYTES, FROM_STR, HANDLE_PLACEHOLDER, KEY_PLACEHOLDER,
-    Keyed, Mapping, Reason, StructDef, SYSTEM_TIME, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, ffi_integer, plain_args,
+    Keyed, Mapping, Reason, StructDef, SYSTEM_TIME, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, ffi_integer, map_items, plain_args,
 };
 use crate::forbidden::escaped;
 use crate::render::{Renderer, last_segment, type_args};
@@ -299,6 +302,8 @@ struct ConversionRequirements {
     reader_inputs: Vec<String>,
     /// Parameters parsed from complete byte slices through a concrete standard `TryFrom`.
     parsed_inputs: Vec<(String, String)>,
+    /// Input borrowed through an unconditional standard Deref implementation.
+    deref_input: Option<String>,
     /// A separate service is borrowed mutably for this call.
     mutable_owned_input: Option<String>,
     /// The returned service owns a clone of the borrowed Rust value.
@@ -397,6 +402,8 @@ enum Conv {
     Range { borrowed: bool },
     /// A borrowed opaque owned service passed by reference, without transferring ownership.
     OwnedBorrow,
+    /// A shared reference to the owned service's Deref target.
+    OwnedDeref,
     /// An exclusive borrow of a separate, live service.
     OwnedMut,
     /// Explicit transfer of an owned Rust value while keeping the FFI service pointer valid.
@@ -582,12 +589,15 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
     let mut factories = BTreeMap::<String, Vec<&Function>>::new();
     let mut builders = BTreeMap::<String, Vec<&Function>>::new();
     let mut mutators = BTreeMap::<String, Vec<&Function>>::new();
+    let mut deref_consumers = BTreeMap::<&str, Vec<&Function>>::new();
     for function in functions {
         if decided.contains(function.path.as_str()) {
             continue;
         }
         if let Some(target) = lookup.mutable_owned_input(function) {
             mutators.entry(target).or_default().push(function);
+        } else if let Some(source) = classifier.deref_source(function) {
+            deref_consumers.entry(source).or_default().push(function);
         }
         let Some(output) = function.output.as_ref() else { continue };
         let resolved = lookup.resolve_type(output);
@@ -607,16 +617,14 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
     for path in candidates {
         let methods = builders.get(path);
         let consumers = mutators.get(path);
+        let deref = deref_consumers.get(path.as_str());
         let shared = lookup.mapping(path) == Some(Mapping::Shared);
-        if !shared && methods.is_none() && consumers.is_none() { continue; }
+        if !shared && methods.is_none() && consumers.is_none() && deref.is_none() { continue; }
         let mut trial = classifier.clone();
-        trial.infer_service(path, false);
+        trial.infer_service(path, None, false);
         let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
         let emitter = Emitter::new(&context);
         let Ok(name) = emitter.owned_name(path) else { continue };
-        if classifier.claims_type_name(&name) {
-            continue;
-        }
         let usable = |function: &Function| {
             if trial.classify(function).class == Class::Automatic && let Ok(Planned::Member(member)) = emitter.member(function) {
                 Some(member)
@@ -641,18 +649,26 @@ pub fn infer_services(classifier: &mut Classifier<'_>, renderer: &Renderer, func
             (Some((rank, rebuilt)), None) if consumers.into_iter().flatten().any(|f| usable(f).is_some()) => (1, rank, rebuilt),
             (None, Some(rank)) if lookup.has_default(path) && name != "Default"
                 && !functions.iter().any(|f| f.owner.as_ref() == Some(path) && pascal(&f.name) == "Default") => (2, rank, false),
+            (Some((rank, rebuilt)), _) if deref.into_iter().flatten().any(|f| usable(f).is_some()) => (3, rank, rebuilt),
             _ => continue,
         };
+        // Use the visible module path for a newly exposed dependency service.
+        let name = if priority.0 == 3 {
+            let Some(name) = lookup.inferred_service_path(path).and_then(crate::classify::mirror_name) else { continue };
+            name
+        } else { name };
+        if classifier.claims_type_name(&name) || name == emitter.service { continue; }
         selected.entry(name).or_default().entry(priority).or_default().push(path);
     }
-    for ((priority, _, _), paths) in selected.values().filter_map(|group| group.first_key_value()) {
+    for (name, group) in selected {
+        let Some(((priority, _, _), paths)) = group.first_key_value() else { continue };
         if let [path] = paths.as_slice() {
-            classifier.infer_service(path, *priority == 2);
+            classifier.infer_service(path, Some(&name), *priority == 2);
         } else {
             // A new shared alias cannot displace an existing automatic builder with the same name.
             let mut owned = paths.iter().filter(|path| lookup.mapping(path) == Some(Mapping::Owned));
             if let Some(path) = owned.next() && owned.next().is_none() {
-                classifier.infer_service(path, *priority == 2);
+                classifier.infer_service(path, Some(&name), *priority == 2);
             }
         }
     }
@@ -800,7 +816,7 @@ impl Emitter<'_> {
 
     /// The opaque service name shared by owned declarations and borrowed parameters.
     fn owned_name(&self, canonical: &str) -> Result<String, String> {
-        crate::classify::mirror_name(canonical).filter(|name| name != &self.service)
+        self.context.classifier.service_name(canonical).filter(|name| name != &self.service)
             .ok_or_else(|| format!("owned service for {canonical} has no distinct name"))
     }
 
@@ -1062,6 +1078,12 @@ impl Emitter<'_> {
             }
         }
         if let Planned::Member(member) = &mut plan {
+            if member.requirements.deref_input.is_some() {
+                if self.context.classifier.owned_deref_input(declared).is_none() {
+                    return Err("cannot prove the Deref borrow from the declared parameter".to_owned());
+                }
+                member.rank = member.rank.max(20);
+            }
             if member.requirements.mutable_owned_input.is_some() {
                 if self.context.classifier.mutable_owned_input(declared).is_none() {
                     return Err("cannot prove the exclusive borrow from the declared parameter".to_owned());
@@ -1289,6 +1311,12 @@ impl Emitter<'_> {
     }
 
     fn parameter(&self, function: &Function, index: usize, name: &str, ty: &Type) -> Result<Input, String> {
+        if let Some(path) = self.context.classifier.owned_deref_input(function) {
+            let service = self.owned_name(path)?;
+            self.used_owned.borrow_mut().insert(service.clone(), self.owned_rust_type(path));
+            self.requirements.borrow_mut().deref_input = Some(name.to_owned());
+            return Ok(Input::new(&format!("&{service}"), Conv::OwnedDeref));
+        }
         if let Some(path) = self.context.classifier.mutable_owned_input(function) {
             let service = self.owned_name(&path)?;
             self.used_owned.borrow_mut().insert(service.clone(), self.owned_rust_type(&path));
@@ -1457,7 +1485,12 @@ impl Emitter<'_> {
             },
             Type::ResolvedPath(path) => {
                 let canonical = self.context.renderer.path(path);
-                match (canonical.as_str(), type_args(path).as_slice()) {
+                let args = type_args(path);
+                if self.mapping(&canonical).is_none() && let Some((key, mapped)) = map_items(&canonical, &args) {
+                    let pair = Type::Tuple(vec![key.clone(), mapped.clone()]);
+                    return self.collected_output(function, &pair, &format!("{value}.into_iter()"), None);
+                }
+                match (canonical.as_str(), args.as_slice()) {
                     ("core::option::Option", [inner]) => match self.result_ok(inner) {
                         // An option of a result crosses like a result of an option.
                         Some(ok) => self.option_output(function, ok, &format!("{value}.transpose().map_err(runtime::error)?")),
@@ -1469,12 +1502,6 @@ impl Emitter<'_> {
                     // Only the output array element type matters; the inline capacity does not cross FFI.
                     ("smallvec::SmallVec", [Type::Array { type_: item, .. }]) if self.mapping(&canonical).is_none() => {
                         self.collected_output(function, item, &format!("{value}.into_iter()"), None)
-                    }
-                    // A map becomes an ordered vector of pair records. Its Rust comparison
-                    // order is preserved by into_iter(), not reconstructed in C#.
-                    ("alloc::collections::btree::map::BTreeMap", [key, mapped]) if self.mapping(&canonical).is_none() => {
-                        let pair = Type::Tuple(vec![(*key).clone(), (*mapped).clone()]);
-                        self.collected_output(function, &pair, &format!("{value}.into_iter()"), None)
                     }
                     // The set is consumed in sorted iteration order; no set-valued input is implied.
                     ("alloc::collections::btree::set::BTreeSet", [item]) => {
@@ -1870,7 +1897,11 @@ impl Emitter<'_> {
             return Ok((name.clone(), format!("{name} {{ start: {binding}.start, end: {binding}.end }}")));
         }
         let canonical = self.context.renderer.path(path);
-        match (canonical.as_str(), type_args(path).as_slice()) {
+        let args = type_args(path);
+        if self.mapping(&canonical).is_none() && let Some((key, value)) = map_items(&canonical, &args) {
+            return self.payload_sequence(&Type::Tuple(vec![key.clone(), value.clone()]), binding);
+        }
+        match (canonical.as_str(), args.as_slice()) {
             ("alloc::vec::Vec", [Type::Primitive(byte)]) if byte == "u8" => Ok(bytes_out(binding)),
             ("alloc::vec::Vec", [item]) => self.payload_sequence(item, binding),
             ("smallvec::SmallVec", [Type::Array { type_: item, .. }]) if self.mapping(&canonical).is_none() => {
@@ -2538,6 +2569,9 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
     for destination in &requirements.byte_destinations {
         let _ = writeln!(source, "{indent}/// Converts the opaque value into `{destination}` with Rust's `From` implementation before copying its bytes.");
     }
+    if let Some(parameter) = &requirements.deref_input {
+        let _ = writeln!(source, "{indent}/// Borrows the native Deref target of `{parameter}` for this call.");
+    }
     if let Some(parameter) = &requirements.mutable_owned_input {
         let _ = writeln!(source, "{indent}/// Borrows `{parameter}` mutably. Changes made before an error remain in the supplied service.");
     }
@@ -2603,6 +2637,7 @@ fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: 
             "{}std::ops::Range {{ start: {name}.start, end: {name}.end }}",
             if *borrowed { "&" } else { "" }
         ),
+        Conv::OwnedDeref => format!("std::ops::Deref::deref({name}.inner.as_ref().expect(\"owned Rust object already consumed\"))"),
         Conv::OwnedMut => format!("{name}.inner.as_mut().expect(\"owned Rust object already consumed\")"),
         Conv::OwnedBorrow => format!("{name}.inner.as_ref().expect(\"owned Rust object already consumed\")"),
         Conv::OwnedMove => format!("{name}.inner.take().expect(\"owned Rust object already consumed\")"),
@@ -2657,7 +2692,7 @@ fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: 
                 Conv::Mirror { function, fallible, .. } => (format!("{function}(value)"), *fallible, ""),
                 Conv::Range { borrowed: false } => ("std::ops::Range { start: value.start, end: value.end }".to_owned(), false, ""),
                 Conv::Option(_) => unreachable!("nested options are rejected when lowering"),
-                Conv::OsStr | Conv::ParsedBytes { .. } | Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::OwnedMut | Conv::OwnedMove | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } | Conv::Range { borrowed: true } => {
+                Conv::OsStr | Conv::ParsedBytes { .. } | Conv::Keyed { .. } | Conv::OwnedBorrow | Conv::OwnedDeref | Conv::OwnedMut | Conv::OwnedMove | Conv::TextRef | Conv::Boxed(_) | Conv::Cow(_) | Conv::Slice { .. } | Conv::Range { borrowed: true } => {
                     unreachable!("only simple optional parameters pass lowering")
                 }
             };

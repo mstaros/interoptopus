@@ -1688,6 +1688,36 @@ impl ShadowedDefault {
     pub fn advance(mut self) -> Self { self.0 += 1; self }
 }
 
+pub struct Page(u32);
+pub struct Packet { first: Page, last: Page, newest: bool }
+impl std::ops::Deref for Packet {
+    type Target = Page;
+    fn deref(&self) -> &Page { if self.newest { &self.last } else { &self.first } }
+}
+pub type PermanentPage = &'static Page;
+pub struct AmbiguousPage(u32);
+pub struct Alpha(AmbiguousPage);
+pub struct Beta(AmbiguousPage);
+impl std::ops::Deref for Alpha { type Target = AmbiguousPage; fn deref(&self) -> &AmbiguousPage { &self.0 } }
+impl std::ops::Deref for Beta { type Target = AmbiguousPage; fn deref(&self) -> &AmbiguousPage { &self.0 } }
+pub struct Totals { pub counts: std::collections::HashMap<String, u32> }
+impl Repo {
+    pub fn packet(&self, newest: bool) -> Packet { Packet { first: Page(19), last: Page(53), newest } }
+    pub fn page_value(&self, page: &Page) -> u32 { page.0 }
+    pub fn static_page(&self, page: &'static Page) -> u32 { page.0 }
+    pub fn aliased_page(&self, page: PermanentPage) -> u32 { page.0 }
+    pub fn mutable_page(&self, page: &mut Page) { page.0 += 1; }
+    pub fn alpha(&self) -> Alpha { Alpha(AmbiguousPage(9)) }
+    pub fn beta(&self) -> Beta { Beta(AmbiguousPage(11)) }
+    pub fn ambiguous_value(&self, page: &AmbiguousPage) -> u32 { page.0 }
+    pub fn totals(&self, empty: bool) -> Totals {
+        let counts = if empty { Default::default() } else { [("north".to_owned(), 2), ("süd".to_owned(), 7)].into() };
+        Totals { counts }
+    }
+    pub fn count_map(&self, empty: bool) -> std::collections::HashMap<String, u32> { self.totals(empty).counts }
+    pub fn take_counts(&self, _: std::collections::HashMap<String, u32>) {}
+}
+
 pub struct Ledger(u32);
 impl Ledger { pub fn total(&self) -> u32 { self.0 } }
 pub type PermanentLedger = &'static mut Ledger;
@@ -1867,6 +1897,12 @@ impl Repo {
         }
         for path in ["demo::ShadowedDefault::advance", "demo::ShadowedDefault::default_", "demo::Repo::two_ledgers", "demo::Repo::retained_ledger", "demo::Repo::aliased_ledger"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
+        }
+        for path in ["packet", "page_value", "totals", "count_map"] {
+            assert_eq!(status(&format!("demo::Repo::{path}")), Status::Ready, "{path}");
+        }
+        for path in ["static_page", "aliased_page", "mutable_page", "alpha", "beta", "ambiguous_value", "take_counts"] {
+            assert_eq!(status(&format!("demo::Repo::{path}")), Status::Unresolved, "{path}");
         }
         assert_eq!(status("demo::Settings::enable"), Status::Ready);
         assert_eq!(status("demo::Settings::empty_repo"), Status::Ready);
@@ -2049,7 +2085,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (156, 117),
+            (160, 124),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
