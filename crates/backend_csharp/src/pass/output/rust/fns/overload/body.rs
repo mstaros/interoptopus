@@ -150,6 +150,11 @@ fn render(
     context.insert("is_value_task", &matches!(types.get(overload_fn.signature.rval).map(|ty| &ty.kind), Some(TypeKind::Task(task)) if task.value_task));
     context.insert("is_task_void", &false);
     context.insert("has_wraps", &has_wraps);
+    // Acquire every service and wrap delegates before committing a by-value transfer.
+    let guard = original_args.iter().position(|arg| arg.consuming)
+        .filter(|&i| has_wraps || transforms.args[i + 1..].contains(&ArgTransform::Service))
+        .map(|_| service_context_name(overload_fn.signature.arguments.len() + 1, &overload_fn.signature.arguments));
+    context.insert("transfer_guard", &guard);
     context.insert("args", &args);
     context.insert("native_args", &native_args);
     context.insert("native_rval_is_result", &native_rval_is_result);
@@ -187,7 +192,8 @@ fn render(
                 if exclusive != "true" || arg.nullable {
                     return Err(crate::Error::from(format!("Consumed service `{}` must be passed as an exclusive pointer", arg.name)));
                 }
-                format!("try {{ {name}.Dispose(); }} finally {{ {name}.__ReleaseCall(true); }}", name = arg.name)
+                let when = guard.as_ref().map_or_else(String::new, |name| format!("if ({name}) "));
+                format!("try {{ {when}{name}.Dispose(); }} finally {{ {name}.__ReleaseCall(true); }}", name = arg.name)
             } else {
                 format!("{name}{access}__ReleaseCall({exclusive});", name = arg.name)
             };
@@ -197,6 +203,7 @@ fn render(
             );
         }
     }
+    if let Some(guard) = guard { call_body = format!("bool {guard} = false;\n{call_body}"); }
     context.insert("call_body", call_body.trim_end());
     templates.render("rust/fns/overload/body.cs", &context).map_err(Into::into)
 }

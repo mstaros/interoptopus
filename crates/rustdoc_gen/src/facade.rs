@@ -244,6 +244,8 @@ const RUST_KEYWORDS: &[&str] = &[
 /// Which conversion a mirror needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Flow {
+    /// Only the field layout: native borrows are built at the call site.
+    Layout,
     /// Into the mirror, for results.
     Out,
     /// Back from the mirror, for parameters.
@@ -1261,8 +1263,36 @@ impl Emitter<'_> {
         let mut setup = Vec::new();
         let mut arguments = Vec::new();
         let mut takes_keyed = false;
+        let mut record_fields = Vec::<String>::new();
+        let mut uses_record_input = false;
         for (index, (param, ty)) in function.params.iter().enumerate() {
             let name = parameter_name(param, index);
+            if declared.receiver == Receiver::None && self.context.classifier.can_choose_local_input(declared)
+                && declared.params.get(index).is_some_and(|(_, original)| original == ty) {
+                if let Some((path, def, service)) = self.context.classifier.service_record(ty) {
+                    let service_name = self.owned_name(&service)?;
+                    self.used_owned.borrow_mut().insert(service_name.clone(), self.owned_rust_type(&service));
+                    let mut fields = Vec::new();
+                    for (field, _) in &def.fields {
+                        let reserved: Vec<_> = record_fields.iter().map(String::as_str).chain([handle_parameter.as_str()]).collect();
+                        let arg = fresh_parameter(function, format!("{name}_{}", mirror_field(field)), &reserved);
+                        declarations.push(format!("{arg}: &mut {service_name}"));
+                        consuming.push(arg.clone());
+                        fields.push(format!("{}: {arg}.inner.take().expect(\"owned Rust object already consumed\")", raw(field)));
+                        record_fields.push(arg);
+                    }
+                    arguments.push(format!("{} {{ {} }}", rust_path(&path), fields.join(", ")));
+                    uses_record_input = true;
+                    continue;
+                }
+                if let Some((canonical, def)) = self.context.classifier.path_record(ty) {
+                    let (mirror, value) = self.path_record_argument(&canonical, def, &name)?;
+                    declarations.push(format!("{name}: {mirror}"));
+                    arguments.push(value);
+                    uses_record_input = true;
+                    continue;
+                }
+            }
             let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter `{name}`: {why}"))?;
             if mirror_receiver && let Conv::Mirror { function: rebuild, borrowed: true, fallible } = &input.conv {
                 // Keep the receiver and any other shared mirror inputs usable by the caller after this call.
@@ -1338,6 +1368,9 @@ impl Emitter<'_> {
         let (place, name, receiver, returns, value) = if let Some(result) = constructor {
             self.requirements.borrow_mut().cloned_result = result.cloned;
             let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service));
+            let member_name = if uses_record_input && rank == 2 {
+                format!("{}_{}", snake(last_segment(owner.expect("a secondary constructor has an owner"))), member_name)
+            } else { member_name };
             let name = if secondary_factory || result.optional || result.cloned { factory_name(member_name, &self.service) } else { member_name };
             (Place::Service, escaped(&name), "", returns.to_owned(), holder)
         } else if let Some((destination, _, result)) = &owned_constructor {
@@ -1368,7 +1401,7 @@ impl Emitter<'_> {
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if secondary_factory { 16 }
+        let rank = if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }
@@ -2008,6 +2041,31 @@ impl Emitter<'_> {
         };
         Ok((format!("ffi::Vec<{ffi}>"), format!("ffi::Vec::from_vec({collected})")))
     }
+    /// Build borrowed paths inside the call expression so their decoded storage lives through the call.
+    fn path_record_argument(&self, canonical: &str, def: &StructDef, name: &str) -> Result<(String, String), String> {
+        let classifier = self.context.classifier;
+        let native = classifier.implementations().nameable(canonical).ok_or_else(|| format!("no public Rust path for `{canonical}`"))?;
+        let mirror = self.mirror_name(canonical)?;
+        let lifetime = def.call_lifetime.as_deref().expect("one verified record lifetime");
+        let mut fields = Vec::new();
+        for (field, ty) in &def.fields {
+            let access = format!("{name}.{}", mirror_field(field));
+            let value = match classifier.path_field(ty, lifetime) {
+                Some(true) => format!("{access}.as_ref().map(|v| runtime::path(&ffi::Slice::from_slice(v.as_slice()))).transpose()?.as_deref()"),
+                Some(false) => format!("runtime::path(&ffi::Slice::from_slice({access}.as_slice()))?.as_path()"),
+                None if matches!(ty, Type::Primitive(_)) => access,
+                None => {
+                    let (_, convert) = self.payload_in(ty, "field")?;
+                    format!("{{ let field = &{access}; {convert} }}")
+                }
+            };
+            self.payload_out(ty, "field")?;
+            fields.push(format!("{}: {value}", raw(field)));
+        }
+        self.used.borrow_mut().insert((canonical.to_owned(), Flow::Layout));
+        Ok((mirror, format!("{} {{ {} }}", rust_path(&native), fields.join(", "))))
+    }
+
     /// A borrowed record lends text and bytes directly from its existing mirror.
     fn struct_field_in(&self, def: &StructDef, ty: &Type, binding: &str) -> Result<(String, String), String> {
         if def.borrows && let Type::BorrowedRef { type_, .. } = ty {
@@ -2044,6 +2102,10 @@ impl Emitter<'_> {
                 if canonical == "alloc::vec::Vec"
                     && let [Type::ResolvedPath(inner)] = type_args(path).as_slice()
                 {
+                    if self.context.renderer.path(inner) == "std::path::PathBuf" && self.mapping("std::path::PathBuf") == Some(Mapping::Path) {
+                        return Ok(("ffi::Vec<ffi::Vec<u8>>".to_owned(),
+                            format!("{binding}.as_slice().iter().map(|v| runtime::path(&ffi::Slice::from_slice(v.as_slice()))).collect::<Result<Vec<_>, _>>()?")));
+                    }
                     if let Some(carrier) = self.range_carrier(inner) {
                         return Ok((
                             format!("ffi::Vec<{carrier}>"),
@@ -3119,6 +3181,7 @@ mod tests {
             fields: vec![field("count", Type::Primitive("u32".to_owned())), field("type", ty(1)), field("mode", ty(16)), field("note", generic(8, vec![ty(1)]))],
             borrows: false,
             call_lifetime: None,
+            sole_type_parameter: None,
             constructible: true,
             generic: false,
         };
@@ -3129,6 +3192,7 @@ mod tests {
             fields: vec![field("text", field_ref(Type::Primitive("str".to_owned()))), field("data", bytes)],
             borrows: true,
             call_lifetime: Some("'a".to_owned()),
+            sole_type_parameter: None,
             constructible: true,
             generic: false,
         };
@@ -3413,6 +3477,7 @@ mod tests {
             fields: vec![("id".to_owned(), ty(11)), ("parent".to_owned(), generic(8, vec![ty(11)]))],
             borrows: false,
             call_lifetime: None,
+            sole_type_parameter: None,
             constructible: true,
             generic: false,
         };
@@ -3515,6 +3580,7 @@ mod tests {
             fields: vec![field("size", ty(25)), field("names", generic(15, vec![ty(1)])), field("repo", shared(ty(4)))],
             borrows: true,
             call_lifetime: None,
+            sole_type_parameter: None,
             constructible: true,
             generic: false,
         };
@@ -3888,6 +3954,7 @@ mod tests {
             fields: vec![field("path", generic(8, vec![Type::Tuple(vec![ty(9), ty(16)])])), field("repo", shared(ty(4)))],
             borrows: true,
             call_lifetime: None,
+            sole_type_parameter: None,
             constructible: true,
             generic: false,
         };

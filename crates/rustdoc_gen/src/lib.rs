@@ -1746,6 +1746,25 @@ impl Repo {
     pub fn weigh_local(&self, value: Option<&LocalWeight>) -> u32 { value.map_or(0, |w| *w.0) }
 }
 
+pub struct Locator<'a> { pub anchor: &'a std::path::Path, pub overlay: Option<&'a std::path::Path>, pub roots: Vec<std::path::PathBuf>, pub flag: bool }
+pub struct Slots<T> { pub left: T, pub right: T }
+#[non_exhaustive]
+pub struct RestrictedSlots<T> { pub left: T, pub right: T }
+pub struct MixedSlots<T> { pub left: T, pub label: u8 }
+pub fn read_slots(slots: Slots<Level>, slots_left: u8, reject: bool) -> std::io::Result<u32> {
+    if reject { return Err(std::io::Error::other("rejected")); }
+    Ok(u32::from(slots.left.0) * 1000 + u32::from(slots.right.0) + u32::from(slots_left))
+}
+pub fn read_locator(locator: Locator<'_>) -> String {
+    let roots = locator.roots.iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>().join(",");
+    format!("{}|{}|{roots}|{}", locator.anchor.display(), locator.overlay.map_or_else(|| "-".into(), |p| p.display().to_string()), locator.flag)
+}
+pub fn static_locator(_: Locator<'static>) {}
+pub type FixedLocator = Locator<'static>;
+pub fn aliased_locator(_: FixedLocator) {}
+pub fn mixed_slots(_: MixedSlots<Level>) {}
+pub fn restricted_slots(_: RestrictedSlots<Level>) {}
+
 pub struct Page(u32);
 pub struct Packet { first: Page, last: Page, newest: bool }
 impl std::ops::Deref for Packet {
@@ -1975,6 +1994,10 @@ impl Repo {
         for name in ["permanent_weight", "aliased_weight", "mutable_weight", "orphan_weight", "local_weight", "weigh_local"] {
             assert_eq!(status(&format!("demo::Repo::{name}")), Status::Unresolved, "{name}");
         }
+        for path in ["demo::read_locator", "demo::read_slots"] { assert_eq!(status(path), Status::Ready, "{path}"); }
+        for path in ["demo::static_locator", "demo::aliased_locator", "demo::mixed_slots", "demo::restricted_slots"] {
+            assert_eq!(status(path), Status::Unresolved, "{path}");
+        }
         assert_eq!(status("demo::Settings::enable"), Status::Ready);
         assert_eq!(status("demo::Settings::empty_repo"), Status::Ready);
         assert_eq!(status("demo::Settings::selected"), Status::Unresolved);
@@ -2156,7 +2179,7 @@ impl Repo {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (171, 133),
+            (173, 137),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -2374,6 +2397,17 @@ mod tests {
         for (base, output) in [(vec![0xff], None), (b"base".to_vec(), Some(vec![0xff]))] {
             let options = PathOptions { base_path: base.into(), index_output: output.map(ffi::Vec::from_vec).into() };
             assert!(matches!(repo.differential_paths(options), ffi::Err(crate::runtime::Error::Fail)));
+        }
+        for (anchor, overlay, roots) in [
+            (vec![0xff], None, vec![]),
+            (vec![], Some(vec![0xff]), vec![]),
+            (vec![], None, vec![b"first".to_vec(), vec![0xff]]),
+        ] {
+            let locator = crate::generated::Locator {
+                anchor: anchor.into(), overlay: overlay.map(ffi::Vec::from_vec).into(),
+                roots: ffi::Vec::from_vec(roots.into_iter().map(ffi::Vec::from_vec).collect()), flag: false,
+            };
+            assert!(matches!(crate::generated::demo_read_locator(locator), ffi::Err(crate::runtime::Error::Fail)));
         }
         assert!(matches!(repo.retarget(Target::File(b"config".to_vec().into())), ffi::Ok(())));
         assert!(matches!(repo.retarget(Target::File(vec![0xff].into())), ffi::Err(crate::runtime::Error::Fail)));

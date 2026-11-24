@@ -387,6 +387,8 @@ pub struct StructDef {
     pub borrows: bool,
     /// One unconstrained lifetime shared by its reference fields, with optional scalar fields.
     pub call_lifetime: Option<String>,
+    /// Name of the sole type parameter when it has no bounds or where clauses.
+    pub sole_type_parameter: Option<String>,
     /// Whether another crate may build it with a struct literal: it is not `#[non_exhaustive]`.
     pub constructible: bool,
     /// Whether it has type or const parameters.
@@ -1255,6 +1257,60 @@ impl<'a> Classifier<'a> {
         })
     }
 
+    /// A directly supplied record whose native fields are one concrete owned service.
+    pub(crate) fn service_record(&self, ty: &Type) -> Option<(String, &StructDef, String)> {
+        let Type::ResolvedPath(path) = ty else { return None };
+        let canonical = self.renderer.path(path);
+        let def = self.implementations.struct_def(&canonical)?;
+        let parameter = def.sole_type_parameter.as_ref()?;
+        if !def.constructible || self.types.contains_key(&canonical) || def.fields.is_empty()
+            || !def.fields.iter().all(|(_, ty)| matches!(ty, Type::Generic(name) if name == parameter)) { return None; }
+        let [GenericArg::Type(Type::ResolvedPath(inner))] = plain_args(path)? else { return None };
+        let service = self.renderer.path(inner);
+        if !matches!(plain_args(inner), Some([])) || self.types.get(&service) != Some(&Mapping::Owned)
+            || !self.implementations.is_concrete_value(&service) { return None; }
+        Some((self.implementations.nameable(&canonical)?, def, service))
+    }
+
+    /// A path reference that can borrow a locally decoded `PathBuf`, optionally absent.
+    pub(crate) fn path_field(&self, ty: &Type, lifetime: &str) -> Option<bool> {
+        let (ty, optional) = match ty {
+            Type::ResolvedPath(p) if self.renderer.path(p) == "core::option::Option" => {
+                let [GenericArg::Type(inner)] = plain_args(p)? else { return None };
+                (inner, true)
+            }
+            other => (other, false),
+        };
+        let Type::BorrowedRef { lifetime: Some(lt), is_mutable: false, type_ } = ty else { return None };
+        let Type::ResolvedPath(path) = type_.as_ref() else { return None };
+        let canonical = self.renderer.path(path);
+        (lt == lifetime && canonical == "std::path::Path" && self.mapping(&canonical) == Some(Mapping::Path)).then_some(optional)
+    }
+
+    /// A direct by-value record with fresh path borrows and otherwise owned fields.
+    pub(crate) fn path_record(&self, ty: &Type) -> Option<(String, &StructDef)> {
+        let Type::ResolvedPath(path) = ty else { return None };
+        let canonical = self.renderer.path(path);
+        let def = self.implementations.struct_def(&canonical)?;
+        let lifetime = def.call_lifetime.as_deref()?;
+        if !def.constructible || self.types.contains_key(&canonical)
+            || !plain_args(path)?.iter().all(|a| matches!(a, GenericArg::Lifetime(lt) if lt == "'_")) { return None; }
+        let mut borrows_path = false;
+        for (_, field) in &def.fields {
+            if self.path_field(field, lifetime).is_some() { borrows_path = true; continue; }
+            match field {
+                Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => {}
+                Type::ResolvedPath(p) if matches!(plain_args(p), Some([]))
+                    && !self.implementations.has_lifetime(&self.renderer.path(p)) => {}
+                Type::ResolvedPath(p) if self.renderer.path(p) == "alloc::vec::Vec" && matches!(plain_args(p),
+                    Some([GenericArg::Type(Type::ResolvedPath(elem))]) if self.renderer.path(elem) == "std::path::PathBuf"
+                        && self.mapping("std::path::PathBuf") == Some(Mapping::Path)) => {}
+                _ => return None,
+            }
+        }
+        borrows_path.then_some((canonical, def))
+    }
+
     /// The mapping of a canonical type path, if any.
     #[must_use]
     pub fn mapping(&self, canonical: &str) -> Option<Mapping> {
@@ -1662,6 +1718,10 @@ impl<'a> Classifier<'a> {
 
     fn input(&self, ty: &Type, function: &Function, independent: bool) -> Result<(), Reason> {
         if self.mutable_owned_input(function).is_some() || self.owned_deref_input(function).is_some() { return Ok(()); }
+        if function.receiver == Receiver::None && self.can_choose_local_input(function) {
+            if self.service_record(ty).is_some() { return Ok(()); }
+            if let Some((path, def)) = self.path_record(ty) { return self.recorded(&path, def, function, Position::Output); }
+        }
         if self.byte_parser(ty, function).is_some() { return Ok(()); }
         if self.slice_reader(ty, function, independent) { return Ok(()); }
         if self.is_os_str_borrow(ty) {
@@ -2119,12 +2179,17 @@ fn struct_def(krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struc
     let params = &structure.generics.params;
     let call_lifetime = match params.as_slice() {
         [param] if matches!(&param.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty())
-            && structure.generics.where_predicates.is_empty()
-            && fields.iter().all(|(_, ty)| matches!(ty, Type::Primitive(_) | Type::BorrowedRef { is_mutable: false, .. })) => Some(param.name.clone()),
+            && structure.generics.where_predicates.is_empty() => Some(param.name.clone()),
+        _ => None,
+    };
+    let sole_type_parameter = match params.as_slice() {
+        [p] if matches!(&p.kind, GenericParamDefKind::Type { bounds, .. } if bounds.is_empty())
+            && structure.generics.where_predicates.is_empty() => Some(p.name.clone()),
         _ => None,
     };
     Some(StructDef {
         call_lifetime,
+        sole_type_parameter,
         public: public.to_owned(),
         fields,
         borrows: params.iter().any(|param| matches!(param.kind, GenericParamDefKind::Lifetime { .. })),
@@ -2598,6 +2663,7 @@ mod tests {
             fields: fields.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),
             borrows: false,
             call_lifetime: None,
+            sole_type_parameter: None,
             constructible: true,
             generic: false,
         };
@@ -2736,6 +2802,7 @@ mod tests {
             fields: vec![("count".to_owned(), written("demo::Count"))],
             borrows: false,
             call_lifetime: None,
+            sole_type_parameter: None,
             constructible: true,
             generic: false,
         };

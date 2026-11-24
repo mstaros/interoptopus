@@ -34,6 +34,16 @@ fn main() {
         println!("inspection={:?}", repo.inspect(mode).answer());
     }
     println!("plain={}", repo.plain_inspection().number);
+    for overlay in [None, Some(""), Some("süd/leaf")] {
+        let locator = demo::Locator { anchor: "café".as_ref(), overlay: overlay.map(std::path::Path::new),
+            roots: ["beta", "a"].map(std::path::PathBuf::from).to_vec(), flag: overlay.is_some() };
+        println!("locator={}", demo::read_locator(locator));
+    }
+    for reject in [false, true] {
+        let pair = demo::Slots { left: demo::Level::default().increment(2), right: demo::Level::default().increment(7) };
+        let out = demo::read_slots(pair, 3, reject);
+        println!("slots={}", out.map_or_else(|_| "error".into(), |n| n.to_string()));
+    }
     let first = repo.weight(9);
     let second = repo.maybe_weight(2);
     let absent = repo.maybe_weight(0);
@@ -314,6 +324,35 @@ static class Program
             Console.WriteLine("inspection=" + (result.IsNone ? "None" : result.AsSome() ? "Some(true)" : "Some(false)"));
         }
         Console.WriteLine($"plain={repo.PlainInspection().number}");
+        foreach (string? overlay in new string?[] { null, "", "süd/leaf" })
+        {
+            using var beta = VecByte.From("beta"u8);
+            using var a = VecByte.From("a"u8);
+            using var locator = new Locator { anchor = VecByte.From("café"u8),
+                overlay = overlay is null ? OptionVecByte.None : OptionVecByte.Some(VecByte.From(Encoding.UTF8.GetBytes(overlay).AsSpan())),
+                roots = VecVecByte.From(new[] { beta, a }.AsSpan()), flag = overlay is not null };
+            using var answer = Interop.demo_read_locator(locator).AsOk();
+            Console.WriteLine($"locator={answer.String}");
+        }
+        foreach (bool reject in new[] { false, true })
+        {
+            using var left = Level.Default();
+            using var right = Level.Default();
+            left.Increment(2); right.Increment(7);
+            try { Interop.demo_read_slots(left, left, 3, false); throw new InvalidOperationException("overlapping ownership"); }
+            catch (InvalidOperationException e) when (e.Message.Contains("borrow", StringComparison.OrdinalIgnoreCase)) { }
+            using var retired = Level.Default(); retired.Dispose();
+            try { Interop.demo_read_slots(left, retired, 3, false); throw new InvalidOperationException("disposed input accepted"); }
+            catch (ObjectDisposedException) { }
+            if (left.Current() != 39) throw new InvalidOperationException("first input lost before invocation");
+            var answer = Interop.demo_read_slots(left, right, 3, reject);
+            Console.WriteLine("slots=" + (answer.IsOk ? answer.AsOk().ToString() : "error"));
+            foreach (var old in new[] { left, right })
+            {
+                try { old.Current(); throw new InvalidOperationException("input survived its transfer"); }
+                catch (ObjectDisposedException) { }
+            }
+        }
         using (var first = Weight.RepoWeight(repo, 9))
         using (var second = Weight.RepoMaybeWeight(repo, 2))
         using (var absent = Weight.RepoMaybeWeight(repo, 0))
