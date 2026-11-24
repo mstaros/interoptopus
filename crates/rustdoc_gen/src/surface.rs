@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use rustdoc_types::{AssocItemConstraintKind, Crate, GenericArg, GenericArgs, GenericBound, GenericParamDefKind, Id, Item, ItemEnum, ItemKind, Path, Term, Type, Visibility, WherePredicate};
+use rustdoc_types::{AssocItemConstraintKind, Crate, GenericArg, GenericArgs, GenericBound, GenericParamDefKind, Id, Item, ItemEnum, ItemKind, Path, Term, TraitBoundModifier, Type, Visibility, WherePredicate};
 
+use crate::classify::{Implementations, plain_args};
 use crate::render::Renderer;
 
 /// The rustdoc `crate_id` of the documented crate itself.
@@ -46,7 +47,7 @@ pub struct Function {
     pub output: Option<Type>,
     /// Bounds of each declared generic type parameter, from its declaration and `where` clauses.
     pub generics: BTreeMap<String, Vec<GenericBound>>,
-    /// Lifetime requirements, compound bounds or higher-ranked predicates that `generics` cannot express.
+    /// Lifetime or where-clause obligations that the facade has yet to prove for its input.
     pub has_other_bounds: bool,
     /// Generic inputs whose concrete type can be chosen independently of the other bounds.
     pub independent_inputs: Vec<bool>,
@@ -105,7 +106,7 @@ impl Function {
 
 /// Collects the surface, sorted by path.
 #[must_use]
-pub fn collect(krate: &Crate, renderer: &Renderer) -> Vec<Function> {
+pub fn collect(krate: &Crate, renderer: &Renderer, facts: &Implementations) -> Vec<Function> {
     let public = public_paths(krate);
     let mut functions = Vec::new();
     for item in krate.index.values().filter(|item| item.crate_id == LOCAL_CRATE) {
@@ -121,7 +122,7 @@ pub fn collect(krate: &Crate, renderer: &Renderer) -> Vec<Function> {
         let public_owner = public.get(&owner.id).cloned().unwrap_or_else(|| canonical.clone());
         let general = general_receiver(krate, imp, owner);
         for method in imp.items.iter().filter_map(|id| krate.index.get(id)) {
-            if let Some(mut function) = function(method, &public_owner, renderer) {
+            if let Some(mut function) = function(method, &public_owner, renderer, Some(facts)) {
                 function.owner = Some(canonical.clone());
                 function.owner_public = Some(public_owner.clone());
                 function.scoped_receiver &= general;
@@ -129,7 +130,7 @@ pub fn collect(krate: &Crate, renderer: &Renderer) -> Vec<Function> {
             }
         }
     }
-    free_functions(krate, &public, renderer, &mut functions);
+    free_functions(krate, &public, renderer, facts, &mut functions);
     disambiguate(&mut functions, renderer);
     functions
 }
@@ -143,7 +144,7 @@ pub fn dependency_methods(krate: &Crate, renderer: &Renderer, impls: &[Id], cano
         if imp.trait_.is_some() || imp.is_synthetic || imp.blanket_impl.is_some()
             || renderer.path(owner) != canonical || !general_receiver(krate, imp, owner) { continue; }
         for item in imp.items.iter().filter_map(|id| krate.index.get(id)) {
-            let Some(mut method) = function(item, public, renderer) else { continue };
+            let Some(mut method) = function(item, public, renderer, None) else { continue };
             if !matches!(method.receiver, Receiver::Shared | Receiver::Exclusive) || !method.scoped_receiver || !method.params.is_empty()
                 || method.deprecated || method.header.is_unsafe || method.header.is_async || method.has_other_bounds
                 || !method.generics.is_empty() || !method.consts.is_empty() { continue; }
@@ -241,18 +242,18 @@ pub fn public_paths(krate: &Crate) -> HashMap<Id, String> {
 /// The crate's public free functions under their public paths (see [`public_paths`]), each once:
 /// those of public modules and those a `pub use` re-exports from other modules. A function another
 /// crate defines is that crate's.
-fn free_functions(krate: &Crate, public: &HashMap<Id, String>, renderer: &Renderer, out: &mut Vec<Function>) {
+fn free_functions(krate: &Crate, public: &HashMap<Id, String>, renderer: &Renderer, facts: &Implementations, out: &mut Vec<Function>) {
     for (id, path) in public {
         let Some(item) = krate.index.get(id).filter(|item| item.crate_id == LOCAL_CRATE && matches!(item.inner, ItemEnum::Function(_))) else {
             continue;
         };
         let Some((prefix, name)) = path.rsplit_once("::") else { continue };
-        out.extend(function(item, prefix, renderer).map(|function| Function { name: name.to_owned(), path: path.clone(), ..function }));
+        out.extend(function(item, prefix, renderer, Some(facts)).map(|function| Function { name: name.to_owned(), path: path.clone(), ..function }));
     }
 }
 
 /// The surface function for a public function item under `prefix`.
-fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> {
+fn function(item: &Item, prefix: &str, renderer: &Renderer, facts: Option<&Implementations>) -> Option<Function> {
     let ItemEnum::Function(function) = &item.inner else { return None };
     if !matches!(item.visibility, Visibility::Public) {
         return None;
@@ -267,10 +268,11 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
         if name == "self" && lifetime == "'static")
         || function.generics.params.iter().any(|p| matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if !outlives.is_empty()));
     let independent_inputs = if bounded_lifetimes { vec![false; params.len()] } else { independent_inputs(function, params, &generics) };
+    let text_bound = independent_inputs == [true] && facts.is_some_and(|facts| proven_text_bound(function, params, &generics, renderer, facts).is_some());
     let local_borrow = function.sig.inputs.first().is_some_and(|(name, ty)| name == "self" && local_borrow_target(function, ty, true).is_some());
     // Bounds on Self or an impl parameter can specialize a method even on a general impl.
-    let scoped_receiver = local_borrow && function.generics.where_predicates.iter().all(|predicate| matches!(predicate,
-        WherePredicate::BoundPredicate { type_: Type::Generic(name), generic_params, .. } if generic_params.is_empty() && generics.contains_key(name)));
+    let scoped_receiver = local_borrow && (text_bound || function.generics.where_predicates.iter().all(|predicate| matches!(predicate,
+        WherePredicate::BoundPredicate { type_: Type::Generic(name), generic_params, .. } if generic_params.is_empty() && generics.contains_key(name))));
     Some(Function {
         path: format!("{prefix}::{name}"),
         name,
@@ -281,14 +283,73 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer) -> Option<Function> 
         params: params.to_vec(),
         output: function.sig.output.clone(),
         generics,
-        has_other_bounds: bounded_lifetimes || function.generics.where_predicates.iter().any(|predicate| {
+        has_other_bounds: bounded_lifetimes || (!text_bound && function.generics.where_predicates.iter().any(|predicate| {
             !matches!(predicate, WherePredicate::BoundPredicate { type_: Type::Generic(_), generic_params, .. } if generic_params.is_empty())
-        }),
+        })),
         independent_inputs,
         consts: const_generics(function),
         deprecated: item.deprecation.is_some(),
         header: function.header.clone(),
     })
+}
+
+/// A single text input fixes both N and E in `N: TryInto<&'a T, Error = E>`.
+/// If the direct parser's error is the destination of `From<E>`, Rust's identity
+/// implementation supplies that bound. The result must be independent of the input borrow.
+fn proven_text_bound(
+    function: &rustdoc_types::Function, params: &[(String, Type)], generics: &BTreeMap<String, Vec<GenericBound>>,
+    renderer: &Renderer, facts: &Implementations,
+) -> Option<()> {
+    let [(_, Type::Generic(input))] = params else { return None };
+    let trait_ = required_trait(generics.get(input)?, "core::convert::TryInto", renderer)?;
+    let GenericArgs::AngleBracketed { args, constraints } = trait_.args.as_deref()? else { return None };
+    let [GenericArg::Type(borrow @ Type::BorrowedRef { lifetime: Some(lifetime), .. })] = args.as_slice() else { return None };
+    if lifetime == "'_" { return None; }
+    let Type::ResolvedPath(target) = local_borrow_target(function, borrow, false)? else { return None };
+    let [equality] = constraints.as_slice() else { return None };
+    let AssocItemConstraintKind::Equality(Term::Type(Type::Generic(error_param))) = &equality.binding else { return None };
+    if equality.name != "Error" || equality.args.is_some() || !plain_args(target)?.is_empty()
+        || generics.len() != 2 || !generics.get(error_param)?.is_empty() || function.generics.params.len() != 3 { return None; }
+    let errors = facts.borrowed_text_errors.get(&renderer.path(target))?;
+    if errors.len() != 1 { return None; }
+    let error = errors.first()?;
+    if function.sig.output.as_ref().is_some_and(|ty| !owned_text_result(ty, renderer, facts, error)) { return None; }
+
+    let mut found_from = false;
+    for predicate in &function.generics.where_predicates {
+        let WherePredicate::BoundPredicate { type_, bounds, generic_params } = predicate else { return None };
+        if !generic_params.is_empty() { return None; }
+        if matches!(type_, Type::Generic(name) if name == input) { continue; }
+        let Type::ResolvedPath(destination) = type_ else { return None };
+        let from = required_trait(bounds, "core::convert::From", renderer)?;
+        if found_from || !plain_args(destination)?.is_empty() || renderer.path(destination) != *error
+            || !matches!(plain_args(from), Some([GenericArg::Type(Type::Generic(name))]) if name == error_param) { return None; }
+        found_from = true;
+    }
+    found_from.then_some(())
+}
+
+fn required_trait<'a>(bounds: &'a [GenericBound], path: &str, renderer: &Renderer) -> Option<&'a Path> {
+    let [GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None }] = bounds else { return None };
+    (generic_params.is_empty() && renderer.path(trait_) == path).then_some(trait_)
+}
+
+fn owned_text_result(ty: &Type, renderer: &Renderer, facts: &Implementations, parser_error: &str) -> bool {
+    let owned = |ty| owned_text_result(ty, renderer, facts, parser_error);
+    match ty {
+        Type::Primitive(_) => true,
+        Type::Tuple(items) => items.iter().all(owned),
+        Type::ResolvedPath(path) => {
+            let name = renderer.path(path);
+            match (name.as_str(), plain_args(path)) {
+                ("core::option::Option" | "alloc::vec::Vec", Some([GenericArg::Type(item)])) => owned(item),
+                ("core::result::Result", Some([GenericArg::Type(ok), GenericArg::Type(err)])) => owned(ok) && owned(err),
+                (_, Some([])) => name == parser_error || facts.is_concrete_value(&name),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// A shared reference whose lifetime the caller can choose for this invocation.

@@ -445,6 +445,8 @@ pub struct Implementations {
     borrowed_byte_views: BTreeSet<String>,
     /// Opaque targets and their unconditional parsers, indexed by the borrowed source.
     borrowed_parsers: BTreeMap<String, BTreeMap<String, BorrowedParser>>,
+    /// The associated error in a direct `TryFrom<&'a str> for &'a T` for every lifetime.
+    pub(crate) borrowed_text_errors: BTreeMap<String, BTreeSet<String>>,
     /// `Deref` targets by implementing type.
     deref_targets: BTreeMap<String, String>,
     /// Concrete services implementing unconditional Deref, indexed by the exact target type.
@@ -545,6 +547,9 @@ impl Implementations {
                     self.implementation(krate, &renderer, implementation);
                     if let Some(source) = borrowed_byte_view(krate, &renderer, implementation) {
                         self.borrowed_byte_views.insert(source);
+                    }
+                    if let Some((target, error)) = borrowed_text_error(krate, &renderer, implementation) {
+                        self.borrowed_text_errors.entry(target).or_default().insert(error);
                     }
                     if let Some((target, source, parser)) = borrowed_parser(krate, &renderer, implementation, &type_paths) {
                         self.borrowed_parsers.entry(target).or_default().insert(source, parser);
@@ -2390,6 +2395,22 @@ fn borrowed_byte_view(krate: &Crate, renderer: &Renderer, imp: &Impl) -> Option<
     (is_byte(element) && matches!(plain_args(path), Some([])) && lifetime.as_deref() == source_lifetime).then(|| renderer.path(path))
 }
 
+fn parser_error(krate: &Crate, renderer: &Renderer, imp: &Impl) -> Option<String> {
+    imp.items.iter().filter_map(|id| krate.index.get(id)).find_map(|item| match &item.inner {
+        ItemEnum::AssocType { type_: Some(Type::ResolvedPath(path)), .. }
+            if item.name.as_deref() == Some("Error") && matches!(plain_args(path), Some([])) => Some(renderer.path(path)),
+        _ => None,
+    })
+}
+
+fn borrowed_text_error(krate: &Crate, renderer: &Renderer, imp: &Impl) -> Option<(String, String)> {
+    let Type::BorrowedRef { lifetime: Some(target_lifetime), is_mutable: false, type_ } = &imp.for_ else { return None };
+    let Type::ResolvedPath(target) = type_.as_ref() else { return None };
+    let (Type::Primitive(source), Some(lifetime)) = borrowed_conversion(krate, renderer, imp, "core::convert::TryFrom")? else { return None };
+    if source != "str" || target_lifetime != lifetime || imp.generics.params.len() != 1 || !plain_args(target)?.is_empty() { return None; }
+    Some((renderer.path(target), parser_error(krate, renderer, imp)?))
+}
+
 fn borrowed_parser(krate: &Crate, renderer: &Renderer, imp: &Impl, paths: &HashMap<Id, String>) -> Option<(String, String, BorrowedParser)> {
     let (type_, _) = borrowed_conversion(krate, renderer, imp, "core::convert::TryFrom")?;
     let Type::ResolvedPath(target) = &imp.for_ else { return None };
@@ -2401,11 +2422,7 @@ fn borrowed_parser(krate: &Crate, renderer: &Renderer, imp: &Impl, paths: &HashM
             (renderer.path(path), paths.get(&path.id).cloned().or_else(|| external_root_type(krate, path))),
         _ => return None,
     };
-    let error = imp.items.iter().filter_map(|id| krate.index.get(id)).find_map(|item| match &item.inner {
-        ItemEnum::AssocType { type_: Some(Type::ResolvedPath(path)), .. }
-            if item.name.as_deref() == Some("Error") && matches!(plain_args(path), Some([])) => Some(renderer.path(path)),
-        _ => None,
-    })?;
+    let error = parser_error(krate, renderer, imp)?;
     Some((renderer.path(target), source, BorrowedParser { target_public: paths.get(&target.id)?.clone(), source_public: public, error }))
 }
 

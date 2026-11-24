@@ -44,6 +44,12 @@ fn main() {
         };
         println!("mark={value}");
     }
+    for text in ["", "échelle", "invalid"] {
+        let value = match repo.mark_for_text(text) {
+            Ok(Some(mark)) => csv(mark.octets()), Ok(None) => "none".into(), Err(_) => "error".into(),
+        };
+        println!("text_mark={value}/{}", repo.optional_mark(text).is_some());
+    }
     for mode in 0..4 {
         let result = match repo.calibration(mode) {
             Ok(Some(data)) => {
@@ -379,6 +385,20 @@ static class Program
                 }
             }
             catch (EnumException<Error>) { Console.WriteLine("mark=error"); }
+        }
+        foreach (var text in new[] { "", "échelle", "invalid" })
+        {
+            using var input = text.Utf8();
+            using var secondInput = text.Utf8();
+            using var optionalMark = GaugesMark.RepoOptionalMark(repo, secondInput);
+            string suffix = optionalMark is null ? "/false" : "/true";
+            try
+            {
+                using var mark = GaugesMark.RepoMarkForText(repo, input);
+                using var bytes = mark?.Octets();
+                Console.WriteLine("text_mark=" + (bytes is null ? "none" : Csv(bytes.ToArray())) + suffix);
+            }
+            catch (EnumException<Error>) { Console.WriteLine("text_mark=error" + suffix); }
         }
         for (byte mode = 0; mode < 4; mode++)
         {

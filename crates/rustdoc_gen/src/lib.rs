@@ -271,8 +271,8 @@ pub fn analyze(request: &AnalyzeRequest) -> Result<AnalyzeResult, EngineError> {
     let mut manifest = request.manifest.as_deref().map(Manifest::read).transpose()?;
     let configuration = manifest.as_ref().map(|manifest| manifest.configuration.clone()).unwrap_or_default();
     let renderer = render::Renderer::new(&krate);
-    let functions = surface::collect(&krate, &renderer);
     let (implementations, digests) = dependencies(&krate, &request.dependency_json)?;
+    let functions = surface::collect(&krate, &renderer, &implementations);
     let decisions = manifest.as_ref().map_or(&[][..], |manifest| manifest.decisions.as_slice());
     let classifier = classifier_for(&krate, &configuration, &renderer, &implementations, &functions, decisions)?;
     let runtime = configuration.runtime_module.as_deref().unwrap_or("crate::runtime");
@@ -366,7 +366,7 @@ pub fn generate(request: &GenerateRequest) -> Result<GenerateResult, EngineError
         ));
     }
     let renderer = render::Renderer::new(&krate);
-    let functions = surface::collect(&krate, &renderer);
+    let functions = surface::collect(&krate, &renderer, &implementations);
     let classifier = classifier_for(&krate, configuration, &renderer, &implementations, &functions, &manifest.decisions)?;
     let runtime = configuration.runtime_module.as_deref().unwrap_or("crate::runtime");
     let lowering = facade::Context { renderer: &renderer, classifier: &classifier, runtime, provenance: "", vector_helpers: configuration.vector_helpers };
@@ -1775,6 +1775,21 @@ impl Repo {
     pub fn take_mark(&mut self, mode: u8) -> std::io::Result<Option<gauges::Mark>> {
         match mode { 0 => Ok(None), 1 => Ok(Some(gauges::Mark::sample())), _ => Err(std::io::Error::other("mark unavailable")) }
     }
+    pub fn mark_for_text<'v, Input, Failure>(&mut self, input: Input) -> Result<Option<gauges::Mark>, std::io::Error>
+    where Input: TryInto<&'v gauges::Scale, Error = Failure>, std::io::Error: From<Failure> {
+        let scale = input.try_into().map_err(std::io::Error::from)?;
+        Ok((scale.raw_level() > 0).then(gauges::Mark::sample))
+    }
+    pub fn optional_mark<'v, F, S: TryInto<&'v gauges::Scale, Error = F>>(&mut self, text: S) -> Option<gauges::Mark>
+    where std::io::Error: From<F> {
+        text.try_into().ok().filter(|scale| scale.raw_level() > 0).map(|_| gauges::Mark::sample())
+    }
+    pub fn mark_other_error<'v, Input, Failure>(&mut self, _: Input) -> Result<Option<gauges::Mark>, std::num::ParseIntError>
+    where Input: TryInto<&'v gauges::Scale, Error = Failure>, std::num::ParseIntError: From<Failure> { Ok(None) }
+    pub fn mark_static<Input, Failure>(&mut self, _: Input) -> Result<Option<gauges::Mark>, std::io::Error>
+    where Input: TryInto<&'static gauges::Scale, Error = Failure>, std::io::Error: From<Failure> { Ok(None) }
+    pub fn mark_extra_bound<'v, Input, Failure>(&mut self, _: Input) -> Result<Option<gauges::Mark>, std::io::Error>
+    where Input: TryInto<&'v gauges::Scale, Error = Failure>, std::io::Error: From<Failure>, Failure: Send { Ok(None) }
     pub fn counter(&self, start: u32) -> gauges::Counter { gauges::Counter::new(start) }
     pub fn readings(&self, empty: bool) -> gauges::Readings { gauges::Readings::new(empty) }
     pub fn calibration(&self, mode: u8) -> std::io::Result<Option<gauges::Calibration>> {
@@ -1925,6 +1940,14 @@ impl Repo {
             ("demo-gauges/Cargo.toml", "[package]\nname = \"demo-gauges\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned()),
             ("demo-gauges/src/lib.rs", r#"
 pub struct Scale(i32);
+impl<'v> TryFrom<&'v str> for &'v Scale {
+    type Error = std::io::Error;
+    fn try_from(input: &'v str) -> Result<Self, Self::Error> {
+        static ZERO: Scale = Scale(0);
+        static HIGH: Scale = Scale(9);
+        match input { "" => Ok(&ZERO), "échelle" => Ok(&HIGH), _ => Err(std::io::Error::other("unknown scale")) }
+    }
+}
 impl Scale {
     pub fn new(value: i32) -> Self { Self(value) }
     pub fn raw_level(&self) -> i32 { self.0 }
@@ -2290,10 +2313,14 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (181, 141),
+            (183, 144),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        assert!(source.contains("pub fn repo_mark_for_text(") && source.contains("pub fn repo_optional_mark("));
+        for name in ["mark_other_error", "mark_static", "mark_extra_bound"] {
+            assert!(!source.contains(&format!("Wraps `demo::Repo::{name}`")), "unchecked conversion in {name}");
+        }
         assert!(source.contains("runtime::Repo::from(std::clone::Clone::clone(item_key.source_repo()))"),
             "the handle stores the result of the rebuilt receiver's method");
         assert!(!source.contains("pub fn permanent(") && !source.contains("pub fn unchecked("));
