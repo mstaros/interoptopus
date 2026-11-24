@@ -1792,6 +1792,7 @@ impl Repo {
     where Input: TryInto<&'v gauges::Scale, Error = Failure>, std::io::Error: From<Failure>, Failure: Send { Ok(None) }
     pub fn counter(&self, start: u32) -> gauges::Counter { gauges::Counter::new(start) }
     pub fn readings(&self, empty: bool) -> gauges::Readings { gauges::Readings::new(empty) }
+    pub fn count_readings(&self, readings: Option<&gauges::Readings>) -> usize { readings.map_or(0, |r| r.rows().len()) }
     pub fn calibration(&self, mode: u8) -> std::io::Result<Option<gauges::Calibration>> {
         match mode { 0 => Ok(None), 1 | 2 => Ok(Some(gauges::Calibration::new(mode))), _ => Err(std::io::Error::other("bad calibration")) }
     }
@@ -2015,8 +2016,18 @@ impl Readings {
     }
     pub fn rows(&self) -> &[Reading] { &self.0 }
     pub fn maybe_rows(&self) -> Option<&[Reading]> { (!self.0.is_empty()).then_some(self.rows()) }
+    pub fn first_owned(&self) -> Option<Reading> {
+        self.0.first().map(|r| Reading { value: r.value, bytes: r.bytes.clone(), note: r.note.clone() })
+    }
+    pub fn require_rows(&self) -> Result<(), Unread> { self.0.first().map(|_| ()).ok_or(Unread(0)) }
+    pub fn opaque_error(&self) -> Result<(), Mark> { self.0.first().map(|_| ()).ok_or_else(Mark::sample) }
+    pub fn incomplete(&self) -> Calibration { Calibration::new(2) }
+    pub fn repo_readings(&self) -> usize { self.0.len() }
 }
 pub struct Unread(u8);
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} unread", self.0) }
+}
 impl Unread {
     pub fn sample() -> Self { Self(3) }
     #[deprecated] pub fn old(&self) -> u8 { self.0 }
@@ -2313,7 +2324,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (183, 144),
+            (184, 144),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -2324,6 +2335,10 @@ impl Local {
         assert!(source.contains("runtime::Repo::from(std::clone::Clone::clone(item_key.source_repo()))"),
             "the handle stores the result of the rebuilt receiver's method");
         assert!(!source.contains("pub fn permanent(") && !source.contains("pub fn unchecked("));
+        assert!(source.contains("Wraps `demo::gauges::Readings::first_owned`"));
+        for name in ["opaque_error", "incomplete", "repo_readings"] {
+            assert!(!source.contains(&format!("Wraps `demo::gauges::Readings::{name}`")));
+        }
         for field in ["obsolete", "dispose", "suppressed", "level_value", "levelValue", "repo_calibration", "guard", "locked", "children"] {
             assert!(!source.contains(&format!("Wraps `demo::gauges::Calibration::{field}`")), "unavailable field {field}");
         }

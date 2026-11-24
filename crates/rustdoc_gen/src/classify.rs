@@ -1735,8 +1735,21 @@ impl<'a> Classifier<'a> {
                 _ => false,
             };
         }
-        let Some(ty) = &method.output else { return false };
-        let ty = match ty {
+        let Some(output) = &method.output else { return false };
+        let resolved = self.resolve_type(output);
+        let value = match &resolved {
+            Type::ResolvedPath(p) if self.renderer.path(p) == "core::result::Result" => {
+                let Some([GenericArg::Type(ok), GenericArg::Type(Type::ResolvedPath(error))]) = plain_args(p) else { return false };
+                let canonical = self.renderer.path(error);
+                if !matches!(plain_args(error), Some([])) || !self.implementations.is_concrete_value(&canonical)
+                    || !self.implementations.implements_exactly(&canonical, DISPLAY) { return false; }
+                if matches!(ok, Type::Tuple(parts) if parts.is_empty()) { return true; }
+                ok
+            }
+            other => other,
+        };
+        if self.copyable_field(value, &mut BTreeSet::new()) { return true; }
+        let ty = match value {
             Type::ResolvedPath(p) if self.renderer.path(p) == "core::option::Option" => {
                 let Some([GenericArg::Type(inner)]) = plain_args(p) else { return false };
                 inner
@@ -1744,7 +1757,6 @@ impl<'a> Classifier<'a> {
             other => other,
         };
         match ty {
-            Type::Primitive(name) => PRIMITIVES.contains(&name.as_str()),
             Type::BorrowedRef { is_mutable: false, type_, .. } => match type_.as_ref() {
                 Type::Primitive(name) => name == "str",
                 Type::Slice(elem) => is_byte(elem) || self.slice_record(elem),

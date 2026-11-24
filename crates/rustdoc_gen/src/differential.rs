@@ -73,6 +73,10 @@ fn main() {
             format!("{}:{}:{}", r.value, csv(&r.bytes), r.note.as_deref().unwrap_or("-"))).collect::<Vec<_>>();
         println!("rows={}", rows.join("|"));
         println!("optional_rows={:?}", readings.maybe_rows().map(|v| v.len()));
+        println!("require_rows={}", readings.require_rows().is_ok());
+        let first = readings.first_owned();
+        drop(readings);
+        println!("first_owned={}", first.map_or_else(|| "-".into(), |r| format!("{}:{}", r.value, csv(&r.bytes))));
     }
     let (batch, present) = demo::reading_batch();
     println!("batch={},{}", batch[0].value, present);
@@ -435,6 +439,10 @@ static class Program
             using var readings = GaugesReadings.RepoReadings(repo, empty);
             using var rows = readings.Rows();
             using var optionalRows = readings.MaybeRows();
+            using var first = readings.FirstOwned();
+            bool valid;
+            try { readings.RequireRows(); valid = true; }
+            catch (EnumException<Error>) { valid = false; }
             readings.Dispose();
             var copied = new List<string>();
             for (int i = 0; i < rows.Count; ++i)
@@ -444,6 +452,9 @@ static class Program
             }
             Console.WriteLine("rows=" + string.Join("|", copied));
             Console.WriteLine("optional_rows=" + (optionalRows.IsNone ? "None" : $"Some({optionalRows.AsSome().Count})"));
+            Console.WriteLine("require_rows=" + (valid ? "true" : "false"));
+            using var item = first.IsNone ? null : first.AsSome();
+            Console.WriteLine("first_owned=" + (item is null ? "-" : $"{item.value_}:{Csv(item.bytes.ToArray())}"));
         }
         using (var batch = Interop.demo_reading_batch().AsOk())
         using (var row = batch.item0[0])

@@ -714,20 +714,28 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
     for f in functions.iter().filter(|f| !decided.contains(f.path.as_str())) {
         let Some(output) = &f.output else { continue };
         let Some((source, _)) = factory_target(&lookup.resolve_type(output), f.owner.as_deref(), f, &lookup, renderer) else { continue };
-        if facts.dependency_methods.contains_key(&source) && classifier.mapping(&source).is_none() && !classifier.has_opaque_data_conversion(&source) {
+        if facts.dependency_methods.contains_key(&source) && !classifier.has_opaque_data_conversion(&source)
+            && (classifier.mapping(&source).is_none() || classifier.inferred_service_path(&source).is_some()) {
             producers.entry(source).or_default().push(f);
         }
     }
     let mut candidates = BTreeMap::<String, Vec<(String, Vec<Function>)>>::new();
     for (source, functions) in producers {
-        let Some(name) = lookup.inferred_service_path(&source).and_then(crate::classify::mirror_name) else { continue };
-        if name == service_name(classifier) || classifier.claims_type_name(&name) || classifier.is_inferred_service(&name) { continue; }
         let mut trial = classifier.clone();
-        trial.infer_service(&source, Some(&name), false);
+        let name = if classifier.inferred_service_path(&source).is_some() {
+            let Some(name) = classifier.service_name(&source) else { continue };
+            name
+        } else {
+            let Some(name) = lookup.inferred_service_path(&source).and_then(crate::classify::mirror_name) else { continue };
+            if name == service_name(classifier) || classifier.claims_type_name(&name) || classifier.is_inferred_service(&name) { continue; }
+            trial.infer_service(&source, Some(&name), false);
+            name
+        };
         let context = Context { renderer, classifier: &trial, runtime: "crate::runtime", provenance: "", vector_helpers: VectorHelpers::Manual };
         let emitter = Emitter::new(&context);
-        let factories = emitter.factory_names(&functions, &name);
+        let mut factories = emitter.factory_names(&functions, &name);
         if factories.is_empty() { continue; }
+        if trial.uses_default_constructor(&name) { factories.insert("Default".to_owned()); }
         let mut methods = BTreeMap::<String, Vec<&Function>>::new();
         for f in &facts.dependency_methods[&source] {
             if !trial.dependency_method_output(f) || emitter.callable_member(f).is_none() { continue; }
@@ -744,7 +752,7 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
     for (name, mut group) in candidates {
         if group.len() == 1 {
             let (source, methods) = group.pop().expect("one dependency service");
-            classifier.infer_service(&source, Some(&name), false);
+            if classifier.mapping(&source).is_none() { classifier.infer_service(&source, Some(&name), false); }
             classifier.retained_methods.insert(name, methods);
         }
     }
@@ -1316,11 +1324,17 @@ impl Emitter<'_> {
         Ok(plan)
     }
 
-    /// Names reserved by callable factories that produce this service without taking it as input.
+    /// Reserve every callable factory name if at least one factory can create the first instance.
     fn factory_names(&self, functions: &[&Function], name: &str) -> BTreeSet<String> {
-        functions.iter().filter_map(|f| self.callable_member(f)).filter(|m|
-            m.owned_type.as_ref().is_some_and(|(ty, _)| ty == name) && !m.owned_inputs.contains_key(name)
-        ).map(|m| pascal(&m.name)).collect()
+        let mut names = BTreeSet::new();
+        let mut has_producer = false;
+        for member in functions.iter().filter_map(|f| self.callable_member(f)) {
+            if member.owned_type.as_ref().is_some_and(|(ty, _)| ty == name) {
+                has_producer |= !member.owned_inputs.contains_key(name);
+                names.insert(pascal(&member.name));
+            }
+        }
+        if has_producer { names } else { BTreeSet::new() }
     }
 
     /// A method that both classification and lowering can expose with the current type mappings.
