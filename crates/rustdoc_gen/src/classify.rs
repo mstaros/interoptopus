@@ -732,6 +732,7 @@ impl Implementations {
             if item.deprecation.is_none() && dependency {
                 let mut methods = surface::dependency_methods(krate, renderer, &structure.impls, &canonical, public);
                 for method in &mut methods {
+                    for (_, ty) in &mut method.params { *ty = portable(ty, renderer); }
                     method.output = method.output.as_ref().map(|ty| portable(ty, renderer));
                 }
                 self.dependency_inherent.insert(canonical.clone(), methods);
@@ -1815,8 +1816,22 @@ impl<'a> Classifier<'a> {
     }
 
     /// Exclusive operations may update the stored value and return a scalar or unit.
-    /// Shared operations must return a value that can be copied while the borrow is live.
-    pub(crate) fn dependency_method_output(&self, method: &Function) -> bool {
+    /// A shared reader can take a text or byte query and must copy its result while both borrows are live.
+    pub(crate) fn dependency_method_supported(&self, method: &Function) -> bool {
+        if let [(_, query)] = method.params.as_slice() {
+            let Type::BorrowedRef { is_mutable: false, type_, .. } = query else { return false };
+            let supported = match type_.as_ref() {
+                Type::Primitive(name) => name == "str",
+                Type::Slice(element) => is_byte(element),
+                Type::ResolvedPath(path) if matches!(plain_args(path), Some([])) => {
+                    let canonical = self.renderer.path(path);
+                    self.mapping(&canonical) == Some(Mapping::Bytes)
+                        && (!self.implementations.documents(&canonical) || self.implementations.borrowed_byte_views.contains(&canonical))
+                }
+                _ => false,
+            };
+            if !supported { return false; }
+        }
         if method.receiver == Receiver::Exclusive {
             return match &method.output {
                 None => true,
@@ -1847,6 +1862,8 @@ impl<'a> Classifier<'a> {
             other => other,
         };
         match ty {
+            Type::ResolvedPath(p) if self.renderer.path(p) == "core::ops::range::Range" && self.mapping("core::ops::range::Range").is_none() =>
+                matches!(plain_args(p), Some([GenericArg::Type(Type::Primitive(integer))]) if ffi_integer(integer)),
             Type::BorrowedRef { is_mutable: false, type_, .. } => match type_.as_ref() {
                 Type::Primitive(name) => name == "str",
                 Type::Slice(elem) => is_byte(elem) || self.slice_record(elem),

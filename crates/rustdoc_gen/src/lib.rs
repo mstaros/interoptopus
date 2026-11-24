@@ -1967,6 +1967,12 @@ impl<'v> TryFrom<&'v str> for &'v Scale {
 impl Scale {
     pub fn new(value: i32) -> Self { Self(value) }
     pub fn raw_level(&self) -> i32 { self.0 }
+    #[allow(non_snake_case)]
+    pub fn rawLevel(&self, query: &str) -> usize { query.len() }
+    pub fn strip_marker<'q>(&self, query: &'q [u8]) -> Option<&'q [u8]> { query.strip_prefix(&[255]) }
+    pub fn permanent_query(&self, _: &'static [u8]) -> bool { true }
+    pub fn change_query(&mut self, _: &[u8]) -> bool { true }
+    pub fn writable_query(&self, _: &mut [u8]) -> bool { true }
     pub fn next_level(&self) -> i32 { self.0.saturating_add(1) }
     pub fn clear(&mut self) { self.0 = 0; }
     pub fn permanent(&'static self) -> i32 { self.0 }
@@ -1984,6 +1990,9 @@ impl Mark {
     pub fn next_level(&self, step: i32) -> i32 { self.scale.raw_level().saturating_add(step) }
     pub fn octets(&self) -> &[u8] { &self.octets }
     pub fn label(&self) -> Option<&str> { self.label.as_deref() }
+    pub fn label_span(&self, text: &str) -> Option<std::ops::Range<usize>> {
+        self.label.as_ref()?.find(text).map(|start| start..start + text.len())
+    }
 }
 #[allow(non_snake_case)]
 pub struct Calibration {
@@ -2358,6 +2367,12 @@ impl Local {
         assert!(!source.contains("pub fn permanent(") && !source.contains("pub fn unchecked("));
         assert!(source.contains("demo::gauges::Scale::raw_level(std::ops::Deref::deref("));
         assert!(source.contains("Wraps `demo::MarkSnapshot::octets`") && source.contains("Wraps `demo::MarkSnapshot::raw_level`"));
+        for owner in ["demo::gauges::Mark", "demo::MarkSnapshot"] {
+            for name in ["strip_marker", "label_span"] { assert!(source.contains(&format!("Wraps `{owner}::{name}`"))); }
+            for name in ["rawLevel", "permanent_query", "change_query", "writable_query"] {
+                assert!(!source.contains(&format!("Wraps `{owner}::{name}`")));
+            }
+        }
         for name in ["label", "next_level", "clear", "permanent", "unchecked"] {
             assert!(!source.contains(&format!("Wraps `demo::MarkSnapshot::{name}`")));
         }

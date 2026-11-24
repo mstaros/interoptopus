@@ -745,13 +745,17 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
             trial.shared_dependency_readers(&source)
         } else { facts.dependency_methods(&source) };
         for f in readers {
-            if !trial.dependency_method_output(&f) || emitter.callable_member(&f).is_none() { continue; }
+            if !trial.dependency_method_supported(&f) || emitter.callable_member(&f).is_none() { continue; }
             let member = pascal(&escaped(&f.name));
             if available_service_member(&member, &name, &factories) {
                 methods.entry(member).or_default().push(f);
             }
         }
-        let methods: Vec<_> = methods.into_values().filter(|group| group.len() == 1).flatten().collect();
+        let methods: Vec<_> = methods.into_values().filter_map(|mut group| {
+            // An existing zero-argument reader keeps its managed name when a query normalizes to it.
+            if group.len() > 1 { group.retain(|f| f.params.is_empty()); }
+            (group.len() == 1).then(|| group.pop().expect("one reader"))
+        }).collect();
         if !methods.is_empty() { candidates.entry(name).or_default().push((source, methods)); }
     }
     for (name, mut group) in candidates {
@@ -1201,7 +1205,9 @@ impl Emitter<'_> {
             let inner = format!("self.inner.{borrow}().expect(\"owned Rust object already consumed\")");
             let call = if let Some(owner) = &function.deref_owner {
                 let target = if self.mapping(path) == Some(Mapping::Shared) { SHARED_DEREF.to_owned() } else { format!("std::ops::Deref::deref({inner})") };
-                format!("{owner}::{method}({target})")
+                let mut inputs = vec![target];
+                inputs.extend(arguments);
+                format!("{owner}::{method}({})", inputs.join(", "))
             } else { format!("{inner}.{call}") };
             let unit = Type::Tuple(Vec::new());
             *self.current.borrow_mut() = (function.name.clone(), item_path(&function.path).to_owned());

@@ -68,7 +68,8 @@ pub(crate) const TEST_HEADER: rustdoc_types::FunctionHeader =
 impl Function {
     /// An inherent dependency method whose receiver can be borrowed for this call.
     pub(crate) fn dependency_method(&self) -> bool {
-        matches!(self.receiver, Receiver::Shared | Receiver::Exclusive) && self.scoped_receiver && self.params.is_empty()
+        matches!(self.receiver, Receiver::Shared | Receiver::Exclusive) && self.scoped_receiver
+            && (self.params.is_empty() || (self.receiver == Receiver::Shared && self.params.len() == 1))
             && !self.deprecated && !self.header.is_unsafe && !self.header.is_async && !self.has_other_bounds
             && self.generics.is_empty() && self.consts.is_empty()
     }
@@ -154,6 +155,9 @@ pub fn dependency_methods(krate: &Crate, renderer: &Renderer, impls: &[Id], cano
             || renderer.path(owner) != canonical || !general_receiver(krate, imp, owner) { continue; }
         for item in imp.items.iter().filter_map(|id| krate.index.get(id)) {
             let Some(mut method) = function(item, public, renderer, None) else { continue };
+            if let [(_, query)] = method.params.as_slice() && let ItemEnum::Function(declaration) = &item.inner {
+                method.scoped_receiver &= local_borrow_target(declaration, query, false).is_some();
+            }
             method.owner = Some(canonical.to_owned());
             method.owner_public = Some(public.to_owned());
             methods.push(method);

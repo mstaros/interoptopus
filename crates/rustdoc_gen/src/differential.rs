@@ -314,6 +314,14 @@ fn main() {
     let level = copy.raw_level();
     drop(copy);
     println!("shared_readers={level}:{}", csv(&bytes));
+    for (text, mut bytes) in [("", vec![255]), ("é", vec![255, 0, 128]), ("absent", vec![7])] {
+        let reader = demo::mark_snapshot();
+        let span = reader.label_span(text);
+        let copied = reader.strip_marker(&bytes).map(<[u8]>::to_vec);
+        bytes.fill(7);
+        drop(reader);
+        println!("query={}:{}", span.map_or("-".into(), |r| format!("{}..{}", r.start, r.end)), copied.map_or("-".into(), |v| csv(&v)));
+    }
 }
 "#;
 
@@ -870,6 +878,19 @@ static class Program
         var markLevel = markCopy.RawLevel();
         markCopy.Dispose();
         Console.WriteLine($"shared_readers={markLevel}:{Csv(markBytes.ToArray())}");
+        foreach (var (text, input) in new[] { ("", new byte[] {255}), ("é", new byte[] {255,0,128}), ("absent", new byte[] {7}) })
+        {
+            using var reader = MarkSnapshot.DemoMarkSnapshot();
+            using var needle = text.Utf8();
+            using var bytesArg = input.Slice();
+            var span = reader.LabelSpan(needle);
+            using var found = reader.StripMarker(bytesArg);
+            bytesArg.Dispose();
+            Array.Fill(input, (byte)7);
+            reader.Dispose();
+            var bounds = span.IsSome ? $"{span.AsSome().start}..{span.AsSome().end}" : "-";
+            Console.WriteLine($"query={bounds}:{(found.IsSome ? Csv(found.AsSome().ToArray()) : "-")}");
+        }
     }
 }
 "#;
