@@ -2069,6 +2069,19 @@ impl Scale {
 }
 pub struct SampleQuery<'a> { pub text: &'a str, pub data: &'a [u8] }
 pub type PermanentSample = SampleQuery<'static>;
+#[derive(Clone)]
+pub struct SampleBytes(Vec<u8>);
+impl AsRef<[u8]> for SampleBytes {
+    fn as_ref(&self) -> &[u8] { &self.0 }
+}
+pub struct SampleView<'a> {
+    pub label: Option<&'a str>,
+    pub bytes: std::borrow::Cow<'a, [u8]>,
+    pub key: std::borrow::Cow<'a, SampleBytes>,
+    pub level: i32,
+}
+#[repr(C, packed)]
+pub struct PackedSample<'a> { pub data: &'a [u8] }
 pub struct Mark { octets: Vec<u8>, label: Option<String>, scale: Scale }
 impl std::ops::Deref for Mark {
     type Target = Scale;
@@ -2085,6 +2098,21 @@ impl Mark {
     pub fn permanent_sample(&self, query: SampleQuery<'static>) -> Reading { self.read_sample(query) }
     pub fn aliased_sample(&self, query: PermanentSample) -> Reading { self.read_sample(query) }
     pub fn borrowed_sample<'a>(&self, query: SampleQuery<'a>) -> SampleQuery<'a> { query }
+    pub fn sample_view<'a>(&'a self, query: SampleQuery<'a>) -> Option<SampleView<'a>> {
+        use std::borrow::Cow;
+        let (label, bytes) = match query.text {
+            "miss" => return None,
+            "receiver" => (self.label(), Cow::Borrowed(self.octets())),
+            "owned" => (None, Cow::Owned(query.data.iter().rev().copied().collect())),
+            _ => (Some(query.text), Cow::Borrowed(query.data)),
+        };
+        static EMPTY: SampleBytes = SampleBytes(Vec::new());
+        let key = if query.text == "receiver" { Cow::Borrowed(&EMPTY) } else { Cow::Owned(SampleBytes(query.data.to_vec())) };
+        Some(SampleView { label, bytes, key, level: self.scale.raw_level() })
+    }
+    pub fn packed_sample<'a>(&self, query: SampleQuery<'a>) -> PackedSample<'a> { PackedSample { data: query.data } }
+    #[allow(non_snake_case)]
+    pub fn readSample<'a>(&self, query: SampleQuery<'a>) -> SampleQuery<'a> { query }
     pub fn receiver_sample(&self, _: SampleQuery<'_>) -> Option<&str> { self.label() }
     #[allow(non_snake_case)]
     pub fn nextLevel(&self, query: SampleQuery<'_>) -> Reading { self.read_sample(query) }
@@ -2180,6 +2208,7 @@ impl Readings {
             Reading { value: 4, bytes: vec![0xff, 0], note: None },
         ] })
     }
+    pub fn packets_up_to(&self, limit: u8) -> impl Iterator<Item = &[u8]> { self.packets().take(usize::from(limit)) }
     pub fn packets(&self) -> impl Iterator<Item = &[u8]> { self.0.iter().map(|r| r.bytes.as_slice()) }
     pub fn mutable_packets(&mut self) -> impl Iterator<Item = &mut [u8]> { self.0.iter_mut().map(|r| r.bytes.as_mut_slice()) }
     pub fn labels(&self) -> impl Iterator<Item = std::ffi::OsString> { self.0.iter().map(|r| r.value.to_string().into()) }
@@ -2243,7 +2272,7 @@ impl Local {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags", "demo::gauges::Calibration::suppressed", "demo_gauges::Mark::hidden_sample", "demo_gauges::Reading::hidden_value", "demo::gauges::Reading::ignored_value"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned", "demo_gauges::SampleBytes": "bytes"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags", "demo::gauges::Calibration::suppressed", "demo_gauges::Mark::hidden_sample", "demo_gauges::Reading::hidden_value", "demo::gauges::Reading::ignored_value"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let deps: Vec<_> = extracted.crates.iter().skip(1).map(|c| c.json.clone()).collect();
@@ -2524,11 +2553,11 @@ impl Local {
         assert!(source.contains("demo::gauges::Scale::raw_level(std::ops::Deref::deref("));
         assert!(source.contains("Wraps `demo::MarkSnapshot::octets`") && source.contains("Wraps `demo::MarkSnapshot::raw_level`"));
         for owner in ["demo::gauges::Mark", "demo::MarkSnapshot"] {
-            for name in ["strip_marker", "label_span", "sample_at", "next_level", "read_sample", "find_sample"] {
+            for name in ["strip_marker", "label_span", "sample_at", "next_level", "read_sample", "find_sample", "borrowed_sample", "sample_view"] {
                 assert!(source.contains(&format!("Wraps `{owner}::{name}`")), "missing {owner}::{name}");
             }
             for name in ["rawLevel", "stripMarker", "labelSpan", "permanent_query", "change_query", "writable_query", "static_suffix", "data_argument",
-                "permanent_sample", "aliased_sample", "borrowed_sample", "receiver_sample", "hidden_sample", "nextLevel"] {
+                "permanent_sample", "aliased_sample", "packed_sample", "readSample", "receiver_sample", "hidden_sample", "nextLevel"] {
                 assert!(!source.contains(&format!("Wraps `{owner}::{name}`")), "unexpected {owner}::{name}");
             }
         }

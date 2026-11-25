@@ -128,11 +128,12 @@ fn main() {
     for (empty, limit) in [(false, 0), (false, 1), (true, 0)] {
         let mut packets = Vec::new();
         let readings = repo.readings(empty);
+        let limited = readings.packets_up_to(1).map(<[u8]>::to_vec).collect::<Vec<_>>();
         let done = readings.packets().all(|v| {
             packets.push(v.to_vec()); limit == 0 || packets.len() != limit
         });
         drop(readings);
-        println!("slices={done}/{packets:?}");
+        println!("slices={done}/{packets:?}/{limited:?}");
     }
     let first = repo.weight(9);
     let second = repo.maybe_weight(2);
@@ -368,6 +369,23 @@ fn main() {
             Some(Sample::Bytes(v)) => csv(&v), Some(Sample::Cropped { length }) => format!("crop={length}"),
         };
         println!("sample={next}:{sample}");
+    }
+    for owned in [false, true] {
+        for text in ["", "input", "receiver", "owned", "miss"] {
+            let mut data = vec![255, 0, 128];
+            let direct = demo::gauges::Mark::sample();
+            let shared = demo::mark_snapshot();
+            let source: &demo::gauges::Mark = if owned { &direct } else { &shared };
+            let query = || demo::gauges::SampleQuery { text, data: &data };
+            let echo = source.borrowed_sample(query());
+            let echo = format!("{}:{}", echo.text, csv(echo.data));
+            let view = source.sample_view(query()).map(|v| {
+                format!("{}:{}:{}:{}", v.label.unwrap_or("-"), csv(v.bytes.as_ref()), csv(AsRef::<[u8]>::as_ref(v.key.as_ref())), v.level)
+            });
+            drop((direct, shared));
+            data.fill(7);
+            println!("view={echo}/{}", view.as_deref().unwrap_or("none"));
+        }
     }
     for (text, mut data) in [("", vec![]), ("échelle", vec![0, 255, 128])] {
         let reader = demo::mark_snapshot();
@@ -660,9 +678,11 @@ static class Program
         {
             var packets = new List<VecByte>();
             using var readings = GaugesReadings.RepoReadings(repo, empty);
+            var limited = new List<VecByte>();
+            if (!readings.VisitPacketsUpTo(1, v => { limited.Add(v); return true; })) throw new InvalidOperationException("reader stopped");
             bool done = readings.VisitPackets(v => { packets.Add(v); return limit == 0 || packets.Count != limit; });
             readings.Dispose();
-            Console.WriteLine($"slices={done.ToString().ToLowerInvariant()}/{PacketRows(packets)}");
+            Console.WriteLine($"slices={done.ToString().ToLowerInvariant()}/{PacketRows(packets)}/{PacketRows(limited)}");
         }
         try {
             Interop.visit_demo_packet_labels(true, v => { v.Dispose(); throw new FormatException("packet callback"); });
@@ -1053,6 +1073,29 @@ static class Program
                 sample = value.IsEmpty ? "empty" : value.IsBytes ? Csv(value.AsBytes().ToArray()) : $"crop={value.AsCropped()}";
             }
             Console.WriteLine($"sample={next}:{sample}");
+        }
+        foreach (bool owned in new[] { false, true })
+        foreach (var text in new[] { "", "input", "receiver", "owned", "miss" })
+        {
+            var bytes = new byte[] { 255, 0, 128 };
+            using var input = new GaugesSampleQuery { text = text.Utf8(), data = VecByte.From(bytes.AsSpan()) };
+            using var owner = Repo.Open(path);
+            using var direct = GaugesMark.RepoTakeMark(owner, 1)!;
+            owner.Dispose();
+            using var shared = MarkSnapshot.DemoMarkSnapshot();
+            using var echo = owned ? direct.BorrowedSample(in input) : shared.BorrowedSample(in input);
+            using var view = owned ? direct.SampleView(in input) : shared.SampleView(in input);
+            input.Dispose();
+            direct.Dispose();
+            shared.Dispose();
+            Array.Fill(bytes, (byte)7);
+            var result = "none";
+            if (view.IsSome)
+            {
+                var v = view.AsSome();
+                result = $"{(v.label.IsSome ? v.label.AsSome().String : "-")}:{Csv(v.bytes.ToArray())}:{Csv(v.key.ToArray())}:{v.level}";
+            }
+            Console.WriteLine($"view={echo.text.String}:{Csv(echo.data.ToArray())}/{result}");
         }
         foreach (var (text, data) in new[] { ("", Array.Empty<byte>()), ("échelle", new byte[] { 0, 255, 128 }) })
         {

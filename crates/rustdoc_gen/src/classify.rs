@@ -736,16 +736,16 @@ impl Implementations {
             }
         }
         if let Some(def) = struct_def(krate, renderer, item, structure, public) {
-            if item.deprecation.is_none() && (def.sole_type_parameter.is_some() || (dependency && structure.generics.params.is_empty()))
+            if item.deprecation.is_none() && (def.sole_type_parameter.is_some() || (dependency && (structure.generics.params.is_empty() || def.call_lifetime.is_some())))
                 && !item.attrs.iter().any(|attr| matches!(attr, Attribute::Repr(repr) if repr.packed.is_some()))
                 && let StructKind::Plain { fields, .. } = &structure.kind
             {
                 let readable = fields.iter().filter_map(|id| krate.index.get(id))
                     .filter(|field| field.deprecation.is_none()).filter_map(|field| field.name.clone()).collect();
-                if def.sole_type_parameter.is_some() {
-                    self.generic_field_records.insert(canonical.clone(), readable);
-                } else {
+                if structure.generics.params.is_empty() {
                     self.field_records.insert(canonical.clone(), (public.to_owned(), readable));
+                } else {
+                    self.generic_field_records.insert(canonical.clone(), readable);
                 }
             }
             self.structs.insert(canonical.clone(), def);
@@ -2008,32 +2008,67 @@ impl<'a> Classifier<'a> {
         self.infer_as(source, Mapping::Owned, Some(name), false);
     }
 
-    /// A shared method can take a fresh record view and return a complete, independently owned record.
-    pub(crate) fn dependency_record_reader(&self, method: &Function) -> bool {
-        let [(_, Type::ResolvedPath(input))] = method.params.as_slice() else { return false };
-        if method.receiver != Receiver::Shared || !method.dependency_method() { return false; }
-        match plain_args(input) {
-            Some([]) => {}
-            Some([GenericArg::Lifetime(lifetime)]) if lifetime != "'static" => {}
-            _ => return false,
+    /// The value returned by a shared dependency reader taking one reconstructible record.
+    fn record_query_result<'f>(&self, method: &'f Function) -> Option<&'f Type> {
+        let [(_, Type::ResolvedPath(input))] = method.params.as_slice() else { return None };
+        if method.receiver != Receiver::Shared || !method.dependency_method() { return None; }
+        match plain_args(input)? {
+            [] => {}
+            [GenericArg::Lifetime(lifetime)] if lifetime != "'static" => {}
+            _ => return None,
         }
         let input = self.renderer.path(input);
-        if self.mapping(&input).is_some() || !self.implementations.struct_def(&input).is_some_and(|def| self.can_borrow_record(def)) {
-            return false;
-        }
-
-        let Some(output) = &method.output else { return false };
-        let value = match output {
+        if self.mapping(&input).is_some() || !self.can_borrow_record(self.implementations.struct_def(&input)?) { return None; }
+        match method.output.as_ref()? {
             Type::ResolvedPath(path) if self.renderer.path(path) == "core::option::Option" => {
-                let Some([GenericArg::Type(inner)]) = plain_args(path) else { return false };
-                inner
+                let [GenericArg::Type(inner)] = plain_args(path)? else { return None };
+                Some(inner)
             }
-            other => other,
-        };
-        let Type::ResolvedPath(path) = value else { return false };
+            other => Some(other),
+        }
+    }
+
+    /// A shared method can take a fresh record view and return a complete, independently owned record.
+    pub(crate) fn dependency_record_reader(&self, method: &Function) -> bool {
+        let Some(value @ Type::ResolvedPath(path)) = self.record_query_result(method) else { return false };
         let output = self.renderer.path(path);
         matches!(plain_args(path), Some([])) && self.mapping(&output).is_none()
             && self.implementations.struct_def(&output).is_some() && self.copyable_field(value, &mut BTreeSet::new(), true)
+    }
+
+    /// Copy a single-lifetime answer before either the query or the receiver goes out of scope.
+    pub(crate) fn dependency_view_reader(&self, method: &Function) -> bool {
+        let Some(Type::ResolvedPath(path)) = self.record_query_result(method) else { return false };
+        let output = self.renderer.path(path);
+        let facts = self.implementations;
+        if self.mapping(&output).is_some() || !matches!(plain_args(path), Some([] | [GenericArg::Lifetime(_)])) { return false; }
+        let (Some(def), Some(fields), Some(public)) = (facts.struct_def(&output), facts.generic_field_records.get(&output), facts.nameable(&output))
+            else { return false };
+        def.call_lifetime.is_some() && !def.fields.is_empty() && fields.len() == def.fields.len()
+            && def.fields.iter().all(|(name, ty)| {
+                ![&output, &def.public, &public].iter().any(|owner| self.excludes(&format!("{owner}::{name}"))) && self.copied_view_field(ty)
+            })
+    }
+
+    fn copied_view_field(&self, ty: &Type) -> bool {
+        let target = match ty {
+            Type::BorrowedRef { is_mutable: false, type_, .. } => type_.as_ref(),
+            Type::ResolvedPath(path) if self.renderer.path(path) == "core::option::Option" => {
+                return matches!(plain_args(path), Some([GenericArg::Type(inner)]) if self.copied_view_field(inner));
+            }
+            Type::ResolvedPath(path) if self.renderer.path(path) == "alloc::borrow::Cow" => {
+                let args = type_args(path);
+                let [target] = args.as_slice() else { return false };
+                *target
+            }
+            other => return self.copyable_field(other, &mut BTreeSet::new(), true),
+        };
+        match target {
+            Type::Primitive(name) => name == "str" || PRIMITIVES.contains(&name.as_str()),
+            Type::Slice(element) => is_byte(element),
+            Type::ResolvedPath(path) => matches!(plain_args(path), Some([])) && self.mapping(&self.renderer.path(path)) == Some(Mapping::Bytes),
+            _ => false,
+        }
     }
 
     /// A value query rebuilds its receiver and copies the answer before that receiver goes out of scope.

@@ -475,10 +475,7 @@ impl Input {
 
     /// The service wrapper's parameter and the native argument it supplies.
     fn service_argument(&self, name: &str, borrow_record: bool, setup: &mut Vec<String>) -> Result<(String, String), String> {
-        if borrow_record {
-            let Conv::Mirror { function, borrowed: false, fallible } = &self.conv else {
-                return Err(format!("parameter {name} cannot borrow its record fields"));
-            };
+        if borrow_record && let Conv::Mirror { function, borrowed: false, fallible } = &self.conv {
             return Ok((format!("{name}: &{}", self.ffi), format!("{function}({name}){}", if *fallible { "?" } else { "" })));
         }
         if is_keyed(&self.conv) {
@@ -529,6 +526,8 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
     members.extend(&queries);
     let byte_visitors = emitter.dependency_readers(&members, |m| context.classifier.byte_iterator_item(m).is_some());
     members.extend(&byte_visitors);
+    let views = emitter.dependency_readers(&members, |m| context.classifier.dependency_view_reader(m));
+    members.extend(&views);
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
 }
 
@@ -1106,7 +1105,7 @@ impl Emitter<'_> {
                 if classifier.excludes(&format!("{source}::{}", method.name)) || classifier.classify(method).class != Class::Automatic { continue; }
                 self.reset();
                 let Ok(Planned::Member(member)) = self.owned_member(method, source, None, true) else { continue };
-                if member.requirements.byte_visitor.is_some() && exported.contains(&format!("{}_{}", native_service_prefix(&owner), member.name)) { continue; }
+                if exported.contains(&format!("{}_{}", native_service_prefix(&owner), member.name)) { continue; }
                 let name = pascal(&member.name);
                 if available_service_member(&name, &owner, names) && !(name == "Default" && classifier.uses_default_constructor(&owner))
                     && !(name == "CloneShared" && self.mapping(source) == Some(Mapping::Shared)) {
@@ -2442,8 +2441,17 @@ impl Emitter<'_> {
                 };
                 Ok((format!("ffi::Option<{ffi}>"), format!("ffi::Option::from({mapped})")))
             }
-            // A `Cow` converts like what it borrows; the conversions dereference through it.
-            ("alloc::borrow::Cow", [inner]) => self.payload_out(&borrowed(inner), binding),
+            ("alloc::borrow::Cow", [inner]) => {
+                if let Type::ResolvedPath(target) = inner
+                    && let target = self.context.renderer.path(target)
+                    && self.mapping(&target) == Some(Mapping::Bytes)
+                    && self.context.classifier.implementations().implements_reference(&target, AS_REF_BYTES)
+                {
+                    // Cow exposes its target, but does not inherit the target's AsRef<[u8]> implementation.
+                    return self.bytes_output(&target, &format!("std::ops::Deref::deref({binding})"));
+                }
+                self.payload_out(&borrowed(inner), binding)
+            }
             (_, []) => self.mapped_output(&canonical, binding, ty),
             _ => Err(self.rendered(ty)),
         }
