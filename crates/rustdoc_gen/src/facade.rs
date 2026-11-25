@@ -504,6 +504,8 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
     members.extend(&builders);
     let readers = emitter.dependency_record_readers(members.iter().copied());
     members.extend(&readers);
+    let queries = emitter.dependency_mirror_queries(&members);
+    members.extend(&queries);
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
 }
 
@@ -982,6 +984,56 @@ impl<'a> Emitter<'a> {
 }
 
 impl Emitter<'_> {
+    /// Consider only mirrors used by the preceding surface. A query cannot pull in another round of queries.
+    fn dependency_mirror_queries(&self, members: &[&Member]) -> Vec<Member> {
+        let classifier = self.context.classifier;
+        let owners: BTreeSet<_> = members.iter().flat_map(|member| member.mirrors.iter().map(|(path, _)| path)).collect();
+        let reserved = self.exported_member_names(members);
+        let mut candidates = BTreeMap::<String, Vec<Member>>::new();
+        for owner in owners {
+            let Some(methods) = classifier.implementations().dependency_inherent.get(owner) else { continue };
+            for method in methods {
+                if classifier.excludes(&format!("{owner}::{}", method.name)) || !classifier.dependency_mirror_query(method) { continue; }
+                if let Some(member) = self.callable_member(method)
+                    && member.place == Place::Free && !reserved.contains(member.name.as_str())
+                {
+                    candidates.entry(member.name.clone()).or_default().push(*member);
+                }
+            }
+        }
+        candidates.into_values().filter(|group| group.len() == 1).flatten().collect()
+    }
+
+    /// Free wrappers share the native symbol namespace with service methods and their generated helpers.
+    fn exported_member_names(&self, members: &[&Member]) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut services = BTreeSet::new();
+        for member in members {
+            let owner = match member.place {
+                Place::Service => Some(self.service.as_str()),
+                Place::Owned => member.owned_type.as_ref().map(|(name, _)| name.as_str()),
+                Place::Free => None,
+            };
+            if let Some(owner) = owner {
+                services.insert(owner);
+                names.insert(format!("{}_{}", native_service_prefix(owner), member.name));
+            } else {
+                names.insert(member.name.clone());
+            }
+            if member.requires_handle { services.insert(&self.service); }
+            services.extend(member.owned_inputs.keys().map(String::as_str));
+        }
+        for owner in services {
+            let prefix = native_service_prefix(owner);
+            names.insert(format!("{prefix}_destroy"));
+            if self.context.classifier.uses_default_constructor(owner) { names.insert(format!("{prefix}_default_")); }
+            if self.context.classifier.shared_types().any(|path| self.context.classifier.service_name(path).as_deref() == Some(owner)) {
+                names.insert(format!("{prefix}_clone_shared"));
+            }
+        }
+        names
+    }
+
     /// Add builders only to native values already owned by the selected surface.
     fn dependency_builders<'m>(&self, members: impl Iterator<Item = &'m Member>) -> Vec<Member> {
         let reserved = service_member_names(members);
@@ -3227,6 +3279,19 @@ fn item_path(path: &str) -> &str {
     path.split('#').next().unwrap_or(path)
 }
 
+/// The default service prefix used by the FFI macro, including its treatment of capital-letter runs.
+fn native_service_prefix(service: &str) -> String {
+    let mut prefix = String::new();
+    let mut chars = service.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_uppercase() && !prefix.is_empty() && chars.peek().is_some_and(|next| next.is_lowercase()) {
+            prefix.push('_');
+        }
+        prefix.push(ch.to_lowercase().next().unwrap_or(ch));
+    }
+    prefix
+}
+
 /// The free-function name for a surface path, such as `demo_env_agent` for `demo::env::agent`.
 fn free_name(path: &str, mirror_member: bool) -> String {
     let parts = item_path(path);
@@ -3490,6 +3555,30 @@ mod tests {
         let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let functions: Vec<&Function> = functions.iter().collect();
         emit(&functions, &context).expect("the functions lower")
+    }
+
+    #[test]
+    fn dependency_queries_require_a_selected_mirror_and_yield_existing_exports() {
+        let mut facts = enums();
+        let owner = "demo::Mode";
+        let queries = ["read", "destroy", "size", "active"].map(|name| {
+            function(&format!("{owner}::{name}"), Some(owner), Receiver::Shared, Vec::new(), Some(Type::Primitive("bool".to_owned())))
+        });
+        facts.dependency_inherent.insert(owner.to_owned(), queries.into());
+        let renderer = renderer();
+        let types = BTreeMap::from([("demo::DemoMode".to_owned(), Mapping::Handle)]);
+        let classifier = Classifier::new(&renderer, &types, &[], &facts);
+        let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
+        let free = function("demo::mode_size", None, Receiver::None, Vec::new(), None);
+        let service = function("demo::DemoMode::read", Some("demo::DemoMode"), Receiver::Shared, Vec::new(), None);
+        let producer = function("demo::mode", None, Receiver::None, Vec::new(), Some(ty(16)));
+        let absent = emit(&[&free, &service], &context).unwrap().source;
+        assert!(!absent.contains("Wraps `demo::Mode::"));
+        let source = emit(&[&free, &service, &producer], &context).unwrap().source;
+        assert!(source.contains("Wraps `demo::Mode::active`"));
+        for name in ["read", "destroy", "size"] {
+            assert!(!source.contains(&format!("Wraps `demo::Mode::{name}`")));
+        }
     }
 
     #[test]

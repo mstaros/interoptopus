@@ -530,7 +530,11 @@ impl Implementations {
             let local = krate.paths.get(&item.id).filter(|summary| summary.crate_id == 0).zip(public_paths.get(&item.id));
             match (&item.inner, local) {
                 (ItemEnum::Enum(enumeration), Some((summary, public))) => {
-                    self.enums.insert(summary.path.join("::"), enum_def(krate, &renderer, item, enumeration, public));
+                    let canonical = summary.path.join("::");
+                    self.enums.insert(canonical.clone(), enum_def(krate, &renderer, item, enumeration, public));
+                    if enumeration.generics.params.is_empty() && item.deprecation.is_none() {
+                        self.add_dependency_methods(krate, &renderer, &enumeration.impls, canonical, public);
+                    }
                 }
                 (ItemEnum::Struct(structure), Some((summary, public))) => {
                     self.add_struct(krate, &renderer, item, structure, summary.path.join("::"), public);
@@ -737,18 +741,26 @@ impl Implementations {
         } else if structure.generics.params.is_empty() && has_hidden_state(krate, structure) {
             self.services.insert(canonical.clone(), (Mapping::Owned, public.to_owned()));
         }
-        let record = self.field_records.contains_key(&canonical);
-        if dependency && item.deprecation.is_none() && (record || self.services.contains_key(&canonical)) {
-            let mut methods = surface::dependency_methods(krate, renderer, &structure.impls, &canonical, public);
-            if record { methods.retain(Function::dependency_builder_candidate); }
-            for method in &mut methods {
-                for (_, ty) in &mut method.params { *ty = portable(ty, renderer); }
-                method.output = method.output.as_ref().map(|ty| portable(ty, renderer));
-            }
-            if !record || !methods.is_empty() {
-                self.dependency_inherent.insert(canonical, methods);
-            }
+        if item.deprecation.is_none() && structure.generics.params.is_empty()
+            && (self.services.contains_key(&canonical) || (self.structs.contains_key(&canonical)
+                && !item.attrs.iter().any(|attr| matches!(attr, Attribute::Repr(repr) if repr.packed.is_some()))))
+        {
+            self.add_dependency_methods(krate, renderer, &structure.impls, canonical, public);
         }
+    }
+
+    fn add_dependency_methods(&mut self, krate: &Crate, renderer: &Renderer, impls: &[Id], canonical: String, public: &str) {
+        if canonical.split("::").next() == self.root.as_deref() { return; }
+        let service = self.services.contains_key(&canonical);
+        let mut methods = surface::dependency_methods(krate, renderer, impls, &canonical, public);
+        if !service {
+            methods.retain(|method| method.dependency_builder_candidate() || (method.dependency_method() && method.params.is_empty()));
+        }
+        for method in &mut methods {
+            for (_, ty) in &mut method.params { *ty = portable(ty, renderer); }
+            method.output = method.output.as_ref().map(|ty| portable(ty, renderer));
+        }
+        if service || !methods.is_empty() { self.dependency_inherent.insert(canonical, methods); }
     }
 
     /// Adds the root crate: what `add` collects, plus its name, through which other crates' types
@@ -776,10 +788,11 @@ impl Implementations {
             if canonical.split("::").next() == self.root.as_deref() || self.shareable_types.get(&canonical) != Some(&0) || fields.is_empty() { return None; }
             Some((canonical, (self.path_from_root(&public)?, fields)))
         }).collect();
-        self.dependency_inherent.retain(|canonical, methods| {
+        let mut inherent = std::mem::take(&mut self.dependency_inherent);
+        inherent.retain(|canonical, methods| {
             if canonical.split("::").next() == self.root.as_deref() { return false; }
-            let public = self.services.get(canonical).and_then(|(mapping, public)| (mapping == &Mapping::Owned).then_some(public))
-                .or_else(|| self.field_records.get(canonical).map(|(public, _)| public));
+            let public = self.services.get(canonical).and_then(|(mapping, public)| (mapping == &Mapping::Owned).then(|| public.clone()))
+                .or_else(|| self.nameable(canonical));
             let Some(public) = public else { return false };
             for method in methods {
                 method.path = format!("{public}::{}", method.name);
@@ -787,6 +800,7 @@ impl Implementations {
             }
             true
         });
+        self.dependency_inherent = inherent;
         let mut claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for canonical in self.enums.keys().chain(self.structs.keys()) {
             if let Some(name) = self.nameable(canonical).as_deref().and_then(mirror_name) {
@@ -1862,6 +1876,36 @@ impl<'a> Classifier<'a> {
         let output = self.renderer.path(path);
         matches!(plain_args(path), Some([])) && self.mapping(&output).is_none()
             && self.implementations.struct_def(&output).is_some() && self.copyable_field(value, &mut BTreeSet::new(), true)
+    }
+
+    /// A value query rebuilds its receiver and copies the answer before that receiver goes out of scope.
+    pub(crate) fn dependency_mirror_query(&self, method: &Function) -> bool {
+        if !method.params.is_empty() || self.mirror_owner(method).is_none()
+            || !(method.dependency_method() || method.dependency_builder_candidate()) { return false; }
+        let Some(output) = method.output.as_ref().map(|ty| self.resolve_type(ty)) else { return false };
+        let value = match &output {
+            Type::ResolvedPath(path) if self.renderer.path(path) == "core::option::Option" => {
+                let Some([GenericArg::Type(inner)]) = plain_args(path) else { return false };
+                inner
+            }
+            other => other,
+        };
+        match value {
+            Type::Primitive(name) => PRIMITIVES.contains(&name.as_str()),
+            Type::BorrowedRef { is_mutable: false, type_, .. } => matches!(type_.as_ref(), Type::Primitive(name) if name == "str")
+                || matches!(type_.as_ref(), Type::Slice(element) if is_byte(element)),
+            Type::ResolvedPath(path) => {
+                let canonical = self.renderer.path(path);
+                if self.mapping(&canonical).is_some() { return false; }
+                match plain_args(path) {
+                    Some([]) => self.implementations.is_concrete_value(&canonical)
+                        && self.implementations.enum_def(&canonical).is_some_and(|def| !def.variants.is_empty() && def.fieldless_input()),
+                    Some([GenericArg::Type(Type::Primitive(integer))]) => canonical == "core::ops::range::Range" && ffi_integer(integer),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     fn dependency_reader_input(&self, ty: &Type) -> bool {

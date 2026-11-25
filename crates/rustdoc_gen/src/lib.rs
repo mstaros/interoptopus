@@ -1956,8 +1956,15 @@ impl Repo {
             ("demo-gauges/Cargo.toml", "[package]\nname = \"demo-gauges\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned()),
             ("demo-gauges/src/lib.rs", r#"
 pub struct Scale(i32);
+#[derive(Clone, Copy)]
 pub enum SampleEnd { First, Last }
+impl SampleEnd {
+    pub fn code(self) -> u8 { match self { Self::First => 3, Self::Last => 7 } }
+}
 pub enum Sample { Empty, Bytes(Vec<u8>), Cropped { length: usize } }
+impl Sample {
+    pub fn consume(self) -> bool { matches!(self, Self::Empty) }
+}
 impl<'v> TryFrom<&'v str> for &'v Scale {
     type Error = std::io::Error;
     fn try_from(input: &'v str) -> Result<Self, Self::Error> {
@@ -2088,6 +2095,17 @@ impl Counter {
     pub fn reset(&mut self) { self.0 = 0; }
 }
 pub struct Reading { pub value: i32, pub bytes: Vec<u8>, pub note: Option<String> }
+impl Reading {
+    pub fn octets(&self) -> &[u8] { &self.bytes }
+    pub fn caption(&self) -> Option<&str> { self.note.as_deref().filter(|text| !text.is_empty()) }
+    pub fn extent(&self) -> std::ops::Range<usize> { 1..self.bytes.len() }
+    pub fn permanent(&'static self) -> usize { self.bytes.len() }
+    pub fn change(&mut self) -> i32 { self.value += 1; self.value }
+    pub fn hidden_value(&self) -> i32 { self.value }
+    pub fn ignored_value(&self) -> i32 { self.value }
+    pub fn data_len(&self) -> usize { self.bytes.len() }
+    #[allow(non_snake_case)] pub fn dataLen(&self) -> usize { self.bytes.len() }
+}
 pub struct Readings(Vec<Reading>);
 impl Readings {
     pub fn new(empty: bool) -> Self {
@@ -2155,7 +2173,7 @@ impl Local {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags", "demo::gauges::Calibration::suppressed", "demo_gauges::Mark::hidden_sample"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags", "demo::gauges::Calibration::suppressed", "demo_gauges::Mark::hidden_sample", "demo_gauges::Reading::hidden_value", "demo::gauges::Reading::ignored_value"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let deps: Vec<_> = extracted.crates.iter().skip(1).map(|c| c.json.clone()).collect();
@@ -2435,6 +2453,14 @@ impl Local {
         for name in ["clear", "permanent", "unchecked"] {
             assert!(!source.contains(&format!("Wraps `demo::gauges::Mark::{name}`")), "ineligible delegated method {name}");
         }
+        for name in ["octets", "caption", "extent"] {
+            assert!(source.contains(&format!("Wraps `demo::gauges::Reading::{name}`")));
+        }
+        for name in ["permanent", "change", "hidden_value", "ignored_value", "data_len", "dataLen"] {
+            assert!(!source.contains(&format!("Wraps `demo::gauges::Reading::{name}`")));
+        }
+        assert!(source.contains("Wraps `demo::gauges::SampleEnd::code`"));
+        assert!(!source.contains("Wraps `demo::gauges::Sample::consume`"));
         assert!(source.contains("Wraps `demo::gauges::Readings::first_owned`"));
         for member in ["advance", "rewind"] {
             assert!(source.contains(&format!("Wraps `demo::gauges::Calibration::{member}`")));

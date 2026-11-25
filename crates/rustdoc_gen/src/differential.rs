@@ -341,6 +341,12 @@ fn main() {
         drop(reader);
         let describe = |r: &demo::gauges::Reading| format!("{}:{}:{}", r.value, csv(&r.bytes), r.note.as_deref().unwrap());
         println!("record_query={original}|{}|{}", describe(&first), second.as_ref().map_or_else(|| "-".into(), describe));
+        let copied = first.octets().to_vec();
+        let caption = first.caption().map(str::to_owned);
+        let extent = first.extent();
+        let end = if text.is_empty() { demo::gauges::SampleEnd::First } else { demo::gauges::SampleEnd::Last };
+        drop(first);
+        println!("mirror_query={}:{}:{}..{}:{}", csv(&copied), caption.as_deref().unwrap_or("-"), extent.start, extent.end, end.code());
     }
     for (text, mut bytes) in [("", vec![255]), ("é", vec![255, 0, 128]), ("absent", vec![7])] {
         let reader = demo::mark_snapshot();
@@ -946,6 +952,13 @@ static class Program
             Array.Fill(data, (byte)7);
             static string Describe(GaugesReading r) => $"{r.value_}:{Csv(r.bytes.ToArray())}:{r.note.AsSome().String}";
             Console.WriteLine($"record_query={inputAfterCalls}|{Describe(first)}|{(second.IsSome ? Describe(second.AsSome()) : "-")}");
+            using var copied = Interop.demo_gauges_reading_octets(in first).AsOk();
+            using var caption = Interop.demo_gauges_reading_caption(in first).AsOk();
+            var extent = Interop.demo_gauges_reading_extent(in first).AsOk();
+            var end = text.Length == 0 ? GaugesSampleEnd.First : GaugesSampleEnd.Last;
+            var code = Interop.demo_gauges_sample_end_code(end).AsOk();
+            first.Dispose();
+            Console.WriteLine($"mirror_query={Csv(copied.ToArray())}:{(caption.IsSome ? caption.AsSome().String : "-")}:{extent.start}..{extent.end}:{code}");
         }
         foreach (var (text, input) in new[] { ("", new byte[] {255}), ("é", new byte[] {255,0,128}), ("absent", new byte[] {7}) })
         {
