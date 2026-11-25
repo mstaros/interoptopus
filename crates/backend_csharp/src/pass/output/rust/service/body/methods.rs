@@ -10,7 +10,8 @@
 use crate::lang::ServiceId;
 use crate::lang::functions::FunctionKind;
 use crate::lang::functions::overload::{OverloadKind, RvalTransform};
-use crate::lang::types::kind::{PointerKind, Primitive, TypeKind, TypePattern};
+use crate::lang::types::ParamDecorator;
+use crate::lang::types::kind::{Primitive, TypeKind, TypePattern};
 use crate::pass::model::rust::fns::overload::is_mutable_service_pointer;
 use crate::pass::{OutputResult, PassInfo, format_docs, model, output};
 use interoptopus_backends::template::{Context, Value};
@@ -168,13 +169,22 @@ fn build_args(args: &[crate::lang::functions::Argument], types: &model::common::
     args.iter()
         .filter_map(|arg| {
             let arg_type = types.get(arg.ty)?;
-            let is_ref = matches!(&arg_type.kind, TypeKind::Pointer(p) if p.kind == PointerKind::ByRef);
+            let call_prefix = match &arg_type.decorators.param {
+                Some(ParamDecorator::In { .. }) => "in ",
+                Some(ParamDecorator::Ref) => "ref ",
+                Some(ParamDecorator::Out) => "out ",
+                _ => "",
+            };
             let decorated = match &arg_type.decorators.param {
                 Some(d) => format!("{d} {}", arg_type.name),
                 None if arg.nullable && matches!(arg_type.kind, TypeKind::Service) => format!("{}?", arg_type.name),
                 None => types.managed_name(arg.ty).expect("resolved argument type"),
             };
-            let mut m = make_arg(&arg.name, &decorated, is_ref);
+            let mut m = HashMap::from([
+                ("name", Value::normal_string(&arg.name)),
+                ("ty", Value::normal_string(&decorated)),
+                ("call", Value::normal_string(&format!("{call_prefix}{}", arg.name))),
+            ]);
             if arg.ty == crate::lang::types::csharp::CANCELLATION_TOKEN {
                 m.insert("has_default", Value::normal_string("true"));
                 m.insert("default_value", Value::normal_string("default"));
@@ -184,14 +194,6 @@ fn build_args(args: &[crate::lang::functions::Argument], types: &model::common::
             Some(m)
         })
         .collect()
-}
-
-fn make_arg(name: &str, ty: &str, is_ref: bool) -> HashMap<&'static str, Value> {
-    let mut m = HashMap::new();
-    m.insert("name", Value::normal_string(name));
-    m.insert("ty", Value::normal_string(ty));
-    m.insert("is_ref", Value::from(is_ref));
-    m
 }
 
 fn render(

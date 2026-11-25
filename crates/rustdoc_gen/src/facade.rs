@@ -451,6 +451,20 @@ impl Input {
     fn new(ffi: &str, conv: Conv) -> Self {
         Self { ffi: ffi.to_owned(), conv }
     }
+
+    /// The service wrapper's parameter and the native argument it supplies.
+    fn service_argument(&self, name: &str, borrow_record: bool, setup: &mut Vec<String>) -> Result<(String, String), String> {
+        if borrow_record {
+            let Conv::Mirror { function, borrowed: false, fallible } = &self.conv else {
+                return Err(format!("parameter {name} cannot borrow its record fields"));
+            };
+            return Ok((format!("{name}: &{}", self.ffi), format!("{function}({name}){}", if *fallible { "?" } else { "" })));
+        }
+        if is_keyed(&self.conv) {
+            return Err(format!("parameter {name} is a keyed value, which the owned service cannot rebuild"));
+        }
+        Ok((format!("{name}: {}", self.ffi), argument(name, &self.conv, "self", "", setup)))
+    }
 }
 
 /// Emits the facade module for `functions`, all of which must be ready.
@@ -485,8 +499,11 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
             methods.push(emitter.field_member(source, field, ty, &mut field_tuple_names).map_err(|why| (format!("{source}::{field}"), why))?);
         }
     }
-    let builders = emitter.dependency_builders(kept.values().chain(&methods));
-    let members: Vec<&Member> = kept.values().chain(&methods).chain(&builders).collect();
+    let mut members: Vec<&Member> = kept.values().chain(&methods).collect();
+    let builders = emitter.dependency_builders(members.iter().copied());
+    members.extend(&builders);
+    let readers = emitter.dependency_record_readers(members.iter().copied());
+    members.extend(&readers);
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
 }
 
@@ -746,7 +763,7 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
         let readers = if classifier.mapping(&source) == Some(Mapping::Shared) {
             factories.insert("CloneShared".to_owned());
             trial.shared_dependency_readers(&source)
-        } else { facts.dependency_methods(&source) };
+        } else { trial.dependency_methods(&source) };
         for f in readers {
             if !trial.dependency_method_supported(&f, true) || emitter.callable_member(&f).is_none() { continue; }
             let member = pascal(&escaped(&f.name));
@@ -776,6 +793,17 @@ fn infer_dependency_results(classifier: &mut Classifier<'_>, renderer: &Renderer
             classifier.retained_methods.insert(name, methods);
         }
     }
+}
+
+/// Managed names already used on each selected native service.
+fn service_member_names<'m>(members: impl Iterator<Item = &'m Member>) -> BTreeMap<(&'m str, &'m str), BTreeSet<String>> {
+    let mut names = BTreeMap::<(&str, &str), BTreeSet<String>>::new();
+    for member in members {
+        if let Some((owner, native)) = &member.owned_type {
+            names.entry((owner, native)).or_default().insert(pascal(&member.name));
+        }
+    }
+    names
 }
 
 fn available_service_member(member: &str, service: &str, factories: &BTreeSet<String>) -> bool {
@@ -956,12 +984,7 @@ impl<'a> Emitter<'a> {
 impl Emitter<'_> {
     /// Add builders only to native values already owned by the selected surface.
     fn dependency_builders<'m>(&self, members: impl Iterator<Item = &'m Member>) -> Vec<Member> {
-        let mut reserved = BTreeMap::<(&str, &str), BTreeSet<String>>::new();
-        for member in members {
-            if let Some((owner, native)) = &member.owned_type {
-                reserved.entry((owner, native)).or_default().insert(pascal(&member.name));
-            }
-        }
+        let reserved = service_member_names(members);
         let classifier = self.context.classifier;
         let mut builders = Vec::new();
         for (source, methods) in &classifier.implementations().dependency_inherent {
@@ -986,6 +1009,36 @@ impl Emitter<'_> {
             builders.extend(candidates.into_values().filter(|group| group.len() == 1).flatten());
         }
         builders
+    }
+
+    /// Add borrowed-record readers after existing fields, methods and builders have claimed their names.
+    fn dependency_record_readers<'m>(&self, members: impl Iterator<Item = &'m Member>) -> Vec<Member> {
+        let reserved = service_member_names(members);
+        let classifier = self.context.classifier;
+        let facts = classifier.implementations();
+        let dependency_types = facts.dependency_inherent.keys().map(String::as_str).filter(|path| self.mapping(path) == Some(Mapping::Owned));
+        let mut readers = Vec::new();
+        for source in dependency_types.chain(classifier.shared_types()) {
+            let Ok(owner) = self.owned_name(source) else { continue };
+            let native = self.owned_rust_type(source);
+            let Some(names) = reserved.get(&(owner.as_str(), native.as_str())) else { continue };
+            let methods = if self.mapping(source) == Some(Mapping::Shared) {
+                classifier.shared_dependency_readers(source)
+            } else { classifier.dependency_methods(source) };
+            let mut candidates = BTreeMap::<String, Vec<Member>>::new();
+            for method in methods.iter().filter(|method| classifier.dependency_record_reader(method)) {
+                let name = pascal(&escaped(&method.name));
+                if !available_service_member(&name, &owner, names) || (name == "Default" && classifier.uses_default_constructor(&owner))
+                    || (name == "CloneShared" && self.mapping(source) == Some(Mapping::Shared))
+                    || classifier.excludes(&format!("{source}::{}", method.name)) || classifier.classify(method).class != Class::Automatic { continue; }
+                self.reset();
+                if let Ok(Planned::Member(member)) = self.owned_member(method, source, None, true) {
+                    candidates.entry(name).or_default().push(*member);
+                }
+            }
+            readers.extend(candidates.into_values().filter(|group| group.len() == 1).flatten());
+        }
+        readers
     }
 
     fn mapping(&self, canonical: &str) -> Option<Mapping> {
@@ -1183,7 +1236,7 @@ impl Emitter<'_> {
     /// An owned Rust type becomes a separate opaque service.
     /// Consuming builders returning Self update its owned value in place, without consuming
     /// the pointer that the managed interop layer still owns.
-    fn owned_member(&self, function: &Function, path: &str, self_result: Option<FactoryResult>) -> Result<Planned, String> {
+    fn owned_member(&self, function: &Function, path: &str, self_result: Option<FactoryResult>, borrow_record: bool) -> Result<Planned, String> {
         if function.receiver == Receiver::Value
             && let Some(result) = function.output.as_ref().and_then(|output| self.handle_result(function, output))
         {
@@ -1218,14 +1271,12 @@ impl Emitter<'_> {
         for (index, (name, ty)) in function.params.iter().enumerate() {
             let name = parameter_name(name, index);
             let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter {name}: {why}"))?;
-            if is_keyed(&input.conv) {
-                return Err(format!("parameter {name} is a keyed value, which the owned service cannot rebuild"));
-            }
+            let (declaration, value) = input.service_argument(&name, borrow_record, &mut setup)?;
             if matches!(&input.conv, Conv::OwnedMove) {
                 consuming.push(name.clone());
             }
-            declarations.push(format!("{name}: {}", input.ffi));
-            arguments.push(argument(&name, &input.conv, "self", "", &mut setup));
+            declarations.push(declaration);
+            arguments.push(value);
         }
         if clone_mut_result && self.used_owned.borrow().contains_key(&service_name) {
             return Err("another argument could alias the mutably borrowed source service".to_owned());
@@ -1429,7 +1480,7 @@ impl Emitter<'_> {
                 .filter(|(target, _)| target == path).map(|(_, result)| result);
             // An unrelated associated function keeps its ordinary free-function lowering.
             if !inferred || function.receiver != Receiver::None || self_result.is_some() {
-                return self.owned_member(function, path, self_result);
+                return self.owned_member(function, path, self_result, false);
             }
         }
         let owner = self.handle_owner(function);

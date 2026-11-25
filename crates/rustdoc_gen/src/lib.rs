@@ -1995,12 +1995,27 @@ impl Scale {
     /// The stored value must differ from `i32::MIN`.
     pub unsafe fn unchecked(&self) -> i32 { unsafe { self.0.checked_abs().unwrap_unchecked() } }
 }
+pub struct SampleQuery<'a> { pub text: &'a str, pub data: &'a [u8] }
+pub type PermanentSample = SampleQuery<'static>;
 pub struct Mark { octets: Vec<u8>, label: Option<String>, scale: Scale }
 impl std::ops::Deref for Mark {
     type Target = Scale;
     fn deref(&self) -> &Scale { &self.scale }
 }
 impl Mark {
+    pub fn read_sample(&self, query: SampleQuery<'_>) -> Reading {
+        Reading { value: self.scale.raw_level(), bytes: query.data.to_vec(), note: Some(query.text.to_owned()) }
+    }
+    pub fn find_sample(&self, query: SampleQuery<'_>) -> Option<Reading> {
+        (!query.data.is_empty()).then(|| self.read_sample(query))
+    }
+    pub fn hidden_sample(&self, query: SampleQuery<'_>) -> Reading { self.read_sample(query) }
+    pub fn permanent_sample(&self, query: SampleQuery<'static>) -> Reading { self.read_sample(query) }
+    pub fn aliased_sample(&self, query: PermanentSample) -> Reading { self.read_sample(query) }
+    pub fn borrowed_sample<'a>(&self, query: SampleQuery<'a>) -> SampleQuery<'a> { query }
+    pub fn receiver_sample(&self, _: SampleQuery<'_>) -> Option<&str> { self.label() }
+    #[allow(non_snake_case)]
+    pub fn nextLevel(&self, query: SampleQuery<'_>) -> Reading { self.read_sample(query) }
     pub fn retune(mut self, step: i32) -> Mark { self.scale = Scale::new(step); self }
     pub fn sample() -> Self { Self { octets: vec![0, 0xff, 7], label: Some("café".into()), scale: Scale::new(-12) } }
     pub fn next_level(&self, step: i32) -> i32 { self.scale.raw_level().saturating_add(step) }
@@ -2140,7 +2155,7 @@ impl Local {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags", "demo::gauges::Calibration::suppressed"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags", "demo::gauges::Calibration::suppressed", "demo_gauges::Mark::hidden_sample"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let deps: Vec<_> = extracted.crates.iter().skip(1).map(|c| c.json.clone()).collect();
@@ -2406,11 +2421,12 @@ impl Local {
         assert!(source.contains("demo::gauges::Scale::raw_level(std::ops::Deref::deref("));
         assert!(source.contains("Wraps `demo::MarkSnapshot::octets`") && source.contains("Wraps `demo::MarkSnapshot::raw_level`"));
         for owner in ["demo::gauges::Mark", "demo::MarkSnapshot"] {
-            for name in ["strip_marker", "label_span", "sample_at", "next_level"] {
+            for name in ["strip_marker", "label_span", "sample_at", "next_level", "read_sample", "find_sample"] {
                 assert!(source.contains(&format!("Wraps `{owner}::{name}`")), "missing {owner}::{name}");
             }
-            for name in ["rawLevel", "stripMarker", "labelSpan", "permanent_query", "change_query", "writable_query", "static_suffix", "data_argument"] {
-                assert!(!source.contains(&format!("Wraps `{owner}::{name}`")));
+            for name in ["rawLevel", "stripMarker", "labelSpan", "permanent_query", "change_query", "writable_query", "static_suffix", "data_argument",
+                "permanent_sample", "aliased_sample", "borrowed_sample", "receiver_sample", "hidden_sample", "nextLevel"] {
+                assert!(!source.contains(&format!("Wraps `{owner}::{name}`")), "unexpected {owner}::{name}");
             }
         }
         for name in ["label", "clear", "permanent", "unchecked"] {

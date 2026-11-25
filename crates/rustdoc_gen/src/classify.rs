@@ -799,27 +799,6 @@ impl Implementations {
         }).collect();
     }
 
-    /// Follow a single unconditional, concrete Deref edge and keep the target borrow inside the call.
-    pub(crate) fn dependency_methods(&self, source: &str) -> Vec<Function> {
-        let Some((Mapping::Owned, public)) = self.services.get(source) else { return Vec::new() };
-        let Some(direct) = self.dependency_inherent.get(source) else { return Vec::new() };
-        let mut methods: Vec<_> = direct.iter().filter(|f| f.dependency_method()).cloned().collect();
-        let mut targets = self.deref_sources.iter().filter_map(|(target, sources)| sources.contains(source).then_some(target));
-        let Some(readers) = targets.next().and_then(|target| self.dependency_inherent.get(target)) else { return methods };
-        if targets.next().is_some() { return methods; }
-        let reserved: BTreeSet<_> = direct.iter().map(|f| pascal(&f.name)).collect();
-        for reader in readers.iter().filter(|f| f.receiver == Receiver::Shared && f.dependency_method() && !reserved.contains(&pascal(&f.name))) {
-            methods.push(Function {
-                deref_owner: reader.owner_public.clone(),
-                owner_public: Some(public.clone()),
-                owner: Some(source.to_owned()),
-                path: format!("{public}::{}", reader.name),
-                ..reader.clone()
-            });
-        }
-        methods
-    }
-
     /// `ty` with every type alias replaced by the type it stands for, its arguments or their
     /// defaults substituted: the aliases of the documented crates, and std's `io::Result`.
     #[must_use]
@@ -1748,6 +1727,30 @@ impl<'a> Classifier<'a> {
         Some((target.clone(), reserved))
     }
 
+    /// Follow a single unconditional, concrete Deref edge and keep the target borrow inside the call.
+    pub(crate) fn dependency_methods(&self, source: &str) -> Vec<Function> {
+        let Some((Mapping::Owned, public)) = self.implementations.services.get(source) else { return Vec::new() };
+        let Some(direct) = self.implementations.dependency_inherent.get(source) else { return Vec::new() };
+        // Check the declaring crate's path before a re-export or Deref changes the owner.
+        let eligible = |method: &Function| method.dependency_method()
+            && !method.owner.as_ref().is_some_and(|owner| self.excludes(&format!("{owner}::{}", method.name)));
+        let mut methods: Vec<_> = direct.iter().filter(|f| eligible(f)).cloned().collect();
+        let mut targets = self.implementations.deref_sources.iter().filter_map(|(target, sources)| sources.contains(source).then_some(target));
+        let Some(readers) = targets.next().and_then(|target| self.implementations.dependency_inherent.get(target)) else { return methods };
+        if targets.next().is_some() { return methods; }
+        let reserved: BTreeSet<_> = direct.iter().map(|f| pascal(&f.name)).collect();
+        for reader in readers.iter().filter(|f| f.receiver == Receiver::Shared && eligible(f) && !reserved.contains(&pascal(&f.name))) {
+            methods.push(Function {
+                deref_owner: reader.owner_public.clone(),
+                owner_public: Some(public.clone()),
+                owner: Some(source.to_owned()),
+                path: format!("{public}::{}", reader.name),
+                ..reader.clone()
+            });
+        }
+        methods
+    }
+
     /// A retained Arc may lend its concrete target to the same readers as an owned dependency service.
     pub(crate) fn shared_dependency_readers(&self, source: &str) -> Vec<Function> {
         let Some(public) = self.inferred_service_path(source) else { return Vec::new() };
@@ -1755,7 +1758,7 @@ impl<'a> Classifier<'a> {
         if !matches!(plain_args(&target), Some([])) || (self.mapping(&target.path).is_some() && self.inferred_service_path(&target.path).is_none()) {
             return Vec::new();
         }
-        self.implementations.dependency_methods(&target.path).into_iter().filter_map(|mut reader| {
+        self.dependency_methods(&target.path).into_iter().filter_map(|mut reader| {
             if reader.receiver != Receiver::Shared || reserved.contains(&pascal(&reader.name))
                 || self.excludes(&reader.path) { return None; }
             reader.deref_owner = reader.deref_owner.or(reader.owner_public);
@@ -1831,6 +1834,34 @@ impl<'a> Classifier<'a> {
 
     pub(crate) fn retain_result(&mut self, source: &str, name: &str) {
         self.infer_as(source, Mapping::Owned, Some(name), false);
+    }
+
+    /// A shared method can take a fresh record view and return a complete, independently owned record.
+    pub(crate) fn dependency_record_reader(&self, method: &Function) -> bool {
+        let [(_, Type::ResolvedPath(input))] = method.params.as_slice() else { return false };
+        if method.receiver != Receiver::Shared || !method.dependency_method() { return false; }
+        match plain_args(input) {
+            Some([]) => {}
+            Some([GenericArg::Lifetime(lifetime)]) if lifetime != "'static" => {}
+            _ => return false,
+        }
+        let input = self.renderer.path(input);
+        if self.mapping(&input).is_some() || !self.implementations.struct_def(&input).is_some_and(|def| self.can_borrow_record(def)) {
+            return false;
+        }
+
+        let Some(output) = &method.output else { return false };
+        let value = match output {
+            Type::ResolvedPath(path) if self.renderer.path(path) == "core::option::Option" => {
+                let Some([GenericArg::Type(inner)]) = plain_args(path) else { return false };
+                inner
+            }
+            other => other,
+        };
+        let Type::ResolvedPath(path) = value else { return false };
+        let output = self.renderer.path(path);
+        matches!(plain_args(path), Some([])) && self.mapping(&output).is_none()
+            && self.implementations.struct_def(&output).is_some() && self.copyable_field(value, &mut BTreeSet::new(), true)
     }
 
     fn dependency_reader_input(&self, ty: &Type) -> bool {

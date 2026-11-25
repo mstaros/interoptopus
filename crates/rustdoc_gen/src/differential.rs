@@ -331,6 +331,17 @@ fn main() {
         };
         println!("sample={next}:{sample}");
     }
+    for (text, mut data) in [("", vec![]), ("échelle", vec![0, 255, 128])] {
+        let reader = demo::mark_snapshot();
+        let query = || demo::gauges::SampleQuery { text, data: &data };
+        let first = reader.read_sample(query());
+        let second = reader.find_sample(query());
+        let original = format!("{text}:{}", csv(&data));
+        data.fill(7);
+        drop(reader);
+        let describe = |r: &demo::gauges::Reading| format!("{}:{}:{}", r.value, csv(&r.bytes), r.note.as_deref().unwrap());
+        println!("record_query={original}|{}|{}", describe(&first), second.as_ref().map_or_else(|| "-".into(), describe));
+    }
     for (text, mut bytes) in [("", vec![255]), ("é", vec![255, 0, 128]), ("absent", vec![7])] {
         let reader = demo::mark_snapshot();
         let span = reader.label_span(text);
@@ -922,6 +933,19 @@ static class Program
                 sample = value.IsEmpty ? "empty" : value.IsBytes ? Csv(value.AsBytes().ToArray()) : $"crop={value.AsCropped()}";
             }
             Console.WriteLine($"sample={next}:{sample}");
+        }
+        foreach (var (text, data) in new[] { ("", Array.Empty<byte>()), ("échelle", new byte[] { 0, 255, 128 }) })
+        {
+            using var reader = MarkSnapshot.DemoMarkSnapshot();
+            using var query = new GaugesSampleQuery { text = text.Utf8(), data = VecByte.From(data.AsSpan()) };
+            using var first = reader.ReadSample(in query);
+            using var second = reader.FindSample(in query);
+            var inputAfterCalls = $"{query.text.String}:{Csv(query.data.ToArray())}";
+            query.Dispose();
+            reader.Dispose();
+            Array.Fill(data, (byte)7);
+            static string Describe(GaugesReading r) => $"{r.value_}:{Csv(r.bytes.ToArray())}:{r.note.AsSome().String}";
+            Console.WriteLine($"record_query={inputAfterCalls}|{Describe(first)}|{(second.IsSome ? Describe(second.AsSome()) : "-")}");
         }
         foreach (var (text, input) in new[] { ("", new byte[] {255}), ("é", new byte[] {255,0,128}), ("absent", new byte[] {7}) })
         {
