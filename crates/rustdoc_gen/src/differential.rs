@@ -104,6 +104,19 @@ fn main() {
         println!("finished={}", demo::Level::default().increment(extra).finish().is_ok());
     }
     demo::Level::default().discard();
+    for (id, limit) in [(1, 0), (2, 0), (7, 0), (7, 2), (99, 1)] {
+        let item = repo.find(id).unwrap();
+        let mut rows = Vec::new();
+        let complete = item.maybe_measurements().map(|mut iter| iter.all(|result| {
+            let row = match result {
+                Ok(demo::Measurement::Reading { id, text }) => format!("{id}/{text}"),
+                Ok(demo::Measurement::Bytes((a,b))) => format!("{a:?}/{b:?}"),
+                Err(err) => err.to_string(),
+            };
+            rows.push(row); limit == 0 || rows.len() != limit
+        }));
+        println!("measurements={complete:?}/{}", rows.join(";"));
+    }
     let first = repo.weight(9);
     let second = repo.maybe_weight(2);
     let absent = repo.maybe_weight(0);
@@ -588,6 +601,33 @@ static class Program
             try { Interop.demo_level_discard(level); throw new InvalidOperationException("second terminal move succeeded"); }
             catch (ObjectDisposedException) { }
         }
+        foreach (var (id, limit) in new (uint, int)[] { (1,0), (2,0), (7,0), (7,2), (99,1) })
+        {
+            using var reader = Repo.Open(path);
+            var samples = new List<ResultMeasurementUtf8String>();
+            var outcome = reader.VisitItemMaybeMeasurements(id, item => { samples.Add(item); return limit == 0 || samples.Count != limit; });
+            reader.Dispose();
+            var rows = new List<string>();
+            foreach (var result in samples)
+            {
+                using (result)
+                {
+                    if (result.IsErr) { rows.Add(result.AsErr().String); continue; }
+                    var sample = result.AsOk();
+                    if (sample.IsReading) { var r = sample.AsReading(); rows.Add($"{r.id}/{r.text.String}"); }
+                    else { var bytes = sample.AsBytes(); rows.Add($"[{string.Join(", ", bytes.item0.ToArray())}]/[{string.Join(", ", bytes.item1.ToArray())}]"); }
+                }
+            }
+            var complete = outcome.IsNone ? "None" : (outcome.AsSome() ? "Some(true)" : "Some(false)");
+            Console.WriteLine($"measurements={complete}/{string.Join(";", rows)}");
+        }
+        bool callbackThrew = false;
+        try
+        {
+            repo.VisitItemMeasurements(99, item => { item.Dispose(); throw new FormatException("visitor exception"); });
+        }
+        catch (FormatException e) when (e.Message == "visitor exception") { callbackThrew = true; }
+        if (!callbackThrew) throw new InvalidOperationException("callback exception lost");
         using (var first = Weight.RepoWeight(repo, 9))
         using (var second = Weight.RepoMaybeWeight(repo, 2))
         using (var absent = Weight.RepoMaybeWeight(repo, 0))

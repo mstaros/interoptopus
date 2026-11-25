@@ -151,6 +151,23 @@ const STRING: &str = "alloc::string::String";
 /// Borrow the target of a retained Arc's documented, single-argument Deref wrapper.
 const SHARED_DEREF: &str = "std::ops::Deref::deref(std::sync::Arc::as_ref(self.inner.as_ref().expect(\"shared value already consumed\")))";
 
+const VISIT_ITEMS: &str = r"
+fn visit_items<T, U, E: std::fmt::Display>(
+    iter: impl Iterator<Item = Result<T, E>>,
+    copy: impl Fn(T) -> Result<U, runtime::Error>,
+    visitor: impl Fn(ffi::Result<U, ffi::String>) -> ffi::Bool,
+) -> Result<bool, runtime::Error> {
+    for item in iter {
+        let item = match item {
+            Ok(token) => ffi::Ok(copy(token)?),
+            Err(error) => ffi::Err(ffi::String::from_string(error.to_string())),
+        };
+        if !bool::from(visitor(item)) { return Ok(false); }
+    }
+    Ok(true)
+}
+";
+
 const OS_STR_INPUT: &str = r#"
 
 mod os_str_input {
@@ -329,6 +346,8 @@ struct ConversionRequirements {
     vectors: BTreeSet<VectorElement>,
     /// Primitive integer types requiring a two-bound half-open FFI range record.
     ranges: BTreeSet<String>,
+    /// The callback type and the owned token it delivers for a scoped traversal.
+    visitor: Option<(String, String)>,
     /// Name of the timestamp carrier when used by this member or its mirrors.
     system_time: Option<String>,
 }
@@ -1583,10 +1602,11 @@ impl Emitter<'_> {
         // `&Self` parameter in constructors.
         let service = if constructor.is_some() || rebuilt_factory { handle_parameter.as_str() } else { "self" };
         // Keep local handle bindings distinct from the public parameters, even across several keys.
+        let visit = self.context.classifier.visitor_item(declared);
         let mut holder_prefix = String::new();
         while self.context.classifier.handles().any(|handle| {
             let binding = format!("{holder_prefix}{}", snake(last_segment(handle)));
-            function.params.iter().enumerate().any(|(i, (name, _))| parameter_name(name, i) == binding)
+            (visit.is_some() && binding == "visitor") || function.params.iter().enumerate().any(|(i, (name, _))| parameter_name(name, i) == binding)
         }) {
             holder_prefix.push_str("holder_");
         }
@@ -1718,9 +1738,13 @@ impl Emitter<'_> {
         } else {
             let unit = Type::Tuple(Vec::new());
             let base = if method { member_name } else { free_name(&function.path, mirror_member || terminal_move) };
-            let name = escaped(&base);
+            let name = if visit.is_some() { format!("visit_{base}") } else { escaped(&base) };
             *self.current.borrow_mut() = (base, item_path(&function.path).to_owned());
-            let (returns, value) = self.output(function, function.output.as_ref().unwrap_or(&unit), &call)?;
+            let (returns, value) = if let Some((token, optional)) = visit {
+                let (callback, returns, value) = self.visitor_output(function, token, optional, &call)?;
+                declarations.push(format!("visitor: {callback}"));
+                (returns, value)
+            } else { self.output(function, function.output.as_ref().unwrap_or(&unit), &call)? };
             if persistent {
                 let accessor = accessor.as_deref().unwrap_or_default();
                 (Place::Service, name, "&mut self", returns, format!("self.inner.update(|{accessor}| Ok({value}))?"))
@@ -1737,7 +1761,7 @@ impl Emitter<'_> {
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if visit.is_some() { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }
@@ -1886,6 +1910,25 @@ impl Emitter<'_> {
             return Err(format!("an iterable of {}", self.rendered(item)));
         }
         Ok(Input { ffi: format!("ffi::Slice<{}>", element.ffi), conv: Conv::Slice { element: Box::new(element.conv), borrowed } })
+    }
+
+    /// Copies one item before the next iteration. A false callback result stops pulling the source.
+    fn visitor_output(&self, function: &Function, token: &Type, optional: bool, call: &str) -> Result<(String, String, String), String> {
+        let (mirror, converted) = self.output(function, token, "token")?;
+        let mut callback = format!("{mirror}Visitor");
+        let mut suffix = 2;
+        while callback == self.service || self.context.classifier.claims_type_name(&callback) {
+            callback = format!("{mirror}Visitor{suffix}");
+            suffix += 1;
+        }
+        self.requirements.borrow_mut().visitor = Some((callback.clone(), mirror));
+        let visit = |iter: &str| format!("visit_items({iter}, |token| Ok({converted}), |item| visitor.call(item))");
+        let (returns, value) = if optional {
+            ("ffi::Option<bool>", format!("ffi::Option::from({call}.map(|iter| {}).transpose()?)", visit("iter")))
+        } else {
+            ("bool", format!("{}?", visit(call)))
+        };
+        Ok((callback, returns.to_owned(), value))
     }
 
     /// The FFI type of a result and the conversion of `value` into it.
@@ -2256,7 +2299,7 @@ impl Emitter<'_> {
                     return Err(format!("`{canonical}`, variant `{}`: hidden fields", variant.name));
                 }
                 for (index, ty) in variant.fields.types().into_iter().enumerate() {
-                    self.payload_out(ty, &format!("field{index}")).map_err(|why| format!("`{canonical}`, variant `{}`: {why}", variant.name))?;
+                    self.variant_payload(&name, &variant.name, index, ty, &format!("field{index}")).map_err(|why| format!("`{canonical}`, variant `{}`: {why}", variant.name))?;
                 }
             }
             self.used.borrow_mut().insert((canonical.to_owned(), Flow::Out));
@@ -2282,6 +2325,16 @@ impl Emitter<'_> {
         let lowered = body();
         *self.field_tuple.borrow_mut() = outer;
         lowered
+    }
+
+    /// A tuple nested inside an enum payload needs its own ABI record.
+    fn variant_payload(&self, mirror: &str, variant: &str, index: usize, ty: &Type, binding: &str) -> Result<(String, String), String> {
+        if !matches!(ty, Type::Tuple(_)) { return self.payload_out(ty, binding); }
+        let name = format!("{mirror}{variant}Field{index}Tuple");
+        if self.context.classifier.claims_type_name(&name) || name == self.service {
+            return Err(format!("tuple carrier name `{name}` is already in use"));
+        }
+        self.with_field_tuple(name, format!("Tuple field {index} of `{mirror}::{variant}`."), || self.payload_out(ty, binding))
     }
 
     /// A tuple in a record field as the record generated for it (see [`Self::in_field`]), with
@@ -2671,13 +2724,13 @@ impl Emitter<'_> {
             let payload = match &variant.fields {
                 fields if fields.is_empty() => String::new(),
                 VariantFields::Tuple(types) => {
-                    let types = types.iter().map(|ty| self.payload_out(ty, "field").map(|(ffi, _)| ffi)).collect::<Result<Vec<_>, _>>()?;
+                    let types = types.iter().enumerate().map(|(i, ty)| self.variant_payload(name, &variant.name, i, ty, "field").map(|(ffi, _)| ffi)).collect::<Result<Vec<_>, _>>()?;
                     format!("({})", types.join(", "))
                 }
                 VariantFields::Named(fields) => {
                     let fields = fields
                         .iter()
-                        .map(|(field, ty)| self.payload_out(ty, "field").map(|(ffi, _)| format!("{}: {ffi}", mirror_field(field))))
+                        .enumerate().map(|(i, (field, ty))| self.variant_payload(name, &variant.name, i, ty, "field").map(|(ffi, _)| format!("{}: {ffi}", mirror_field(field))))
                         .collect::<Result<Vec<_>, _>>()?;
                     format!(" {{ {} }}", fields.join(", "))
                 }
@@ -2704,7 +2757,7 @@ impl Emitter<'_> {
                 VariantFields::Named(fields) if fields.is_empty() => (format!("{source} {{ .. }}"), target),
                 VariantFields::Tuple(types) => {
                     let bindings: Vec<String> = (0..types.len()).map(|index| format!("field{index}")).collect();
-                    let values = types.iter().zip(&bindings).map(|(ty, binding)| self.payload_out(ty, binding).map(|(_, value)| value)).collect::<Result<Vec<_>, _>>()?;
+                    let values = types.iter().zip(&bindings).enumerate().map(|(i, (ty, binding))| self.variant_payload(name, &variant.name, i, ty, binding).map(|(_, value)| value)).collect::<Result<Vec<_>, _>>()?;
                     (format!("{source}({}, ..)", bindings.join(", ")), format!("{target}({})", values.join(", ")))
                 }
                 VariantFields::Named(fields) => {
@@ -2712,7 +2765,7 @@ impl Emitter<'_> {
                     let values = fields
                         .iter()
                         .enumerate()
-                        .map(|(index, (field, ty))| self.payload_out(ty, &format!("field{index}")).map(|(_, value)| format!("{}: {value}", mirror_field(field))))
+                        .map(|(index, (field, ty))| self.variant_payload(name, &variant.name, index, ty, &format!("field{index}")).map(|(_, value)| format!("{}: {value}", mirror_field(field))))
                         .collect::<Result<Vec<_>, _>>()?;
                     (format!("{source} {{ {}, .. }}", patterns.join(", ")), format!("{target} {{ {} }}", values.join(", ")))
                 }
@@ -2913,6 +2966,11 @@ impl Emitter<'_> {
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "}}");
         out.push_str(&mirror_items);
+        let visitors: BTreeSet<_> = members.iter().filter_map(|member| member.requirements.visitor.as_ref()).collect();
+        if !visitors.is_empty() { out.push_str(VISIT_ITEMS); }
+        for (callback, token) in visitors {
+            let _ = writeln!(out, "\ninteroptopus::callback!({callback}(item: ffi::Result<{token}, ffi::String>) -> ffi::Bool);");
+        }
         if members.iter().any(|member| !member.requirements.os_str_inputs.is_empty()) {
             out.push_str(OS_STR_INPUT);
         }
@@ -3058,6 +3116,13 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
     }
     for parameter in &requirements.os_str_inputs {
         let _ = writeln!(source, "{indent}/// `{parameter}` takes raw bytes on Unix and WASI, little-endian UTF-16 code units on Windows, and UTF-8 on other targets.");
+    }
+    if requirements.visitor.is_some() {
+        let _ = writeln!(source, "{indent}/// Visits in order. Each callback owns its token or error text. Return false to stop.");
+        let _ = writeln!(source, "{indent}/// The result is true on exhaustion and false on early stop.");
+        if returns.starts_with("ffi::Option<") {
+            let _ = writeln!(source, "{indent}/// None means the Rust method returned no iterator.");
+        }
     }
     if consuming.is_empty() {
         if place == Place::Free {

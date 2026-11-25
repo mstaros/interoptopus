@@ -182,7 +182,7 @@ pub fn dependency_methods(krate: &Crate, renderer: &Renderer, impls: &[Id], cano
 
 /// A rebuild expression specifies a type path, but does not specify particular type arguments
 /// or extend lifetimes. The method must apply to any instantiation that expression returns.
-fn general_receiver(krate: &Crate, imp: &rustdoc_types::Impl, owner: &Path) -> bool {
+pub fn general_receiver(krate: &Crate, imp: &rustdoc_types::Impl, owner: &Path) -> bool {
     let Some(item) = krate.index.get(&owner.id) else { return false };
     let params = match &item.inner {
         ItemEnum::Struct(s) => &s.generics.params,

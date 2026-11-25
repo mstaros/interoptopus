@@ -439,6 +439,8 @@ pub struct Implementations {
     by_trait: BTreeMap<String, BTreeSet<String>>,
     /// Trait references with their arguments, such as `core::convert::AsRef<[u8]>`.
     by_reference: BTreeMap<String, BTreeSet<String>>,
+    /// The declared Item of a named iterator implemented for every lifetime of its source.
+    borrowed_iterator_items: BTreeMap<String, Type>,
     /// Unconditional, explicit implementations on the unsized `[u8]` type.
     byte_slice_traits: BTreeSet<String>,
     /// Concrete value types with a direct, unconditional standard `Clone` implementation.
@@ -625,6 +627,15 @@ impl Implementations {
                 _ => None,
             })
         };
+        if trait_path == ITERATOR && !implementation.is_synthetic && implementation.blanket_impl.is_none()
+            && matches!(plain_args(trait_), Some([]))
+            && let Type::ResolvedPath(source) = &implementation.for_
+            && matches!(plain_args(source), Some([GenericArg::Lifetime(_)]))
+            && surface::general_receiver(krate, implementation, source)
+            && let Some(item) = associated_type("Item")
+        {
+            self.borrowed_iterator_items.insert(renderer.path(source), portable(item, renderer));
+        }
         if trait_path == DEREF && let Some(target) = associated_type("Target") {
             self.deref_targets.insert(base(&implementer).to_owned(), renderer.ty(target));
             if !implementation.is_synthetic && implementation.blanket_impl.is_none()
@@ -1170,6 +1181,10 @@ impl<'a> Classifier<'a> {
     /// The verdict for one function.
     #[must_use]
     pub fn classify(&self, function: &Function) -> Verdict {
+        self.classify_function(function, true)
+    }
+
+    fn classify_function(&self, function: &Function, allow_visitor: bool) -> Verdict {
         if function.deprecated {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::Deprecated, "deprecated")] };
         }
@@ -1177,7 +1192,11 @@ impl<'a> Classifier<'a> {
         if let Some(prefix) = self.exclude_paths.iter().find(|prefix| is_under(&function.path, prefix) || declared.as_ref().is_some_and(|p| is_under(p, prefix))) {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::ExcludedPath, prefix.clone())] };
         }
-        let reasons = self.blockers(&self.transparent(function), self.scoped_factory_handle(function).map(|(index, _)| index));
+        let mut lowered = self.transparent(function);
+        if allow_visitor && let Some((item, _)) = self.visitor_item(function) {
+            lowered.output = Some(item.clone());
+        }
+        let reasons = self.blockers(&lowered, self.scoped_factory_handle(function).map(|(index, _)| index));
         let class = if reasons.is_empty() { Class::Automatic } else { Class::Decision };
         Verdict { class, reasons }
     }
@@ -1290,6 +1309,30 @@ impl<'a> Classifier<'a> {
         let name = self.renderer.path(path);
         matches!(plain_args(path), Some([])) && (matches!(name.as_str(), "std::io::error::Error" | "core::io::error::Error")
             || self.implementations.is_concrete_value(&name) && self.implementations.implements_exactly(&name, DISPLAY))
+    }
+
+    /// A call-scoped traversal of a named iterator yielding fallible borrowed records or enums.
+    pub(crate) fn visitor_item(&self, function: &Function) -> Option<(&Type, bool)> {
+        if function.receiver != Receiver::Shared || !function.scoped_receiver || !function.params.is_empty()
+            || function.has_other_bounds || !function.generics.is_empty() || !function.consts.is_empty()
+            || !matches!(self.owner_mapping(function), Some(Mapping::Handle | Mapping::Keyed(_))) { return None; }
+        let Type::ResolvedPath(result) = function.output.as_ref()? else { return None };
+        let optional = self.renderer.path(result) == "core::option::Option";
+        let source = if optional {
+            let [GenericArg::Type(Type::ResolvedPath(source))] = plain_args(result)? else { return None };
+            source
+        } else { result };
+        if !matches!(plain_args(source), Some([] | [GenericArg::Lifetime(_)])) { return None; }
+        let path = self.renderer.path(source);
+        if self.mapping(&path).is_some() { return None; }
+        let Type::ResolvedPath(item) = self.implementations.borrowed_iterator_items.get(&path)? else { return None };
+        if self.renderer.path(item) != "core::result::Result" { return None; }
+        let [GenericArg::Type(token @ Type::ResolvedPath(path)), GenericArg::Type(error)] = plain_args(item)? else { return None };
+        let canonical = self.renderer.path(path);
+        (matches!(plain_args(path), Some([GenericArg::Lifetime(_)])) && self.displayable_call_error(error)
+            && self.mapping(&canonical).is_none() && self.implementations.mirror(&canonical).is_some()
+            && (self.implementations.enum_def(&canonical).is_some() || self.implementations.struct_def(&canonical).is_some()))
+            .then_some((token, optional))
     }
 
     /// A terminal move of a concrete owned service exposes only unit or a fallible unit.
@@ -2505,7 +2548,7 @@ impl<'a> Classifier<'a> {
     pub fn classify_collected(&self, function: &Function) -> Verdict {
         let mut collected = function.clone();
         collected.output = function.output.as_ref().map(|output| self.collected(output));
-        self.classify(&collected)
+        self.classify_function(&collected, false)
     }
 
     /// `ty` with an `impl Iterator<Item = T>`, also inside an `Option` or a `Result`, replaced by `T`.

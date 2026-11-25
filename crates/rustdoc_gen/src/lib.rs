@@ -1704,6 +1704,37 @@ impl Repo {
         }
     }
 }
+pub enum Measurement<'a> {
+    Reading { id: &'a u32, text: &'a str },
+    Bytes((&'a [u8], std::borrow::Cow<'a, [u8]>)),
+}
+pub struct Measurements<'a> { id: &'a u32, offset: u8 }
+impl<'a> Iterator for Measurements<'a> {
+    type Item = Result<Measurement<'a>, std::io::Error>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if *self.id == 2 { return None; }
+        self.offset += 1;
+        match self.offset {
+            1 => Some(Ok(Measurement::Reading { id: self.id, text: "café" })),
+            2 if *self.id == 99 => panic!("pulled after stop"),
+            2 => Some(Err(std::io::Error::other("bad sample"))),
+            3 => Some(Ok(Measurement::Bytes((&[0, 255], std::borrow::Cow::Owned(vec![7, 128]))))),
+            _ => None,
+        }
+    }
+}
+pub struct UnprintableMeasurements<'a>(Measurements<'a>);
+impl<'a> Iterator for UnprintableMeasurements<'a> {
+    type Item = Result<Measurement<'a>, ()>;
+    fn next(&mut self) -> Option<Self::Item> { self.0.next().map(|item| item.map_err(|_| ())) }
+}
+impl Item<'_> {
+    pub fn unprintable_measurements(&self) -> UnprintableMeasurements<'_> { UnprintableMeasurements(self.measurements()) }
+    pub fn mutable_measurements(&mut self) -> Measurements<'_> { self.measurements() }
+    pub fn measurements(&self) -> Measurements<'_> { Measurements { id: &self.id, offset: 0 } }
+    pub fn maybe_measurements(&self) -> Option<Measurements<'_>> { (self.id != 1).then(|| self.measurements()) }
+}
+
 pub struct Level(u8);
 impl Default for Level { fn default() -> Self { Self(37) } }
 impl Level {
@@ -2444,10 +2475,13 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (189, 151),
+            (191, 153),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        assert!(source.contains("pub fn visit_item_measurements(") && source.contains("pub fn visit_item_maybe_measurements("));
+        assert!(!source.contains("visit_item_unprintable_measurements") && !source.contains("visit_item_mutable_measurements"));
+        assert!(source.contains("callback!(MeasurementVisitor(item: ffi::Result<Measurement, ffi::String>) -> ffi::Bool)"));
         assert!(source.contains("pub fn demo_entry_measured(&self, number: u32)") && source.contains("pub fn demo_level_finish(owner: &mut Level)"));
         assert!(!source.contains("Wraps `demo::Level::opaque_error`"));
         for name in ["two_repos", "static_input", "static_impl", "bounded", "opaque_error"] {
