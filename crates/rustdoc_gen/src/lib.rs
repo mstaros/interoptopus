@@ -484,6 +484,7 @@ fn classifier_for<'a>(
     decisions: &[Decision],
 ) -> Result<classify::Classifier<'a>, EngineError> {
     let mut classifier = classify::Classifier::new(renderer, &type_map(krate, configuration), &configuration.exclude_paths, implementations);
+    classifier.collected_paths = decisions.iter().filter(|d| d.kind == DecisionKind::Collect).map(|d| d.path.clone()).collect();
     classifier.validate().map_err(|why| EngineError::new(ErrorCode::InvalidRequest, why))?;
     facade::infer_services(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
@@ -1189,6 +1190,20 @@ pub struct NativeRecord {
 pub fn native_name() -> std::ffi::OsString {
     std::ffi::OsString::from("tool")
 }
+
+pub fn packet_labels(visitor: bool) -> impl Iterator<Item = std::ffi::OsString> {
+    #[cfg(unix)]
+    let raw = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff, 0]);
+    #[cfg(windows)]
+    let raw = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800, 0]);
+    #[cfg(not(any(unix, windows)))]
+    let raw = std::ffi::OsString::from("raw");
+    [std::ffi::OsString::new(), raw, "end".into()].into_iter().enumerate().map(move |(index, value)| {
+        assert!(!visitor || index == 0, "pulled after stop");
+        value
+    })
+}
+pub fn collected_labels() -> impl Iterator<Item = std::ffi::OsString> { packet_labels(false) }
 
 pub fn maybe_native_name() -> Option<std::ffi::OsString> {
     Some(std::ffi::OsString::from("fallback"))
@@ -2165,6 +2180,11 @@ impl Readings {
             Reading { value: 4, bytes: vec![0xff, 0], note: None },
         ] })
     }
+    pub fn packets(&self) -> impl Iterator<Item = &[u8]> { self.0.iter().map(|r| r.bytes.as_slice()) }
+    pub fn mutable_packets(&mut self) -> impl Iterator<Item = &mut [u8]> { self.0.iter_mut().map(|r| r.bytes.as_mut_slice()) }
+    pub fn labels(&self) -> impl Iterator<Item = std::ffi::OsString> { self.0.iter().map(|r| r.value.to_string().into()) }
+    pub fn blocked(&self) -> impl Iterator<Item = &[u8]> { self.packets() }
+    pub fn visit_blocked(&self) -> usize { self.0.len() }
     pub fn rows(&self) -> &[Reading] { &self.0 }
     pub fn maybe_rows(&self) -> Option<&[Reading]> { (!self.0.is_empty()).then_some(self.rows()) }
     pub fn first_owned(&self) -> Option<Reading> {
@@ -2459,6 +2479,9 @@ impl Local {
         assert_eq!(branches.reasons, ["iterator: impl core::iter::traits::iterator::Iterator<Item = alloc::string::String>"], "undecided, an iterator waits");
         let decision = Decision { path: branches.path.clone(), signature_hash: branches.signature_hash.clone(), kind: DecisionKind::Collect, details: BTreeMap::new() };
         manifest.decisions.push(decision);
+        let labels = manifest.items.iter().find(|item| item.path == "demo::collected_labels").expect("byte iterator");
+        assert_eq!(labels.status, Status::Ready);
+        manifest.decisions.push(Decision { path: labels.path.clone(), signature_hash: labels.signature_hash.clone(), kind: DecisionKind::Collect, details: BTreeMap::new() });
         manifest.write(&manifest_path).expect("the manifest can be written");
         analyze(&analysis).expect("the decision is analyzed");
         let request = GenerateRequest {
@@ -2475,10 +2498,14 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (191, 153),
+            (193, 153),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        assert!(source.contains("pub fn visit_demo_packet_labels(") && source.contains("pub fn visit_packets("));
+        assert!(source.contains("pub fn demo_collected_labels() -> ffi::Result<ffi::Vec<ffi::Vec<u8>>") && !source.contains("visit_demo_collected_labels"));
+        assert!(source.contains("pub fn visit_labels(") && !source.contains("visit_mutable_packets"));
+        assert!(!source.contains("Wraps `demo::gauges::Readings::blocked`") && source.contains("pub fn visit_blocked(&self)"));
         assert!(source.contains("pub fn visit_item_measurements(") && source.contains("pub fn visit_item_maybe_measurements("));
         assert!(!source.contains("visit_item_unprintable_measurements") && !source.contains("visit_item_mutable_measurements"));
         assert!(source.contains("callback!(MeasurementVisitor(item: ffi::Result<Measurement, ffi::String>) -> ffi::Bool)"));

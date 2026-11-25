@@ -1067,6 +1067,8 @@ pub struct Classifier<'a> {
     pub(crate) retained_methods: BTreeMap<String, Vec<Function>>,
     /// Public fields read from a retained native record, indexed by canonical record path.
     pub(crate) retained_fields: BTreeMap<String, Vec<(String, Type)>>,
+    /// Root paths whose manifest decision explicitly requests collection.
+    pub(crate) collected_paths: BTreeSet<String>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -1084,7 +1086,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -1193,7 +1195,7 @@ impl<'a> Classifier<'a> {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::ExcludedPath, prefix.clone())] };
         }
         let mut lowered = self.transparent(function);
-        if allow_visitor && let Some((item, _)) = self.visitor_item(function) {
+        if allow_visitor && let Some(item) = self.byte_iterator_item(function).or_else(|| self.visitor_item(function).map(|(item, _)| item)) {
             lowered.output = Some(item.clone());
         }
         let reasons = self.blockers(&lowered, self.scoped_factory_handle(function).map(|(index, _)| index));
@@ -1309,6 +1311,39 @@ impl<'a> Classifier<'a> {
         let name = self.renderer.path(path);
         matches!(plain_args(path), Some([])) && (matches!(name.as_str(), "std::io::error::Error" | "core::io::error::Error")
             || self.implementations.is_concrete_value(&name) && self.implementations.implements_exactly(&name, DISPLAY))
+    }
+
+    /// An opaque iterator of byte sequences that can be copied while the native iterator is live.
+    pub(crate) fn byte_iterator_item<'f>(&self, function: &'f Function) -> Option<&'f Type> {
+        let Type::ImplTrait(bounds) = function.output.as_ref()? else { return None };
+        if self.collected_paths.contains(&function.path) || function.header.is_unsafe || function.header.is_async
+            || function.has_other_bounds || !function.generics.is_empty() || !function.consts.is_empty()
+            || !function.params.iter().all(|(_, ty)| matches!(ty, Type::Primitive(p) if PRIMITIVES.contains(&p.as_str()))) { return None; }
+        match function.receiver {
+            Receiver::None if function.owner.is_none() => {}
+            Receiver::Shared if function.scoped_receiver && matches!(self.owner_mapping(function),
+                Some(Mapping::Handle | Mapping::Keyed(_) | Mapping::Owned | Mapping::Shared)) => {}
+            _ => return None,
+        }
+        let item = self.collected_item(bounds)?;
+        let bytes = match item {
+            Type::BorrowedRef { is_mutable: false, type_, .. } => match type_.as_ref() {
+                Type::Slice(element) => is_byte(element),
+                Type::ResolvedPath(path) => matches!(plain_args(path), Some([])) && self.mapping(&self.renderer.path(path)) == Some(Mapping::Bytes),
+                _ => false,
+            },
+            Type::ResolvedPath(path) => {
+                let canonical = self.renderer.path(path);
+                match (canonical.as_str(), plain_args(path)) {
+                    ("std::ffi::os_str::OsString", Some([])) => self.mapping(&canonical).is_none(),
+                    ("alloc::vec::Vec", Some([GenericArg::Type(element)])) => is_byte(element),
+                    (_, Some([])) => self.mapping(&canonical) == Some(Mapping::Bytes),
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        bytes.then_some(item)
     }
 
     /// A call-scoped traversal of a named iterator yielding fallible borrowed records or enums.
@@ -2871,9 +2906,33 @@ fn non_exhaustive(attrs: &[Attribute]) -> bool {
 /// `ty` with every path written canonically under an id no renderer knows.
 fn portable(ty: &Type, renderer: &Renderer) -> Type {
     match ty {
-        Type::ResolvedPath(path) => Type::ResolvedPath(Path { path: renderer.path(path), id: UNKNOWN_ID, ..map_args(path, &|ty| portable(ty, renderer)) }),
+        Type::ResolvedPath(path) => Type::ResolvedPath(portable_path(path, renderer)),
+        Type::ImplTrait(bounds) => {
+            let mut bounds = bounds.clone();
+            for bound in &mut bounds {
+                if let GenericBound::TraitBound { trait_, .. } = bound {
+                    *trait_ = portable_path(trait_, renderer);
+                }
+            }
+            Type::ImplTrait(bounds)
+        }
         other => map_children(other, &|ty| portable(ty, renderer)),
     }
+}
+
+/// Trait paths and associated type equalities have IDs local to the declaring rustdoc document.
+fn portable_path(path: &Path, renderer: &Renderer) -> Path {
+    let mut mapped = map_args(path, &|ty| portable(ty, renderer));
+    mapped.path = renderer.path(path);
+    mapped.id = UNKNOWN_ID;
+    if let Some(GenericArgs::AngleBracketed { constraints, .. }) = mapped.args.as_deref_mut() {
+        for constraint in constraints {
+            if let AssocItemConstraintKind::Equality(Term::Type(item)) = &mut constraint.binding {
+                *item = portable(item, renderer);
+            }
+        }
+    }
+    mapped
 }
 
 /// `ty` with `f` applied to the types it holds through a reference, pointer, slice, array or

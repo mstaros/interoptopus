@@ -117,6 +117,23 @@ fn main() {
         }));
         println!("measurements={complete:?}/{}", rows.join(";"));
     }
+    for (guard, limit) in [(false, 0), (false, 2), (true, 1)] {
+        let mut packets = Vec::new();
+        let done = demo::packet_labels(guard).all(|v| {
+            packets.push(v.as_encoded_bytes().to_vec());
+            limit == 0 || packets.len() != limit
+        });
+        println!("packets={done}/{packets:?}");
+    }
+    for (empty, limit) in [(false, 0), (false, 1), (true, 0)] {
+        let mut packets = Vec::new();
+        let readings = repo.readings(empty);
+        let done = readings.packets().all(|v| {
+            packets.push(v.to_vec()); limit == 0 || packets.len() != limit
+        });
+        drop(readings);
+        println!("slices={done}/{packets:?}");
+    }
     let first = repo.weight(9);
     let second = repo.maybe_weight(2);
     let absent = repo.maybe_weight(0);
@@ -628,6 +645,29 @@ static class Program
         }
         catch (FormatException e) when (e.Message == "visitor exception") { callbackThrew = true; }
         if (!callbackThrew) throw new InvalidOperationException("callback exception lost");
+        static string PacketRows(List<VecByte> values)
+        {
+            try { return "[" + string.Join(", ", values.Select(v => "[" + string.Join(", ", v.ToArray()) + "]")) + "]"; }
+            finally { foreach (var value in values) value.Dispose(); }
+        }
+        foreach (var (guard, limit) in new[] { (false, 0), (false, 2), (true, 1) })
+        {
+            var packets = new List<VecByte>();
+            bool done = Interop.visit_demo_packet_labels(guard, v => { packets.Add(v); return limit == 0 || packets.Count != limit; }).AsOk();
+            Console.WriteLine($"packets={done.ToString().ToLowerInvariant()}/{PacketRows(packets)}");
+        }
+        foreach (var (empty, limit) in new[] { (false, 0), (false, 1), (true, 0) })
+        {
+            var packets = new List<VecByte>();
+            using var readings = GaugesReadings.RepoReadings(repo, empty);
+            bool done = readings.VisitPackets(v => { packets.Add(v); return limit == 0 || packets.Count != limit; });
+            readings.Dispose();
+            Console.WriteLine($"slices={done.ToString().ToLowerInvariant()}/{PacketRows(packets)}");
+        }
+        try {
+            Interop.visit_demo_packet_labels(true, v => { v.Dispose(); throw new FormatException("packet callback"); });
+            throw new InvalidOperationException("byte visitor swallowed exception");
+        } catch (FormatException e) when (e.Message == "packet callback") { }
         using (var first = Weight.RepoWeight(repo, 9))
         using (var second = Weight.RepoMaybeWeight(repo, 2))
         using (var absent = Weight.RepoMaybeWeight(repo, 0))

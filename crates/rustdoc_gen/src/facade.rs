@@ -348,6 +348,8 @@ struct ConversionRequirements {
     ranges: BTreeSet<String>,
     /// The callback type and the owned token it delivers for a scoped traversal.
     visitor: Option<(String, String)>,
+    /// The callback receiving one owned byte vector per call.
+    byte_visitor: Option<String>,
     /// Name of the timestamp carrier when used by this member or its mirrors.
     system_time: Option<String>,
 }
@@ -521,10 +523,12 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
     let mut members: Vec<&Member> = kept.values().chain(&methods).collect();
     let builders = emitter.dependency_builders(members.iter().copied());
     members.extend(&builders);
-    let readers = emitter.dependency_record_readers(members.iter().copied());
+    let readers = emitter.dependency_readers(&members, |m| context.classifier.dependency_record_reader(m));
     members.extend(&readers);
     let queries = emitter.dependency_mirror_queries(&members);
     members.extend(&queries);
+    let byte_visitors = emitter.dependency_readers(&members, |m| context.classifier.byte_iterator_item(m).is_some());
+    members.extend(&byte_visitors);
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
 }
 
@@ -1082,9 +1086,10 @@ impl Emitter<'_> {
         builders
     }
 
-    /// Add borrowed-record readers after existing fields, methods and builders have claimed their names.
-    fn dependency_record_readers<'m>(&self, members: impl Iterator<Item = &'m Member>) -> Vec<Member> {
-        let reserved = service_member_names(members);
+    /// Add readers only to retained services and preserve the managed names already in use.
+    fn dependency_readers(&self, members: &[&Member], eligible: impl Fn(&Function) -> bool) -> Vec<Member> {
+        let reserved = service_member_names(members.iter().copied());
+        let exported = self.exported_member_names(members);
         let classifier = self.context.classifier;
         let facts = classifier.implementations();
         let dependency_types = facts.dependency_inherent.keys().map(String::as_str).filter(|path| self.mapping(path) == Some(Mapping::Owned));
@@ -1097,13 +1102,14 @@ impl Emitter<'_> {
                 classifier.shared_dependency_readers(source)
             } else { classifier.dependency_methods(source) };
             let mut candidates = BTreeMap::<String, Vec<Member>>::new();
-            for method in methods.iter().filter(|method| classifier.dependency_record_reader(method)) {
-                let name = pascal(&escaped(&method.name));
-                if !available_service_member(&name, &owner, names) || (name == "Default" && classifier.uses_default_constructor(&owner))
-                    || (name == "CloneShared" && self.mapping(source) == Some(Mapping::Shared))
-                    || classifier.excludes(&format!("{source}::{}", method.name)) || classifier.classify(method).class != Class::Automatic { continue; }
+            for method in methods.iter().filter(|method| eligible(method)) {
+                if classifier.excludes(&format!("{source}::{}", method.name)) || classifier.classify(method).class != Class::Automatic { continue; }
                 self.reset();
-                if let Ok(Planned::Member(member)) = self.owned_member(method, source, None, true) {
+                let Ok(Planned::Member(member)) = self.owned_member(method, source, None, true) else { continue };
+                if member.requirements.byte_visitor.is_some() && exported.contains(&format!("{}_{}", native_service_prefix(&owner), member.name)) { continue; }
+                let name = pascal(&member.name);
+                if available_service_member(&name, &owner, names) && !(name == "Default" && classifier.uses_default_constructor(&owner))
+                    && !(name == "CloneShared" && self.mapping(source) == Some(Mapping::Shared)) {
                     candidates.entry(name).or_default().push(*member);
                 }
             }
@@ -1380,6 +1386,8 @@ impl Emitter<'_> {
             *self.current.borrow_mut() = (function.name.clone(), item_path(&function.path).to_owned());
             if returns_mut_self && receiver == "&mut self" {
                 ("()".to_owned(), format!("{{ {call}; }}"))
+            } else if let Some(item) = self.context.classifier.byte_iterator_item(function) {
+                self.byte_visitor_output(function, item, &call, &mut declarations)?
             } else {
                 self.output(function, function.output.as_ref().unwrap_or(&unit), &call)?
             }
@@ -1391,7 +1399,7 @@ impl Emitter<'_> {
         } else if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let name = escaped(&function.name);
+        let name = if self.requirements.borrow().byte_visitor.is_some() { format!("visit_{}", function.name) } else { escaped(&function.name) };
         let source = wrapper(Place::Owned, &function.path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         Ok(Planned::Member(Box::new(Member {
@@ -1400,7 +1408,7 @@ impl Emitter<'_> {
             owned_inputs: self.used_owned.take(),
             requires_handle: false,
             name,
-            rank: if clone_mut_result { 17 } else { 0 },
+            rank: if requirements.byte_visitor.is_some() { 25 } else if clone_mut_result { 17 } else { 0 },
             path: function.path.clone(),
             source,
             mirrors,
@@ -1603,10 +1611,12 @@ impl Emitter<'_> {
         let service = if constructor.is_some() || rebuilt_factory { handle_parameter.as_str() } else { "self" };
         // Keep local handle bindings distinct from the public parameters, even across several keys.
         let visit = self.context.classifier.visitor_item(declared);
+        let byte_item = self.context.classifier.byte_iterator_item(declared);
+        let visiting = visit.is_some() || byte_item.is_some();
         let mut holder_prefix = String::new();
         while self.context.classifier.handles().any(|handle| {
             let binding = format!("{holder_prefix}{}", snake(last_segment(handle)));
-            (visit.is_some() && binding == "visitor") || function.params.iter().enumerate().any(|(i, (name, _))| parameter_name(name, i) == binding)
+            (visiting && binding == "visitor") || function.params.iter().enumerate().any(|(i, (name, _))| parameter_name(name, i) == binding)
         }) {
             holder_prefix.push_str("holder_");
         }
@@ -1738,12 +1748,14 @@ impl Emitter<'_> {
         } else {
             let unit = Type::Tuple(Vec::new());
             let base = if method { member_name } else { free_name(&function.path, mirror_member || terminal_move) };
-            let name = if visit.is_some() { format!("visit_{base}") } else { escaped(&base) };
+            let name = if visiting { format!("visit_{base}") } else { escaped(&base) };
             *self.current.borrow_mut() = (base, item_path(&function.path).to_owned());
             let (returns, value) = if let Some((token, optional)) = visit {
                 let (callback, returns, value) = self.visitor_output(function, token, optional, &call)?;
                 declarations.push(format!("visitor: {callback}"));
                 (returns, value)
+            } else if let Some(item) = byte_item {
+                self.byte_visitor_output(function, item, &call, &mut declarations)?
             } else { self.output(function, function.output.as_ref().unwrap_or(&unit), &call)? };
             if persistent {
                 let accessor = accessor.as_deref().unwrap_or_default();
@@ -1761,7 +1773,7 @@ impl Emitter<'_> {
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if visit.is_some() { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }
@@ -1910,6 +1922,21 @@ impl Emitter<'_> {
             return Err(format!("an iterable of {}", self.rendered(item)));
         }
         Ok(Input { ffi: format!("ffi::Slice<{}>", element.ffi), conv: Conv::Slice { element: Box::new(element.conv), borrowed } })
+    }
+
+    /// Transfer each byte vector to the visitor. `Iterator::all` stops on the first false result.
+    fn byte_visitor_output(&self, function: &Function, item: &Type, call: &str, declarations: &mut Vec<String>) -> Result<(String, String), String> {
+        let (_, convert) = self.output(function, item, "item")?;
+        let mut callback = "VisitBytesCallback".to_owned();
+        let mut suffix = 2;
+        while callback == self.service || self.context.classifier.claims_type_name(&callback) {
+            callback = format!("VisitBytesCallback{suffix}");
+            suffix += 1;
+        }
+        let param = fresh_parameter(function, "visitor".to_owned(), &[]);
+        declarations.push(format!("{param}: {callback}"));
+        self.requirements.borrow_mut().byte_visitor = Some(callback);
+        Ok(("bool".to_owned(), format!("std::iter::Iterator::all(&mut ({call}), |item| bool::from({param}.call({convert})))")))
     }
 
     /// Copies one item before the next iteration. A false callback result stops pulling the source.
@@ -2971,6 +2998,9 @@ impl Emitter<'_> {
         for (callback, token) in visitors {
             let _ = writeln!(out, "\ninteroptopus::callback!({callback}(item: ffi::Result<{token}, ffi::String>) -> ffi::Bool);");
         }
+        if let Some(callback) = members.iter().find_map(|member| member.requirements.byte_visitor.as_ref()) {
+            let _ = writeln!(out, "\ninteroptopus::callback!({callback}(item: ffi::Vec<u8>) -> ffi::Bool);");
+        }
         if members.iter().any(|member| !member.requirements.os_str_inputs.is_empty()) {
             out.push_str(OS_STR_INPUT);
         }
@@ -3116,6 +3146,9 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
     }
     for parameter in &requirements.os_str_inputs {
         let _ = writeln!(source, "{indent}/// `{parameter}` takes raw bytes on Unix and WASI, little-endian UTF-16 code units on Windows, and UTF-8 on other targets.");
+    }
+    if requirements.byte_visitor.is_some() {
+        let _ = writeln!(source, "{indent}/// Each callback owns its bytes. Return false to stop. The result is true on exhaustion.");
     }
     if requirements.visitor.is_some() {
         let _ = writeln!(source, "{indent}/// Visits in order. Each callback owns its token or error text. Return false to stop.");
