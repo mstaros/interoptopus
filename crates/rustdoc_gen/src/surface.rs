@@ -41,7 +41,7 @@ pub struct Function {
     pub deref_owner: Option<String>,
     /// How the method takes `self`.
     pub receiver: Receiver,
-    /// A temporary receiver of the configured type can call this method without a specialization.
+    /// The impl applies to the general owner type. A borrowed receiver also accepts a call-scoped borrow.
     pub scoped_receiver: bool,
     /// Parameters after the receiver.
     pub params: Vec<(String, Type)>,
@@ -141,6 +141,9 @@ pub fn collect(krate: &Crate, renderer: &Renderer, facts: &Implementations) -> V
             if let Some(mut function) = function(method, &public_owner, renderer, Some(facts)) {
                 function.owner = Some(canonical.clone());
                 function.owner_public = Some(public_owner.clone());
+                if matches!(function.receiver, Receiver::None | Receiver::Value) {
+                    function.scoped_receiver = matches!(&method.inner, ItemEnum::Function(f) if f.generics.where_predicates.is_empty());
+                }
                 function.scoped_receiver &= general;
                 functions.push(function);
             }

@@ -96,6 +96,14 @@ fn main() {
         let out = demo::read_slots(pair, 3, reject);
         println!("slots={}", out.map_or_else(|_| "error".into(), |n| n.to_string()));
     }
+    for number in [0, 15, u32::MAX] {
+        let value = demo::Entry::measured(number, &repo).map(|entry| (entry.name, entry.bits.0));
+        println!("entry={}", value.map_or_else(|_| "error".into(), |(name, bits)| format!("{name}/{bits}")));
+    }
+    for extra in [0, 1] {
+        println!("finished={}", demo::Level::default().increment(extra).finish().is_ok());
+    }
+    demo::Level::default().discard();
     let first = repo.weight(9);
     let second = repo.maybe_weight(2);
     let absent = repo.maybe_weight(0);
@@ -553,6 +561,32 @@ static class Program
                 try { old.Current(); throw new InvalidOperationException("input survived its transfer"); }
                 catch (ObjectDisposedException) { }
             }
+        }
+        foreach (uint number in new uint[] { 0, 15, uint.MaxValue })
+        {
+            using var reader = Repo.Open(path);
+            try
+            {
+                using var entry = reader.DemoEntryMeasured(number);
+                reader.Dispose();
+                Console.WriteLine($"entry={entry.name.String}/{entry.bits}");
+            }
+            catch (EnumException<Error>) { Console.WriteLine("entry=error"); }
+        }
+        foreach (byte extra in new byte[] { 0, 1 })
+        {
+            using var level = Level.Default();
+            level.Increment(extra);
+            Console.WriteLine("finished=" + (Interop.demo_level_finish(level).IsOk ? "true" : "false"));
+            try { level.Current(); throw new InvalidOperationException("terminal move left an alias usable"); }
+            catch (ObjectDisposedException) { }
+            level.Dispose();
+        }
+        using (var level = Level.Default())
+        {
+            Interop.demo_level_discard(level).AsOk();
+            try { Interop.demo_level_discard(level); throw new InvalidOperationException("second terminal move succeeded"); }
+            catch (ObjectDisposedException) { }
         }
         using (var first = Weight.RepoWeight(repo, 9))
         using (var second = Weight.RepoMaybeWeight(repo, 2))

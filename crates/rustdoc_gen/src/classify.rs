@@ -1177,7 +1177,7 @@ impl<'a> Classifier<'a> {
         if let Some(prefix) = self.exclude_paths.iter().find(|prefix| is_under(&function.path, prefix) || declared.as_ref().is_some_and(|p| is_under(p, prefix))) {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::ExcludedPath, prefix.clone())] };
         }
-        let reasons = self.blockers(&self.transparent(function));
+        let reasons = self.blockers(&self.transparent(function), self.scoped_factory_handle(function).map(|(index, _)| index));
         let class = if reasons.is_empty() { Class::Automatic } else { Class::Decision };
         Verdict { class, reasons }
     }
@@ -1194,7 +1194,20 @@ impl<'a> Classifier<'a> {
                 **type_ = Type::Slice(Box::new(Type::Primitive("u8".to_owned())));
             }
         }
-        if let Some(owner) = self.mirror_owner(&function) {
+        if let Some(owner) = self.consuming_unit_owner(declared) {
+            // Type::method(owner) is the same move as owner.method(). Use the ordinary
+            // owned-parameter lowering so managed aliases see the move even on error.
+            let owner = Type::ResolvedPath(Path { path: owner.to_owned(), id: UNKNOWN_ID, args: None });
+            function.params.push(("owner".to_owned(), owner));
+            function.independent_inputs.push(false);
+            function.receiver = Receiver::None;
+            function.owner = None;
+            function.owner_public = None;
+        } else if self.scoped_factory_handle(declared).is_some() {
+            let owner = declared.owner.as_ref().expect("record factory has an owner");
+            let bindings = BTreeMap::from([("Self".to_owned(), Type::ResolvedPath(Path { path: owner.clone(), id: UNKNOWN_ID, args: None }))]);
+            function.output = function.output.as_ref().map(|ty| substitute(ty, &bindings));
+        } else if let Some(owner) = self.mirror_owner(&function) {
             let owner = Type::ResolvedPath(Path { path: owner.to_owned(), id: UNKNOWN_ID, args: None });
             if function.receiver == Receiver::None {
                 function.output = Some(owner);
@@ -1269,6 +1282,72 @@ impl<'a> Classifier<'a> {
             }
         }
         allows_unsized && has_witness
+    }
+
+    /// The runtime formats the error while the native inputs are still alive.
+    fn displayable_call_error(&self, error: &Type) -> bool {
+        let Type::ResolvedPath(path) = error else { return false };
+        let name = self.renderer.path(path);
+        matches!(plain_args(path), Some([])) && (matches!(name.as_str(), "std::io::error::Error" | "core::io::error::Error")
+            || self.implementations.is_concrete_value(&name) && self.implementations.implements_exactly(&name, DISPLAY))
+    }
+
+    /// A terminal move of a concrete owned service exposes only unit or a fallible unit.
+    pub(crate) fn consuming_unit_owner<'f>(&self, function: &'f Function) -> Option<&'f str> {
+        let owner = function.owner.as_deref()?;
+        if function.receiver != Receiver::Value || !function.scoped_receiver || !function.params.is_empty()
+            || function.has_other_bounds || !function.generics.is_empty() || !function.consts.is_empty()
+            || self.owner_mapping(function) != Some(Mapping::Owned) || !self.implementations.is_concrete_value(owner) {
+            return None;
+        }
+        let unit = |ty: &Type| matches!(ty, Type::Tuple(parts) if parts.is_empty());
+        function.output.as_ref().is_none_or(|ty| match self.resolve_type(ty) {
+            Type::ResolvedPath(path) => self.renderer.path(&path) == "core::result::Result"
+                && matches!(plain_args(&path), Some([GenericArg::Type(ok), GenericArg::Type(error)]) if unit(ok) && self.displayable_call_error(error)),
+            ty => unit(&ty),
+        }).then_some(owner)
+    }
+
+    /// A fallible record factory can borrow the primary handle until its result is copied.
+    pub(crate) fn scoped_factory_handle(&self, function: &Function) -> Option<(usize, String)> {
+        if function.receiver != Receiver::None || !function.scoped_receiver || function.has_other_bounds
+            || !function.generics.is_empty() || !function.consts.is_empty() || self.owner_mapping(function).is_some() { return None; }
+        let record = self.implementations.struct_def(function.owner.as_deref()?)?;
+        let lifetime = record.call_lifetime.as_ref()?;
+        let Type::ResolvedPath(result) = function.output.as_ref()? else { return None };
+        if self.renderer.path(result) != "core::result::Result"
+            || !matches!(plain_args(result), Some([GenericArg::Type(Type::Generic(name)), GenericArg::Type(error)]) if name == "Self" && self.displayable_call_error(error)) {
+            return None;
+        }
+        let mut fields = record.fields.iter().filter(|(_, ty)| self.handle_reference(ty));
+        let (_, Type::BorrowedRef { lifetime: Some(field_lt), type_: field, .. }) = fields.next()? else { return None };
+        if field_lt != lifetime || fields.next().is_some() { return None; }
+        let Type::ResolvedPath(field) = field.as_ref() else { return None };
+        let handle = self.renderer.path(field);
+        if !matches!(plain_args(field), Some([])) || !self.implementations.is_concrete_value(&handle) { return None; }
+        let mut input = None;
+        for (index, (_, ty)) in function.params.iter().enumerate() {
+            match ty {
+                Type::BorrowedRef { lifetime, is_mutable: false, type_ } if lifetime.as_deref() != Some("'static")
+                    && matches!(type_.as_ref(), Type::ResolvedPath(path) if matches!(plain_args(path), Some([])) && self.renderer.path(path) == handle) => {
+                    if input.replace(index).is_some() { return None; }
+                }
+                Type::Primitive(_) => {}
+                Type::ResolvedPath(path) if matches!(plain_args(path), Some([])) => {
+                    let name = self.renderer.path(path);
+                    if !self.implementations.is_concrete_value(&name) || self.mapping(&name).is_some_and(|mapping| !mapping.is_data()) { return None; }
+                }
+                Type::ImplTrait(bounds) if function.independent_inputs.get(index) == Some(&true) => {
+                    let [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }] = bounds.as_slice() else { return None };
+                    let [GenericArg::Type(Type::BorrowedRef { lifetime, is_mutable: false, type_ })] = plain_args(trait_)? else { return None };
+                    let Type::ResolvedPath(target) = type_.as_ref() else { return None };
+                    if !generic_params.is_empty() || self.renderer.path(trait_) != INTO || lifetime.as_deref() == Some("'static")
+                        || !matches!(plain_args(target), Some([])) || self.mapping(&self.renderer.path(target)) != Some(Mapping::Bytes) { return None; }
+                }
+                _ => return None,
+            }
+        }
+        input.map(|index| (index, handle))
     }
 
     /// The mirror type for a value method or a record factory returning bare `Self`.
@@ -1614,13 +1693,14 @@ impl<'a> Classifier<'a> {
 
     /// Every blocker: const generic parameters, which the facade has no value for, the receiver,
     /// then each parameter in order, then the result.
-    fn blockers(&self, function: &Function) -> Vec<Reason> {
+    fn blockers(&self, function: &Function, factory_handle: Option<usize>) -> Vec<Reason> {
         if function.header.is_async || function.header.is_unsafe {
             return vec![Reason::new(Category::Unsupported, if function.header.is_async { "async" } else { "unsafe" })];
         }
         let consts = function.consts.iter().map(|(name, _)| Reason::new(Category::Generic, format!("const generic parameter `{name}`")));
         let receiver = self.receiver(function).err().or_else(|| self.builder(function));
         let parameters = function.params.iter().enumerate().filter_map(|(index, (name, ty))| {
+            if factory_handle == Some(index) { return None; }
             self.input(ty, function, function.independent_inputs.get(index) == Some(&true)).err().map(|reason| reason.in_parameter(name))
         });
         let result = function.output.as_ref().and_then(|output| self.value(output, function, Position::Output).err());

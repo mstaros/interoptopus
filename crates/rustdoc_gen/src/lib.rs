@@ -721,7 +721,7 @@ mod tests {
 
         let first = analyze(&request).expect("the surface is analyzed");
         assert!(first.manifest_updated);
-        assert_eq!((first.public_methods, first.public_free_functions), (35, 2));
+        assert_eq!((first.public_methods, first.public_free_functions), (41, 2));
         let manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let state = |path: &str| manifest.items.iter().find(|item| item.path == path).map(|item| (item.class, item.status));
         assert_eq!(state("demo::Repo::name"), Some((Class::Automatic, Status::Ready)));
@@ -914,6 +914,20 @@ pub struct Entry<'a> {
     pub name: String,
     pub bits: Bits,
     pub repo: &'a Repo,
+}
+
+impl<'r> Entry<'r> {
+    pub fn measured(number: u32, repo: &'r Repo) -> Result<Self, std::io::Error> {
+        if number == 0 { return Err(std::io::Error::other("zero")); }
+        Ok(Self { name: format!("reading-{number}"), bits: Bits(number), repo })
+    }
+    pub fn opaque_error(_: &'r Repo) -> Result<Self, Bits> { Err(Bits(1)) }
+    pub fn two_repos(repo: &'r Repo, _: &'r Repo) -> Result<Self, std::io::Error> { Self::measured(1, repo) }
+    pub fn static_input(repo: &'static Repo) -> Result<Self, std::io::Error> { Self::measured(1, repo) }
+    pub fn bounded(repo: &'r Repo) -> Result<Self, std::io::Error> where 'r: 'static { Self::measured(1, repo) }
+}
+impl Entry<'static> {
+    pub fn static_impl(_: &Repo) -> Result<Self, std::io::Error> { Err(std::io::Error::other("specialized")) }
 }
 
 pub struct Listing {
@@ -1695,6 +1709,11 @@ impl Default for Level { fn default() -> Self { Self(37) } }
 impl Level {
     pub fn increment(mut self, by: u8) -> Self { self.0 += by; self }
     pub fn current(&self) -> u8 { self.0 }
+    pub fn finish(self) -> std::io::Result<()> {
+        if self.0.is_multiple_of(2) { Err(std::io::Error::other("even")) } else { Ok(()) }
+    }
+    pub fn discard(self) {}
+    pub fn opaque_error(self) -> Result<(), Bits> { Err(Bits(self.0.into())) }
 }
 #[derive(Default)]
 pub struct ShadowedDefault(u8);
@@ -2425,10 +2444,15 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (186, 145),
+            (189, 151),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        assert!(source.contains("pub fn demo_entry_measured(&self, number: u32)") && source.contains("pub fn demo_level_finish(owner: &mut Level)"));
+        assert!(!source.contains("Wraps `demo::Level::opaque_error`"));
+        for name in ["two_repos", "static_input", "static_impl", "bounded", "opaque_error"] {
+            assert!(!source.contains(&format!("Wraps `demo::Entry::{name}`")), "unproven handle borrow in {name}");
+        }
         assert!(source.contains("pub fn repo_mark_for_text(") && source.contains("pub fn repo_optional_mark("));
         for name in ["mark_other_error", "mark_static", "mark_extra_bound"] {
             assert!(!source.contains(&format!("Wraps `demo::Repo::{name}`")), "unchecked conversion in {name}");

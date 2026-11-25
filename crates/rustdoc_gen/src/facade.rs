@@ -1544,8 +1544,10 @@ impl Emitter<'_> {
         }
         // A receiverless function on a keyed type needs no key for its owner.
         let keyed_owner = self.keyed_owner(function).filter(|_| function.receiver != Receiver::None);
-        let mirror_member = self.context.classifier.mirror_owner(declared).is_some();
+        let factory_handle = self.context.classifier.scoped_factory_handle(declared);
+        let mirror_member = self.context.classifier.mirror_owner(declared).is_some() || factory_handle.is_some();
         let mirror_receiver = mirror_member && declared.receiver != Receiver::None;
+        let terminal_move = self.context.classifier.consuming_unit_owner(declared).is_some();
         let rank = match (owner, &keyed_owner) {
             // New by-value methods rank after existing shared methods and record factories.
             _ if mirror_receiver && declared.receiver == Receiver::Value => 6,
@@ -1596,6 +1598,10 @@ impl Emitter<'_> {
         let mut record_fields = Vec::<String>::new();
         let mut uses_record_input = false;
         for (index, (param, ty)) in function.params.iter().enumerate() {
+            if let Some((bound, handle)) = &factory_handle && *bound == index {
+                arguments.push(format!("&self.inner.{}()", snake(last_segment(handle))));
+                continue;
+            }
             let name = parameter_name(param, index);
             if declared.receiver == Receiver::None && self.context.classifier.can_choose_local_input(declared)
                 && declared.params.get(index).is_some_and(|(_, original)| original == ty) {
@@ -1711,14 +1717,14 @@ impl Emitter<'_> {
             (Place::Owned, escaped(&name), "", returns.to_owned(), holder)
         } else {
             let unit = Type::Tuple(Vec::new());
-            let base = if method { member_name } else { free_name(&function.path, mirror_member) };
+            let base = if method { member_name } else { free_name(&function.path, mirror_member || terminal_move) };
             let name = escaped(&base);
             *self.current.borrow_mut() = (base, item_path(&function.path).to_owned());
             let (returns, value) = self.output(function, function.output.as_ref().unwrap_or(&unit), &call)?;
             if persistent {
                 let accessor = accessor.as_deref().unwrap_or_default();
                 (Place::Service, name, "&mut self", returns, format!("self.inner.update(|{accessor}| Ok({value}))?"))
-            } else if method || takes_keyed {
+            } else if method || takes_keyed || factory_handle.is_some() {
                 (Place::Service, name, "&self", returns, value)
             } else {
                 (Place::Free, name, "", returns, value)
@@ -1731,7 +1737,7 @@ impl Emitter<'_> {
         let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }
