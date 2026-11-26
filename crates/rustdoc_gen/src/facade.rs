@@ -509,6 +509,19 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
     members.extend(&additional);
     let scope_readers = scoped::view_readers(&emitter, &members)?;
     members.extend(&scope_readers);
+    // One adaptor root can also be reached through other public listings of the same iterator.
+    let reserved = emitter.exported_member_names(&members);
+    let mut other_visits = Vec::new();
+    for f in functions {
+        let Some((_, others)) = context.classifier.platform_visits.get(&f.path).and_then(|visits| visits.split_first()) else { continue };
+        for visit in others {
+            if let Planned::Member(member) = emitter.platform_visit_member(f, visit).map_err(|why| (f.path.clone(), why))?
+                && !reserved.contains(&format!("{}_{}", native_service_prefix(&emitter.service), member.name)) {
+                other_visits.push(*member);
+            }
+        }
+    }
+    members.extend(&other_visits);
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
 }
 
@@ -989,20 +1002,51 @@ pub fn infer_platform_visits(classifier: &mut Classifier<'_>, renderer: &Rendere
     let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
     let emitter = Emitter::new(&context);
     let existing: Vec<_> = functions.iter().filter_map(|f| emitter.callable_member(f)).collect();
-    let reserved = emitter.exported_member_names(&existing.iter().map(AsRef::as_ref).collect::<Vec<_>>());
+    let mut reserved = emitter.exported_member_names(&existing.iter().map(AsRef::as_ref).collect::<Vec<_>>());
+    let prefix = native_service_prefix(&service);
     let mut visits = BTreeMap::new();
+    let mut sources = BTreeMap::<String, Vec<_>>::new();
     for f in methods {
         let Some(owner) = f.owner.as_ref() else { continue };
         let Some(&[(handle, factory)]) = factories.get(owner).map(Vec::as_slice) else { continue };
         if let Some(iterator) = classifier.fallible_borrowing_output(f)
-            && let Some(visit) = classifier.platform_visit(handle, factory, &iterator)
+            && let Some(visit) = classifier.platform_visit(handle, factory, f, &iterator)
             && emitter.callable_member(f).is_none()
             && let Ok(Planned::Member(member)) = emitter.platform_visit_member(f, &visit)
-            && !reserved.contains(&format!("{}_{}", native_service_prefix(&service), member.name)) {
-            visits.insert(f.path.clone(), visit);
+            && !reserved.contains(&format!("{prefix}_{}", member.name)) {
+            sources.entry(iterator).or_default().push(visit.clone());
+            visits.insert(f.path.clone(), vec![visit]);
         }
     }
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    for f in functions.iter().filter(|f| classifier.fallible_iterator_adaptor(f) && !classifier.excludes(&f.path) && !decided.contains(f.path.as_str())) {
+        let Some(listings) = f.owner.as_ref().and_then(|owner| sources.get(owner)) else { continue };
+        if emitter.callable_member(f).is_some() { continue; }
+        for listing in listings {
+            let visit = crate::classify::PlatformVisit { adaptor: Some(f.name.clone()), ..listing.clone() };
+            if let Ok(Planned::Member(member)) = emitter.platform_visit_member(f, &visit) {
+                candidates.entry(format!("{prefix}_{}", member.name)).or_default().push((f, visit));
+            }
+        }
+    }
+    for listing in visits.values().flatten() {
+        reserved.insert(format!("{prefix}_{}", listing.member_name()));
+    }
+    for (f, visit) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, group)| group) {
+        visits.entry(f.path.clone()).or_default().push(visit);
+    }
     classifier.platform_visits = visits;
+}
+
+impl crate::classify::PlatformVisit {
+    fn member_name(&self) -> String {
+        let mut name = format!("visit_{}_{}", self.factory.trim_start_matches("r#"), self.listing.trim_start_matches("r#"));
+        if let Some(adaptor) = &self.adaptor {
+            name.push('_');
+            name.push_str(adaptor.trim_start_matches("r#"));
+        }
+        name
+    }
 }
 
 /// The service is named after the shortest type mapped to the runtime handle.
@@ -1509,7 +1553,9 @@ impl Emitter<'_> {
     }
 
     fn member(&self, declared: &Function) -> Result<Planned, String> {
-        if let Some(visit) = self.context.classifier.platform_visits.get(&declared.path) { return self.platform_visit_member(declared, visit); }
+        if let Some(visit) = self.context.classifier.platform_visits.get(&declared.path).and_then(|visits| visits.first()) {
+            return self.platform_visit_member(declared, visit);
+        }
         if let Some(scope) = self.context.classifier.scopes.get(&declared.path) { return self.scoped_member(declared, scope); }
         let mut plan = self.plan_member(declared)?;
         if let Planned::Member(member) = &plan && member.name == "clone_shared"
@@ -2020,7 +2066,7 @@ impl Emitter<'_> {
 
     fn platform_visit_member(&self, function: &Function, visit: &crate::classify::PlatformVisit) -> Result<Planned, String> {
         self.reset();
-        let name = format!("visit_{}_{}", visit.factory.trim_start_matches("r#"), function.name.trim_start_matches("r#"));
+        let name = visit.member_name();
         *self.current.borrow_mut() = (name.clone(), function.path.clone());
         let payload = format!("token.{}", raw(&visit.field));
         let (callback, returns, value) = self.visitor_output(function, &visit.payload, &payload, false, "iter")?;
@@ -2028,7 +2074,7 @@ impl Emitter<'_> {
         let mut params = vec!["&self".to_owned()];
         let mut setup = Vec::new();
         let mut source = format!("    /// Opens `{}` for this scan and copies each yielded record's `{}` field.\n", visit.factory, visit.field);
-        let argument = if let [(param, _)] = function.params.as_slice() {
+        let argument = if let Some(param) = &visit.query {
             let name = parameter_name(param, 0);
             let name = if name == "visitor" { "query" } else { name.as_str() };
             params.push(format!("{name}: ffi::Slice<u8>"));
@@ -2039,8 +2085,11 @@ impl Emitter<'_> {
         setup.extend([
             format!("let owner = &self.inner.{owner}();"),
             format!("let platform = owner.{}().map_err(runtime::error)?;", raw(&visit.factory)),
-            format!("let iter = platform.{}({argument}).map_err(runtime::error)?;", raw(&function.name)),
+            format!("let iter = platform.{}({argument}).map_err(runtime::error)?;", raw(&visit.listing)),
         ]);
+        if let Some(adaptor) = &visit.adaptor {
+            setup.push(format!("let iter = iter.{}().map_err(runtime::error)?;", raw(adaptor)));
+        }
         params.push(format!("visitor: {callback}"));
         let requirements = self.requirements.take();
         source.push_str(&wrapper(Place::Service, &function.path, &name, &params, &returns, &[], &setup, &value, &requirements));

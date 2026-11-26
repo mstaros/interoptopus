@@ -46740,15 +46740,7 @@ public partial class ServiceVariousSlices : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public byte MutSelfRefSliceLimited(ref byte x, ref byte _y, SliceByte _slice, SliceByte _slice2)
     {
-        __AcquireCall(true);
-        try
-        {
-            return Interop.service_various_slices_mut_self_ref_slice_limited(__handle.DangerousGetHandle(), ref x, ref _y, _slice, _slice2);
-        }
-        finally
-        {
-            __ReleaseCall(true);
-        }
+        return Interop.service_various_slices_mut_self_ref_slice_limited(this, ref x, ref _y, _slice, _slice2);
     }
     
 

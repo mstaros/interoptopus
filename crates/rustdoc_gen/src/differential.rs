@@ -23,10 +23,19 @@ fn main() {
     assert!(repo.shelf().unwrap().unavailable().is_err());
     assert!(repo.shelf().is_err());
     assert!(repo.shelf().is_ok());
-    for bytes in [&[0xff, 0, 7][..], &[], b"!invalid"] {
+    for stop in [false, true] {
+        let shelf = repo.shelf().unwrap();
+        let mut rows = shelf.rows().unwrap().tail().unwrap();
+        let mut labels = Vec::new();
+        let done = rows.all(|row| { labels.push(row.map_or_else(|e| e.to_string(), |r| r.contents.names[0].clone())); !stop });
+        println!("tail={done}/{}", labels.join("|"));
+    }
+    assert!(repo.shelf().unwrap().fragile().unwrap().tail().is_err());
+    assert_eq!(repo.visit_shelf_unavailable_tail(), 77);
+    for (bytes, tail) in [&[0xff, 0, 7][..], &[], b"!invalid", &[0xdd]].into_iter().flat_map(|b| [(b, false), (b, true)]) {
         for stop in [false, true] {
             let shelf = repo.shelf().unwrap();
-            let outcome = match shelf.matching(bytes) {
+            let outcome = match shelf.matching(bytes).and_then(|rows| if tail { rows.tail() } else { Ok(rows) }) {
                 Err(_) => "error".into(),
                 Ok(mut rows) => {
                     let mut labels = Vec::new();
@@ -488,7 +497,25 @@ static class Program
         try { repo.VisitShelfUnavailable(Count); throw new InvalidOperationException("missing listing error"); } catch (EnumException<Error>) { }
         try { repo.VisitShelfRows(Count); throw new InvalidOperationException("missing factory error"); } catch (EnumException<Error>) { }
         if (pulls != 0 || repo.VisitShelfFragile(Count) || pulls != 1) throw new InvalidOperationException("failed traversal pulled an item");
-        foreach (var input in new byte[][] { [255, 0, 7], [], [33, 105, 110, 118, 97, 108, 105, 100] })
+        foreach (bool stop in new[] { false, true })
+        {
+            var labels = new List<string>();
+            bool done = repo.VisitShelfRowsTail(item => {
+                using (item) labels.Add(item.IsErr ? item.AsErr().String : item.AsOk().names[0].String);
+                return !stop;
+            });
+            Console.WriteLine($"tail={done.ToString().ToLowerInvariant()}/{string.Join("|", labels)}");
+        }
+        pulls = 0;
+        foreach (var visit in new Action[] {
+            () => repo.VisitShelfFragileTail(Count), () => repo.VisitShelfUnavailable(Count), () => repo.VisitShelfRowsTail(Count) })
+        {
+            try { visit(); throw new InvalidOperationException("missing pre-iteration failure"); } catch (EnumException<Error>) { }
+        }
+        if (pulls != 0) throw new InvalidOperationException("callback preceded iterator creation");
+        if (repo.VisitShelfUnavailableTail() != 77) throw new InvalidOperationException("shadowed an existing method");
+        foreach (var input in new byte[][] { [255, 0, 7], [], [33, 105, 110, 118, 97, 108, 105, 100], [221] })
+        foreach (bool tail in new[] { false, true })
         foreach (bool stop in new[] { false, true })
         {
             var bytes = (byte[])input.Clone();
@@ -497,7 +524,7 @@ static class Program
             var saved = new List<ResultListingUtf8String>();
             try
             {
-                bool done = owner.VisitShelfMatching(query, item => {
+                bool Add(ResultListingUtf8String item) {
                     saved.Add(item);
                     if (saved.Count == 1)
                     {
@@ -506,7 +533,8 @@ static class Program
                         catch (InvalidOperationException) { }
                     }
                     return !stop;
-                });
+                }
+                bool done = tail ? owner.VisitShelfMatchingTail(query, Add) : owner.VisitShelfMatching(query, Add);
                 query.Dispose();
                 owner.Dispose();
                 var labels = saved.Select(item => item.AsOk().names[0].String);

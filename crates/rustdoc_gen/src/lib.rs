@@ -2035,6 +2035,12 @@ impl<'a> TryFrom<&'a [u8]> for &'a QueryBytes {
     }
 }
 pub struct ShelfMatches<'r, 'q> { host: &'r Repo, bytes: std::slice::Iter<'q, u8> }
+impl ShelfMatches<'_, '_> {
+    pub fn tail(mut self) -> std::io::Result<Self> {
+        if self.bytes.next() == Some(&0xdd) { return Err(std::io::Error::other("cannot skip marker")); }
+        Ok(self)
+    }
+}
 impl<'r> Iterator for ShelfMatches<'r, '_> {
     type Item = Result<AttachedListing<'r>, std::io::Error>;
     fn next(&mut self) -> Option<Self::Item> {
@@ -2048,6 +2054,7 @@ impl Repo {
     pub fn shelf(&self) -> std::io::Result<Shelf<'_>> {
         if SHELF_CLOSED.replace(false) { Err(std::io::Error::other("shelf closed")) } else { Ok(Shelf(self)) }
     }
+    pub fn visit_shelf_unavailable_tail(&self) -> u32 { 77 }
 }
 impl<'r> Shelf<'r> {
     pub fn matching<'q>(&self, visitor: impl TryInto<&'q QueryBytes, Error = std::io::Error>) -> std::io::Result<ShelfMatches<'r, 'q>> {
@@ -2065,6 +2072,19 @@ impl<'r> Shelf<'r> {
     pub fn from_row(&self, _: usize) -> std::io::Result<ShelfRows<'_, 'r>> { self.rows() }
     pub fn exclusive(&mut self) -> std::io::Result<ShelfRows<'_, 'r>> { self.rows() }
     pub fn unprintable(&self) -> std::io::Result<UnprintableRows<'_, 'r>> { Ok(UnprintableRows(self.rows()?)) }
+}
+impl ShelfRows<'_, '_> {
+    pub fn tail(self) -> std::io::Result<Self> {
+        if self.first_only { return Err(std::io::Error::other("cannot skip fragile row")); }
+        Ok(Self { next: 1, ..self })
+    }
+    pub fn offset(self, _: usize) -> std::io::Result<Self> { Ok(self) }
+    pub fn typed<T: Default>(self) -> std::io::Result<Self> { Ok(self) }
+    pub fn unprintable_tail(self) -> Result<Self, Vec<u8>> { Ok(self) }
+    pub fn maybe_tail(self) -> std::io::Result<Option<Self>> { Ok(Some(self)) }
+}
+impl ShelfRows<'static, '_> {
+    pub fn permanent(self) -> std::io::Result<Self> { Ok(self) }
 }
 impl<'r> Iterator for ShelfRows<'_, 'r> {
     type Item = Result<AttachedListing<'r>, Box<dyn std::error::Error + Send + Sync>>;
@@ -2636,7 +2656,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (203, 166),
+            (206, 171),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -2651,6 +2671,12 @@ impl Local {
         }
         for member in ["unprintable", "exclusive", "from_row", "static_query", "owner_query", "other_query_error"] {
             assert!(!source.contains(&format!("pub fn visit_shelf_{member}(")), "unexpected listing {member}");
+        }
+        for listing in ["rows", "fragile", "matching"] {
+            assert!(source.contains(&format!("pub fn visit_shelf_{listing}_tail(")), "missing adapted {listing}");
+        }
+        for adaptor in ["offset", "typed", "unprintable_tail", "maybe_tail", "permanent"] {
+            assert!(!source.contains(&format!("pub fn visit_shelf_rows_{adaptor}(")), "unexpected adaptor {adaptor}");
         }
         for name in ["with_reading_log", "record_reading", "readings_total"] {
             assert!(source.contains(&format!("pub fn {name}(")), "missing scoped member {name}");
@@ -2807,14 +2833,26 @@ impl Local {
         crate::differential::verify(root);
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile".into(), "demo::ShelfMatches::tail".into()]);
+        manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
+        analyze(&analysis).expect("recheck adapted visitors");
+        generate(&request).expect("generate the remaining visits");
+        let filtered = fs::read_to_string(&generated.rust_module).unwrap();
+        for name in ["rows_tail", "matching"] { assert!(filtered.contains(&format!("pub fn visit_shelf_{name}("))); }
+        for name in ["fragile_tail", "matching_tail"] { assert!(!filtered.contains(&format!("pub fn visit_shelf_{name}("))); }
+        manifest.configuration.exclude_paths.retain(|p| p != "demo::Shelf::fragile" && p != "demo::ShelfMatches::tail");
         manifest.configuration.exclude_paths.push("demo::Repo::shelf".into());
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 199);
+        assert_eq!(generated.emitted, 200);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
         for name in ["rows", "fragile", "unavailable", "matching"] {
             let path = format!("demo::Shelf::{name}");
+            assert!(manifest.items.iter().any(|i| i.path == path && i.status == Status::Unresolved));
+        }
+        for owner in ["ShelfRows", "ShelfMatches"] {
+            let path = format!("demo::{owner}::tail");
             assert!(manifest.items.iter().any(|i| i.path == path && i.status == Status::Unresolved));
         }
         let previous_decisions = std::mem::take(&mut manifest.decisions);

@@ -1064,6 +1064,9 @@ impl Implementations {
 pub struct PlatformVisit {
     pub owner: String,
     pub factory: String,
+    pub listing: String,
+    pub query: Option<String>,
+    pub adaptor: Option<String>,
     pub field: String,
     pub payload: Type,
 }
@@ -1082,7 +1085,7 @@ pub struct Classifier<'a> {
     /// Root paths whose manifest decision explicitly requests collection.
     pub(crate) collected_paths: BTreeSet<String>,
     pub(crate) scopes: BTreeMap<String, crate::facade::scoped::Method>,
-    pub(crate) platform_visits: BTreeMap<String, PlatformVisit>,
+    pub(crate) platform_visits: BTreeMap<String, Vec<PlatformVisit>>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -1210,8 +1213,9 @@ impl<'a> Classifier<'a> {
         }
         let projected = self.scopes.get(&function.path).map(|scope| scope.projected(function));
         let mut lowered = self.transparent(projected.as_ref().unwrap_or(function));
-        if let Some(visit) = self.platform_visits.get(&function.path) {
+        if let Some(visit) = self.platform_visits.get(&function.path).and_then(|visits| visits.first()) {
             lowered.owner = Some(visit.owner.clone());
+            lowered.receiver = Receiver::Shared;
             lowered.output = Some(visit.payload.clone());
             // The visitor accepts only inputs already proven by platform inference.
             lowered.params.clear();
@@ -1360,8 +1364,17 @@ impl<'a> Classifier<'a> {
             && plain_args(value)?.iter().all(|a| matches!(a, GenericArg::Lifetime(lt) if lt != "'static"))).then_some(name)
     }
 
+    /// Moving the iterator through this method preserves its exact type and all its borrows.
+    pub(crate) fn fallible_iterator_adaptor(&self, f: &Function) -> bool {
+        if !f.dependency_builder_candidate() || f.deref_owner.is_some() || !f.params.is_empty()
+            || !f.generics.is_empty() || !f.consts.is_empty() || f.has_other_bounds { return false; }
+        let Some(Type::ResolvedPath(result)) = f.output.as_ref().map(|ty| self.resolve_type(ty)) else { return false };
+        matches!(plain_args(&result), Some([GenericArg::Type(Type::Generic(ok)), GenericArg::Type(error)])
+            if self.renderer.path(&result) == "core::result::Result" && ok == "Self" && self.displayable_call_error(error))
+    }
+
     /// A yielded public record consists of an owner borrow and exactly one owned data record.
-    pub(crate) fn platform_visit(&self, owner: &str, factory: &str, iterator: &str) -> Option<PlatformVisit> {
+    pub(crate) fn platform_visit(&self, owner: &str, factory: &str, listing: &Function, iterator: &str) -> Option<PlatformVisit> {
         let Type::ResolvedPath(result) = self.implementations.borrowed_iterator_items.get(iterator)? else { return None };
         let [GenericArg::Type(Type::ResolvedPath(item)), GenericArg::Type(error)] = plain_args(result)? else { return None };
         if self.renderer.path(result) != "core::result::Result" || !self.displayable_call_error(error) && !self.boxed_dyn_error(error) { return None; }
@@ -1378,7 +1391,10 @@ impl<'a> Classifier<'a> {
         let data = self.implementations.struct_def(&name)?;
         if data.borrows || data.generic || !matches!(plain_args(path), Some([])) || self.mapping(&name).is_some()
             || self.implementations.mirror(&name).is_none() { return None; }
-        Some(PlatformVisit { owner: owner.to_owned(), factory: factory.to_owned(), field: field.clone(), payload: payload.clone() })
+        Some(PlatformVisit {
+            owner: owner.to_owned(), factory: factory.to_owned(), listing: listing.name.clone(),
+            query: listing.params.first().map(|(name, _)| name.clone()), adaptor: None, field: field.clone(), payload: payload.clone(),
+        })
     }
 
     // Error inherits Display, and Box<T> forwards Display to T.

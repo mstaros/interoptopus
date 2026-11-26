@@ -11,7 +11,7 @@
 
 use crate::lang::FunctionId;
 use crate::lang::functions::FunctionKind;
-use crate::lang::functions::overload::OverloadKind;
+use crate::lang::functions::overload::{ArgTransform, OverloadKind};
 use crate::pass::Outcome::Unchanged;
 use crate::pass::{ModelResult, PassInfo, model};
 
@@ -82,24 +82,21 @@ fn rebuild_with_overloads(
 
             // Skip non-async overloads that would produce a duplicate service method
             // for the SAME base function (same parameter types after stripping self).
-            let dominated = match &overload_fn.kind {
-                FunctionKind::Overload(o) if !matches!(o.kind, OverloadKind::Async(_)) => {
-                    result.iter().any(|&existing_id| {
-                        let Some(existing) = fns_all.get(existing_id) else { return false };
-                        // Only compare against overloads of the same base function.
-                        let same_base = match &existing.kind {
-                            FunctionKind::Overload(eo) => eo.base == o.base,
-                            FunctionKind::Original => false,
-                        };
-                        if !same_base {
-                            return false;
-                        }
-                        service_args_equivalent(&existing.signature.arguments, &overload_fn.signature.arguments, types)
-                    })
+            if let FunctionKind::Overload(o) = &overload_fn.kind && !matches!(o.kind, OverloadKind::Async(_))
+                && let Some((slot, incumbent)) = result.iter_mut().find_map(|slot| {
+                    let existing = fns_all.get(*slot)?;
+                    let FunctionKind::Overload(other) = &existing.kind else { return None };
+                    (other.base == o.base && service_args_equivalent(&existing.signature.arguments, &overload_fn.signature.arguments, types))
+                        .then_some((slot, &other.kind))
+                })
+            {
+                // The public signatures coincide. Use the overload that already guards the
+                // managed receiver, even when the raw-pointer overload was discovered first.
+                if matches!(incumbent, OverloadKind::Simple)
+                    && matches!(&o.kind, OverloadKind::Body(t) if t.args.first() == Some(&ArgTransform::Service)) {
+                    *slot = *overload_id;
+                    changed = true;
                 }
-                _ => false,
-            };
-            if dominated {
                 continue;
             }
 
@@ -131,4 +128,35 @@ fn service_args_equivalent(
         let b_name = types.get(b.ty).map(|t| &t.name);
         a.name == b.name && a_name == b_name
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::TypeId;
+    use crate::lang::functions::overload::{FnTransforms, Overload, RvalTransform};
+    use crate::lang::functions::{Argument, Function, Signature};
+    use crate::lang::meta::{Emission, Visibility};
+
+    #[test]
+    fn equivalent_service_overloads_choose_the_managed_receiver_in_either_id_order() {
+        let base = FunctionId::new(1);
+        let arg = |name: &str, id| Argument { name: name.into(), ty: TypeId::new(id), nullable: false, consuming: false };
+        let function = |kind, receiver| Function {
+            emission: Emission::Builtin, name: "read".into(), docs: Vec::new(), visibility: Visibility::Public, kind,
+            signature: Signature { arguments: vec![arg("self", receiver), arg("record", 4)], rval: TypeId::new(5) },
+        };
+        let types = model::common::types::all::Pass::new(Default::default());
+        for (raw, managed) in [(FunctionId::new(2), FunctionId::new(3)), (FunctionId::new(3), FunctionId::new(2))] {
+            let mut fns = model::common::fns::all::Pass::new(Default::default());
+            fns.register(base, function(FunctionKind::Original, 6));
+            fns.register(raw, function(FunctionKind::Overload(Overload { base, kind: OverloadKind::Simple }), 6));
+            let transforms = FnTransforms { args: vec![ArgTransform::Service, ArgTransform::Ref], rval: RvalTransform::PassThrough };
+            fns.register(managed, function(FunctionKind::Overload(Overload { base, kind: OverloadKind::Body(transforms) }), 7));
+            let rebuild = |renderable: &[FunctionId]| rebuild_with_overloads(&[base], renderable, &fns, &types);
+            assert_eq!(rebuild(&[base]), Some(vec![base, managed]));
+            assert_eq!(rebuild(&[base, raw]), Some(vec![base, managed]));
+            assert_eq!(rebuild(&[base, managed]), None);
+        }
+    }
 }
