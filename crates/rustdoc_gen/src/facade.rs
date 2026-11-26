@@ -27,8 +27,9 @@
 //! input gets its module-qualified name on the service. Constructors taking keyed inputs still
 //! require a decision. A keyless type (a keyed entry without `key`) is
 //! rebuilt from the handle alone: its members become service methods named `{type}_{method}`
-//! without a key, and parameters and results of the type are not generated, since there is no
-//! key to cross.
+//! without a key. A shared, zero-argument factory can also lend its returned keyless value to a
+//! synchronous callback. Readers use that same native value until the callback returns.
+//! An absent optional value skips the callback, and a fallible factory propagates its error.
 //! `{type}` is the type's name in snake case, or, when another keyed type in the type map has that
 //! name too, its path below the root crate (`note_platform_get` for `demo::note::Platform::get`
 //! beside `demo::describe::Platform`).
@@ -503,9 +504,19 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
     dropped.sort();
     let mut paths: Vec<String> = kept.values().map(|member| member.path.clone()).collect();
     paths.sort();
+    let mut members: Vec<_> = kept.values().collect();
+    let additional = additional_members(&emitter, &members)?;
+    members.extend(&additional);
+    let scope_readers = scoped::view_readers(&emitter, &members)?;
+    members.extend(&scope_readers);
+    Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
+}
+
+/// Members that existing root APIs expose on their retained services and data mirrors.
+fn additional_members(emitter: &Emitter<'_>, kept: &[&Member]) -> Result<Vec<Member>, (String, String)> {
     let mut methods = Vec::new();
-    for (name, functions) in &context.classifier.retained_methods {
-        if !kept.values().any(|m| m.owned_type.as_ref().is_some_and(|(ty, _)| ty == name) || m.owned_inputs.contains_key(name)) { continue; }
+    for (name, functions) in &emitter.context.classifier.retained_methods {
+        if !kept.iter().any(|m| m.owned_type.as_ref().is_some_and(|(ty, _)| ty == name) || m.owned_inputs.contains_key(name)) { continue; }
         for f in functions {
             if let Planned::Member(member) = emitter.member(f).map_err(|why| (f.path.clone(), why))? {
                 methods.push(*member);
@@ -513,25 +524,30 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
         }
     }
     let mut field_tuple_names = BTreeSet::new();
-    for (source, fields) in &context.classifier.retained_fields {
+    for (source, fields) in &emitter.context.classifier.retained_fields {
         let name = emitter.owned_name(source).map_err(|why| (source.clone(), why))?;
-        if !kept.values().any(|m| m.owned_type.as_ref().is_some_and(|(ty, _)| ty == &name)) { continue; }
+        if !kept.iter().any(|m| m.owned_type.as_ref().is_some_and(|(ty, _)| ty == &name)) { continue; }
         for (field, ty) in fields {
             methods.push(emitter.field_member(source, field, ty, &mut field_tuple_names).map_err(|why| (format!("{source}::{field}"), why))?);
         }
     }
-    let mut members: Vec<&Member> = kept.values().chain(&methods).collect();
+    let mut members = kept.to_vec();
+    members.extend(&methods);
     let builders = emitter.dependency_builders(members.iter().copied());
     members.extend(&builders);
-    let readers = emitter.dependency_readers(&members, |m| context.classifier.dependency_record_reader(m));
+    let readers = emitter.dependency_readers(&members, |m| emitter.context.classifier.dependency_record_reader(m));
     members.extend(&readers);
     let queries = emitter.dependency_mirror_queries(&members);
     members.extend(&queries);
-    let byte_visitors = emitter.dependency_readers(&members, |m| context.classifier.byte_iterator_item(m).is_some());
+    let byte_visitors = emitter.dependency_readers(&members, |m| emitter.context.classifier.byte_iterator_item(m).is_some());
     members.extend(&byte_visitors);
-    let views = emitter.dependency_readers(&members, |m| context.classifier.dependency_view_reader(m));
-    members.extend(&views);
-    Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
+    let views = emitter.dependency_readers(&members, |m| emitter.context.classifier.dependency_view_reader(m));
+    methods.extend(builders);
+    methods.extend(readers);
+    methods.extend(queries);
+    methods.extend(byte_visitors);
+    methods.extend(views);
+    Ok(methods)
 }
 
 /// The functions among `functions`, all of which generate, whose member name another one takes,
@@ -592,7 +608,7 @@ pub fn verdict(function: &Function, context: &Context<'_>) -> Verdict {
 }
 
 /// The success and error cases a native service factory can return.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct FactoryResult {
     fallible: bool,
     optional: bool,
@@ -600,7 +616,7 @@ pub struct FactoryResult {
 }
 
 impl FactoryResult {
-    fn wrap(self, call: &str, store: &str) -> (&'static str, String) {
+    fn wrap(self, call: &str, store: &str, fields: &str) -> (&'static str, String) {
         let value = if self.fallible { format!("{call}.map_err(runtime::error)?") } else { call.to_owned() };
         let value = match (self.cloned, self.optional) {
             (true, true) => format!("({value}).cloned()"),
@@ -608,9 +624,9 @@ impl FactoryResult {
             (false, _) => value,
         };
         if self.optional {
-            ("ffi::Option<Self>", format!("ffi::Option::from(({value}).map(|value| Self {{ inner: {store}(value) }}))"))
+            ("ffi::Option<Self>", format!("ffi::Option::from(({value}).map(|value| Self {{ inner: {store}(value){fields} }}))"))
         } else {
-            ("Self", format!("Self {{ inner: {store}({value}) }}"))
+            ("Self", format!("Self {{ inner: {store}({value}){fields} }}"))
         }
     }
 }
@@ -1156,6 +1172,10 @@ impl Emitter<'_> {
         readers
     }
 
+    fn scope_identity_field(&self, place: Place) -> &'static str {
+        if place == Place::Service && !self.context.classifier.scopes.is_empty() { ", _scope_identity: std::default::Default::default()" } else { "" }
+    }
+
     fn mapping(&self, canonical: &str) -> Option<Mapping> {
         self.context.classifier.mapping(canonical)
     }
@@ -1301,7 +1321,7 @@ impl Emitter<'_> {
         } else {
             (Place::Service, format!("runtime::{}::from", self.service), if result.optional { 8 } else { 0 })
         };
-        let (returns, holder) = result.wrap(&call, &store);
+        let (returns, holder) = result.wrap(&call, &store, self.scope_identity_field(place));
         let target = destination.as_ref().map_or(self.service.as_str(), |(name, _)| name.as_str());
         let name = escaped(&factory_name(format!("{}_{}", snake(&source_name), function.name), target));
         let source = wrapper(place, &function.path, &name, &declarations, returns, &consuming, &setup, &holder, &self.requirements.borrow());
@@ -1336,7 +1356,7 @@ impl Emitter<'_> {
         let accessor = snake(last_segment(owner));
         let receiver = if exclusive { accessor.clone() } else { format!("{source_name}.inner.{accessor}()") };
         let call = format!("{receiver}.{}({})", raw(&function.name), arguments.join(", "));
-        let (returns, mut output) = result.wrap(&call, "Some");
+        let (returns, mut output) = result.wrap(&call, "Some", "");
         if exclusive { output = format!("{source_name}.inner.update(|{accessor}| Ok({output}))?"); }
         self.requirements.borrow_mut().cloned_result = result.cloned;
         let method_name = escaped(&factory_name(format!("{}_{}", snake(last_segment(owner)), function.name), &name));
@@ -1400,12 +1420,12 @@ impl Emitter<'_> {
         let call = format!("{}({})", method, arguments.join(", "));
         let (returns, value) = if let Some(result) = constructor {
             self.requirements.borrow_mut().cloned_result = result.cloned;
-            let (returns, value) = result.wrap(&format!("{rust_type}::{call}"), "Some");
+            let (returns, value) = result.wrap(&format!("{rust_type}::{call}"), "Some", "");
             (returns.to_owned(), value)
         } else if clone_mut_result {
             self.requirements.borrow_mut().cloned_result = true;
             let call = format!("{source_name}.inner.as_mut().expect(\"owned Rust object already consumed\").{call}");
-            let (returns, value) = FactoryResult { fallible: false, optional: false, cloned: true }.wrap(&call, "Some");
+            let (returns, value) = FactoryResult { fallible: false, optional: false, cloned: true }.wrap(&call, "Some", "");
             (returns.to_owned(), value)
         } else if builder {
             ("()".to_owned(), format!(
@@ -1773,7 +1793,7 @@ impl Emitter<'_> {
         };
         let (place, name, receiver, returns, value) = if let Some(result) = constructor {
             self.requirements.borrow_mut().cloned_result = result.cloned;
-            let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service));
+            let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service), self.scope_identity_field(Place::Service));
             let member_name = if uses_record_input && rank == 2 {
                 format!("{}_{}", snake(last_segment(owner.expect("a secondary constructor has an owner"))), member_name)
             } else { member_name };
@@ -1781,7 +1801,7 @@ impl Emitter<'_> {
             (Place::Service, escaped(&name), "", returns.to_owned(), holder)
         } else if let Some((destination, _, result)) = &owned_constructor {
             self.requirements.borrow_mut().cloned_result = result.cloned;
-            let (returns, holder) = result.wrap(&call, "Some");
+            let (returns, holder) = result.wrap(&call, "Some", "");
             let member = if rebuilt_factory { member_name } else { free_name(&function.path, mirror_member) };
             let name = factory_name(member, destination);
             (Place::Owned, escaped(&name), "", returns.to_owned(), holder)
@@ -3109,6 +3129,10 @@ impl Emitter<'_> {
             let _ = writeln!(out, "#[ffi(service)]");
             let _ = writeln!(out, "pub struct {} {{", self.service);
             let _ = writeln!(out, "    inner: runtime::{},", self.service);
+            if !self.context.classifier.scopes.is_empty() {
+                let _ = writeln!(out, "    // Scope tokens compare service addresses. Distinct live handles need distinct storage.");
+                let _ = writeln!(out, "    _scope_identity: [u8; (std::mem::size_of::<runtime::{}>() == 0) as usize],", self.service);
+            }
             let _ = writeln!(out, "}}");
             let _ = writeln!(out);
             let _ = writeln!(out, "#[ffi]");
@@ -3233,6 +3257,12 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
         let _ = writeln!(source, "{indent}/// `{parameter}` takes raw bytes on Unix and WASI, little-endian UTF-16 code units on Windows, and UTF-8 on other targets.");
     }
     match &requirements.scope {
+        Some(scoped::Part::Factory { view: Some(view), .. }) => {
+            let _ = writeln!(source, "{indent}/// Readers use the value returned by this call until the callback returns, on this service and thread.");
+            if view.optional {
+                let _ = writeln!(source, "{indent}/// Returns true when a view was present and the callback ran.");
+            }
+        }
         Some(scoped::Part::Factory { .. }) => {
             let _ = writeln!(source, "{indent}/// The callback can reuse its workspace on this service and thread until it returns.");
         }

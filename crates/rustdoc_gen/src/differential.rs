@@ -37,6 +37,15 @@ fn main() {
             println!("matching={outcome}");
         }
     }
+    let captured = repo.config();
+    let original = captured.serial();
+    let fresh = repo.config();
+    println!("view={}/{}/{}", captured.serial() == original, fresh.serial() != original, captured.depth());
+    for _ in 0..3 {
+        println!("checked-view={}", match repo.checked_config() {
+            Ok(Some(cfg)) => cfg.depth().to_string(), Ok(None) => "none".into(), Err(_) => "error".into(),
+        });
+    }
     let seed = demo::Level::default();
     for input in [None, Some(&seed)] {
         let mut state = repo.reading_log(input);
@@ -505,6 +514,31 @@ static class Program
             }
             catch (EnumException<Error>) { Console.WriteLine("matching=error"); }
             finally { foreach (var item in saved) item.Dispose(); }
+        }
+        ConfigScope oldConfig = default;
+        using (var other = Repo.Open(path))
+        {
+            repo.WithConfig(outer => {
+                oldConfig = outer;
+                uint original = repo.ConfigScopeSerial(outer);
+                try { other.ConfigScopeSerial(outer); throw new Exception("scope accepted on another repository"); } catch (EnumException<Error>) { }
+                bool distinct = false;
+                repo.WithConfig(inner => { distinct = repo.ConfigScopeSerial(inner) != original; });
+                bool stable = repo.ConfigScopeSerial(outer) == original;
+                Console.WriteLine($"view={stable.ToString().ToLowerInvariant()}/{distinct.ToString().ToLowerInvariant()}/{repo.ConfigScopeDepth(outer)}");
+            });
+        }
+        try { repo.ConfigScopeSerial(oldConfig); throw new Exception("expired config scope accepted"); } catch (EnumException<Error>) { }
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            int calls = 0;
+            string value = "none";
+            try {
+                bool entered = repo.WithCheckedConfig(scope => { calls++; value = repo.CheckedConfigScopeDepth(scope).ToString(); });
+                if (calls != (entered ? 1 : 0)) throw new Exception("optional callback count");
+            }
+            catch (EnumException<Error>) { if (calls != 0) throw; value = "error"; }
+            Console.WriteLine("checked-view=" + value);
         }
         using (var seed = Level.Default())
         {

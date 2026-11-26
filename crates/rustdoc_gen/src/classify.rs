@@ -1327,7 +1327,7 @@ impl<'a> Classifier<'a> {
     }
 
     /// The runtime formats the error while the native inputs are still alive.
-    fn displayable_call_error(&self, error: &Type) -> bool {
+    pub(crate) fn displayable_call_error(&self, error: &Type) -> bool {
         let Type::ResolvedPath(path) = error else { return false };
         let name = self.renderer.path(path);
         matches!(plain_args(path), Some([])) && (matches!(name.as_str(), "std::io::error::Error" | "core::io::error::Error")

@@ -489,6 +489,7 @@ fn classifier_for<'a>(
     facade::infer_services(&mut classifier, renderer, functions, decisions);
     facade::scoped::infer(&mut classifier, renderer, functions, decisions);
     facade::infer_platform_visits(&mut classifier, renderer, functions, decisions);
+    facade::scoped::infer_views(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -807,7 +808,10 @@ mod inner {
         }
 
         pub fn config(&self) -> crate::Config<'_> {
-            crate::Config { repo: self }
+            thread_local! { static NEXT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+            let serial = NEXT.get();
+            NEXT.set(serial + 1);
+            crate::Config { repo: self, serial }
         }
 
         pub fn count_names(&self, names: impl IntoIterator<Item = impl AsRef<str>>) -> usize {
@@ -963,11 +967,12 @@ pub enum Target {
 
 pub struct Config<'a> {
     repo: &'a Repo,
+    serial: u32,
 }
 
 impl Config<'_> {
     pub fn depth(&self) -> u32 {
-        let _ = self.repo;
+        let _ = (self.repo, self.serial);
         1
     }
 
@@ -2005,6 +2010,18 @@ impl Repo {
 }
 
 pub struct Shelf<'r>(&'r Repo);
+impl Config<'_> {
+    pub fn serial(&self) -> u32 { self.serial }
+}
+impl Repo {
+    pub fn checked_config(&self) -> std::io::Result<Option<Config<'_>>> {
+        thread_local! { static ATTEMPT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+        let n = ATTEMPT.get();
+        ATTEMPT.set(n + 1);
+        match n % 3 { 0 => Ok(Some(self.config())), 1 => Ok(None), _ => Err(std::io::Error::other("config failed")) }
+    }
+    pub fn static_config(&self) -> Config<'static> { static OWNER: Repo = Repo; OWNER.config() }
+}
 pub struct AttachedListing<'r> { pub host: &'r Repo, pub contents: Listing }
 pub struct ShelfRows<'s, 'r> { shelf: &'s Shelf<'r>, next: u8, first_only: bool }
 #[repr(transparent)]
@@ -2619,10 +2636,16 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (200, 166),
+            (203, 166),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        for name in ["with_config", "config_scope_serial", "with_checked_config", "checked_config_scope_serial"] {
+            assert!(source.contains(&format!("pub fn {name}(")), "missing scoped view member {name}");
+        }
+        for name in ["with_static_config", "config_scope_refresh", "config_scope_reopen"] {
+            assert!(!source.contains(&format!("pub fn {name}(")), "unexpected scoped view member {name}");
+        }
         for member in ["rows", "fragile", "unavailable", "matching"] {
             assert!(source.contains(&format!("pub fn visit_shelf_{member}(")), "missing listing {member}");
         }
@@ -2748,7 +2771,7 @@ impl Local {
         assert!(source.contains("fn from_label(value: &Label) -> demo::Label<'_>"), "the view borrows from its input mirror: {source}");
         assert!(source.contains("name.as_str().parse().map_err(runtime::error)?"), "a type mapped to string parses: {source}");
         assert!(source.contains("    pub fn reopen(repo: &Self) -> ffi::Result<Self, runtime::Error> {\n"), "a method returning the handle takes it as `&Self`: {source}");
-        assert!(source.contains("    pub fn config_reopen(repo: &Self) -> ffi::Result<Self, runtime::Error> {\n        finish(|| {\n            let repo = &repo.inner.repo();\n            let config = repo.config();\n            Ok(Self { inner: runtime::Repo::from(config.reopen().map_err(runtime::error)?) })\n"), "a keyless member returning the handle takes it as `&Self`: {source}");
+        assert!(source.contains("    pub fn config_reopen(repo: &Self) -> ffi::Result<Self, runtime::Error> {\n        finish(|| {\n            let repo = &repo.inner.repo();\n            let config = repo.config();\n            Ok(Self { inner: runtime::Repo::from(config.reopen().map_err(runtime::error)?), _scope_identity: std::default::Default::default() })\n"), "a keyless member returning the handle takes it as `&Self`: {source}");
         assert!(source.contains("Ok(ffi::Option::from(self.inner.repo().upstream().transpose().map_err(runtime::error)?.map(|value| ffi::String::from_string(value.to_string()))))"), "an option of a result crosses as a result of an option: {source}");
         assert!(source.contains("Ok(self.inner.repo().retarget(from_target(&target)?))"), "an enum parameter with data is built back from its mirror: {source}");
         assert!(source.contains("    pub fn config_refresh(&self) -> ffi::Result<u32, runtime::Error> {\n        finish(|| {\n            let repo = &self.inner.repo();\n            let mut config = repo.config();\n            Ok(config.refresh())\n"), "a rebuilt decision runs `&mut self` on the rebuilt value: {source}");
@@ -2788,7 +2811,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 196);
+        assert_eq!(generated.emitted, 199);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
         for name in ["rows", "fragile", "unavailable", "matching"] {
             let path = format!("demo::Shelf::{name}");
@@ -3151,7 +3174,31 @@ pub fn error<E: std::fmt::Display>(_: E) -> Error {
     Error::Fail
 }
 
+#[repr(align(32))]
 pub struct Repo(demo::Repo);
+
+#[cfg(test)]
+thread_local! { static DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+impl Drop for Repo {
+    fn drop(&mut self) { DROPS.set(DROPS.get() + 1); }
+}
+
+#[test]
+fn scoped_services_have_independent_storage_and_drop_their_payload_once() {
+    use crate::generated::Repo as Service;
+    assert_eq!(std::mem::size_of::<Repo>(), 0);
+    assert_eq!(std::mem::align_of::<Repo>(), 32);
+    let open = || match Service::open(ffi::Slice::from_slice(b".")) { ffi::Ok(r) => r, _ => panic!("open") };
+    let before = DROPS.get();
+    let first = open();
+    let second = open();
+    assert!(!std::ptr::eq(&first, &second));
+    drop(first);
+    assert_eq!(DROPS.get(), before + 1);
+    drop(second);
+    assert_eq!(DROPS.get(), before + 2);
+}
 
 impl From<demo::Repo> for Repo {
     fn from(repo: demo::Repo) -> Self {
