@@ -953,6 +953,42 @@ fn lowered(function: &Function, context: &Context<'_>, verdict: Verdict) -> Verd
     }
 }
 
+/// Compose a unique borrowing factory with zero-argument readers on its returned platform.
+pub fn infer_platform_visits(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+    let service = service_name(classifier);
+    if classifier.handles().filter(|h| last_segment(h) == service).count() != 1 { return; }
+    let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
+    let methods: Vec<_> = functions.iter().filter(|f| f.receiver == Receiver::Shared && f.dependency_method()
+        && f.deref_owner.is_none() && f.params.is_empty() && !classifier.excludes(&f.path)
+        && !decided.contains(f.path.as_str())).collect();
+    let mut factories: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for f in &methods {
+        let Some(owner) = f.owner.as_deref() else { continue };
+        if last_segment(owner) == service && classifier.mapping(owner) == Some(Mapping::Handle)
+            && classifier.implementations().is_concrete_value(owner) && let Some(platform) = classifier.fallible_borrowing_output(f) {
+            factories.entry(platform).or_default().push((owner, f.name.as_str()));
+        }
+    }
+    if factories.is_empty() { return; }
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let existing: Vec<_> = functions.iter().filter_map(|f| emitter.callable_member(f)).collect();
+    let reserved = emitter.exported_member_names(&existing.iter().map(AsRef::as_ref).collect::<Vec<_>>());
+    let mut visits = BTreeMap::new();
+    for f in methods {
+        let Some(owner) = f.owner.as_ref() else { continue };
+        let Some(&[(handle, factory)]) = factories.get(owner).map(Vec::as_slice) else { continue };
+        if let Some(iterator) = classifier.fallible_borrowing_output(f)
+            && let Some(visit) = classifier.platform_visit(handle, factory, &iterator)
+            && emitter.callable_member(f).is_none()
+            && let Ok(Planned::Member(member)) = emitter.platform_visit_member(f, &visit)
+            && !reserved.contains(&format!("{}_{}", native_service_prefix(&service), member.name)) {
+            visits.insert(f.path.clone(), visit);
+        }
+    }
+    classifier.platform_visits = visits;
+}
+
 /// The service is named after the shortest type mapped to the runtime handle.
 fn service_name(classifier: &Classifier<'_>) -> String {
     classifier
@@ -1453,6 +1489,7 @@ impl Emitter<'_> {
     }
 
     fn member(&self, declared: &Function) -> Result<Planned, String> {
+        if let Some(visit) = self.context.classifier.platform_visits.get(&declared.path) { return self.platform_visit_member(declared, visit); }
         if let Some(scope) = self.context.classifier.scopes.get(&declared.path) { return self.scoped_member(declared, scope); }
         let mut plan = self.plan_member(declared)?;
         if let Planned::Member(member) = &plan && member.name == "clone_shared"
@@ -1754,7 +1791,7 @@ impl Emitter<'_> {
             let name = if visiting { format!("visit_{base}") } else { escaped(&base) };
             *self.current.borrow_mut() = (base, item_path(&function.path).to_owned());
             let (returns, value) = if let Some((token, optional)) = visit {
-                let (callback, returns, value) = self.visitor_output(function, token, optional, &call)?;
+                let (callback, returns, value) = self.visitor_output(function, token, "token", optional, &call)?;
                 declarations.push(format!("visitor: {callback}"));
                 (returns, value)
             } else if let Some(item) = byte_item {
@@ -1943,8 +1980,8 @@ impl Emitter<'_> {
     }
 
     /// Copies one item before the next iteration. A false callback result stops pulling the source.
-    fn visitor_output(&self, function: &Function, token: &Type, optional: bool, call: &str) -> Result<(String, String, String), String> {
-        let (mirror, converted) = self.output(function, token, "token")?;
+    fn visitor_output(&self, function: &Function, token: &Type, payload: &str, optional: bool, call: &str) -> Result<(String, String, String), String> {
+        let (mirror, converted) = self.output(function, token, payload)?;
         let mut callback = format!("{mirror}Visitor");
         let mut suffix = 2;
         while callback == self.service || self.context.classifier.claims_type_name(&callback) {
@@ -1959,6 +1996,26 @@ impl Emitter<'_> {
             ("bool", format!("{}?", visit(call)))
         };
         Ok((callback, returns.to_owned(), value))
+    }
+
+    fn platform_visit_member(&self, function: &Function, visit: &crate::classify::PlatformVisit) -> Result<Planned, String> {
+        self.reset();
+        let name = format!("visit_{}_{}", visit.factory.trim_start_matches("r#"), function.name.trim_start_matches("r#"));
+        *self.current.borrow_mut() = (name.clone(), function.path.clone());
+        let payload = format!("token.{}", raw(&visit.field));
+        let (callback, returns, value) = self.visitor_output(function, &visit.payload, &payload, false, "iter")?;
+        let owner = snake(last_segment(&visit.owner));
+        let setup = [
+            format!("let owner = &self.inner.{owner}();"),
+            format!("let platform = owner.{}().map_err(runtime::error)?;", raw(&visit.factory)),
+            format!("let iter = platform.{}().map_err(runtime::error)?;", raw(&function.name)),
+        ];
+        let params = ["&self".to_owned(), format!("visitor: {callback}")];
+        let requirements = self.requirements.take();
+        let mut source = format!("    /// Opens `{}` for this scan and copies each yielded record's `{}` field.\n", visit.factory, visit.field);
+        source.push_str(&wrapper(Place::Service, &function.path, &name, &params, &returns, &[], &setup, &value, &requirements));
+        Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs: self.used_owned.take(), requires_handle: false,
+            name, rank: 27, path: function.path.clone(), source, mirrors: self.used.take(), requirements, tuples: self.tuples.take() })))
     }
 
     /// The FFI type of a result and the conversion of `value` into it.

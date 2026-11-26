@@ -488,6 +488,7 @@ fn classifier_for<'a>(
     classifier.validate().map_err(|why| EngineError::new(ErrorCode::InvalidRequest, why))?;
     facade::infer_services(&mut classifier, renderer, functions, decisions);
     facade::scoped::infer(&mut classifier, renderer, functions, decisions);
+    facade::infer_platform_visits(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -2003,6 +2004,44 @@ impl Repo {
     }
 }
 
+pub struct Shelf<'r>(&'r Repo);
+pub struct AttachedListing<'r> { pub host: &'r Repo, pub contents: Listing }
+pub struct ShelfRows<'s, 'r> { shelf: &'s Shelf<'r>, next: u8, first_only: bool }
+thread_local! { static SHELF_CLOSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+impl Repo {
+    pub fn shelf(&self) -> std::io::Result<Shelf<'_>> {
+        if SHELF_CLOSED.replace(false) { Err(std::io::Error::other("shelf closed")) } else { Ok(Shelf(self)) }
+    }
+}
+impl<'r> Shelf<'r> {
+    pub fn rows(&self) -> std::io::Result<ShelfRows<'_, 'r>> { Ok(ShelfRows { shelf: self, next: 0, first_only: false }) }
+    pub fn fragile(&self) -> std::io::Result<ShelfRows<'_, 'r>> { Ok(ShelfRows { first_only: true, ..self.rows()? }) }
+    pub fn unavailable(&self) -> std::io::Result<ShelfRows<'_, 'r>> {
+        SHELF_CLOSED.set(true);
+        Err(std::io::Error::other("unavailable listing"))
+    }
+    pub fn from_row(&self, _: usize) -> std::io::Result<ShelfRows<'_, 'r>> { self.rows() }
+    pub fn exclusive(&mut self) -> std::io::Result<ShelfRows<'_, 'r>> { self.rows() }
+    pub fn unprintable(&self) -> std::io::Result<UnprintableRows<'_, 'r>> { Ok(UnprintableRows(self.rows()?)) }
+}
+impl<'r> Iterator for ShelfRows<'_, 'r> {
+    type Item = Result<AttachedListing<'r>, Box<dyn std::error::Error + Send + Sync>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next += 1;
+        assert!(!self.first_only || self.next == 1, "pulled after stop");
+        let label = match self.next {
+            1 => "first", 2 => return Some(Err(std::io::Error::other("damaged entry").into())),
+            3 => "last", _ => return None,
+        };
+        Some(Ok(AttachedListing { host: self.shelf.0, contents: Listing { entries: Vec::new(), names: vec![label.into()] } }))
+    }
+}
+pub struct UnprintableRows<'s, 'r>(ShelfRows<'s, 'r>);
+impl<'r> Iterator for UnprintableRows<'_, 'r> {
+    type Item = Result<AttachedListing<'r>, ()>;
+    fn next(&mut self) -> Option<Self::Item> { self.0.next().map(|v| v.map_err(|_| ())) }
+}
+
 pub struct ReadingLog<'repo, 'seed, T> {
     repo: &'repo Repo,
     seed: Option<&'seed Level>,
@@ -2555,10 +2594,16 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (196, 159),
+            (199, 163),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        for member in ["rows", "fragile", "unavailable"] {
+            assert!(source.contains(&format!("pub fn visit_shelf_{member}(")), "missing listing {member}");
+        }
+        for member in ["unprintable", "exclusive", "from_row"] {
+            assert!(!source.contains(&format!("pub fn visit_shelf_{member}(")), "unexpected listing {member}");
+        }
         for name in ["with_reading_log", "record_reading", "readings_total"] {
             assert!(source.contains(&format!("pub fn {name}(")), "missing scoped member {name}");
         }
@@ -2714,6 +2759,16 @@ impl Local {
         crate::differential::verify(root);
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        manifest.configuration.exclude_paths.push("demo::Repo::shelf".into());
+        manifest.write(&manifest_path).expect("exclude the platform factory");
+        analyze(&analysis).expect("recheck its visitors");
+        let generated = generate(&request).expect("generate without the factory");
+        assert_eq!(generated.emitted, 196);
+        let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
+        for name in ["rows", "fragile", "unavailable"] {
+            let path = format!("demo::Shelf::{name}");
+            assert!(manifest.items.iter().any(|i| i.path == path && i.status == Status::Unresolved));
+        }
         let previous_decisions = std::mem::take(&mut manifest.decisions);
         manifest.decisions = manifest
             .items

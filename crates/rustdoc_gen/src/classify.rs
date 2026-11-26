@@ -630,7 +630,7 @@ impl Implementations {
         if trait_path == ITERATOR && !implementation.is_synthetic && implementation.blanket_impl.is_none()
             && matches!(plain_args(trait_), Some([]))
             && let Type::ResolvedPath(source) = &implementation.for_
-            && matches!(plain_args(source), Some([GenericArg::Lifetime(_)]))
+            && plain_args(source).is_some_and(|args| !args.is_empty() && args.iter().all(|arg| matches!(arg, GenericArg::Lifetime(_))))
             && surface::general_receiver(krate, implementation, source)
             && let Some(item) = associated_type("Item")
         {
@@ -1056,6 +1056,15 @@ impl Implementations {
     }
 }
 
+/// The native factory and the public record field delivered to the visitor.
+#[derive(Clone, Debug)]
+pub struct PlatformVisit {
+    pub owner: String,
+    pub factory: String,
+    pub field: String,
+    pub payload: Type,
+}
+
 /// Classifies surface functions against a type map and exclusion rules.
 #[derive(Clone)]
 pub struct Classifier<'a> {
@@ -1070,6 +1079,7 @@ pub struct Classifier<'a> {
     /// Root paths whose manifest decision explicitly requests collection.
     pub(crate) collected_paths: BTreeSet<String>,
     pub(crate) scopes: BTreeMap<String, crate::facade::scoped::Method>,
+    pub(crate) platform_visits: BTreeMap<String, PlatformVisit>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -1087,7 +1097,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), scopes: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), scopes: BTreeMap::new(), platform_visits: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -1197,6 +1207,10 @@ impl<'a> Classifier<'a> {
         }
         let projected = self.scopes.get(&function.path).map(|scope| scope.projected(function));
         let mut lowered = self.transparent(projected.as_ref().unwrap_or(function));
+        if let Some(visit) = self.platform_visits.get(&function.path) {
+            lowered.owner = Some(visit.owner.clone());
+            lowered.output = Some(visit.payload.clone());
+        }
         if allow_visitor && let Some(item) = self.byte_iterator_item(function).or_else(|| self.visitor_item(function).map(|(item, _)| item)) {
             lowered.output = Some(item.clone());
         }
@@ -1313,6 +1327,46 @@ impl<'a> Classifier<'a> {
         let name = self.renderer.path(path);
         matches!(plain_args(path), Some([])) && (matches!(name.as_str(), "std::io::error::Error" | "core::io::error::Error")
             || self.implementations.is_concrete_value(&name) && self.implementations.implements_exactly(&name, DISPLAY))
+    }
+
+    /// The platform, iterator and each error are consumed in one call.
+    pub(crate) fn fallible_borrowing_output(&self, function: &Function) -> Option<String> {
+        let Type::ResolvedPath(result) = self.resolve_type(function.output.as_ref()?) else { return None };
+        let [GenericArg::Type(Type::ResolvedPath(value)), GenericArg::Type(error)] = plain_args(&result)? else { return None };
+        let name = self.renderer.path(value);
+        (self.renderer.path(&result) == "core::result::Result" && self.displayable_call_error(error)
+            && self.mapping(&name).is_none() && self.implementations.has_lifetime(&name)
+            && plain_args(value)?.iter().all(|a| matches!(a, GenericArg::Lifetime(lt) if lt != "'static"))).then_some(name)
+    }
+
+    /// A yielded public record consists of an owner borrow and exactly one owned data record.
+    pub(crate) fn platform_visit(&self, owner: &str, factory: &str, iterator: &str) -> Option<PlatformVisit> {
+        let Type::ResolvedPath(result) = self.implementations.borrowed_iterator_items.get(iterator)? else { return None };
+        let [GenericArg::Type(Type::ResolvedPath(item)), GenericArg::Type(error)] = plain_args(result)? else { return None };
+        if self.renderer.path(result) != "core::result::Result" || !self.displayable_call_error(error) && !self.boxed_dyn_error(error) { return None; }
+        let item_name = self.renderer.path(item);
+        if !matches!(self.mapping(&item_name), None | Some(Mapping::Keyed(_)))
+            || !matches!(plain_args(item), Some([GenericArg::Lifetime(lt)]) if lt != "'static") { return None; }
+        let record = self.implementations.struct_def(&item_name)?;
+        let [a, b] = record.fields.as_slice() else { return None };
+        let owner_ref = |ty: &Type| matches!(ty, Type::BorrowedRef { is_mutable: false, type_, .. }
+            if matches!(&**type_, Type::ResolvedPath(path) if self.renderer.path(path) == owner && matches!(plain_args(path), Some([]))));
+        let (field, payload) = if owner_ref(&a.1) { b } else if owner_ref(&b.1) { a } else { return None };
+        let Type::ResolvedPath(path) = payload else { return None };
+        let name = self.renderer.path(path);
+        let data = self.implementations.struct_def(&name)?;
+        if data.borrows || data.generic || !matches!(plain_args(path), Some([])) || self.mapping(&name).is_some()
+            || self.implementations.mirror(&name).is_none() { return None; }
+        Some(PlatformVisit { owner: owner.to_owned(), factory: factory.to_owned(), field: field.clone(), payload: payload.clone() })
+    }
+
+    // Error inherits Display, and Box<T> forwards Display to T.
+    fn boxed_dyn_error(&self, ty: &Type) -> bool {
+        let Type::ResolvedPath(path) = ty else { return false };
+        let Some([GenericArg::Type(Type::DynTrait(object))]) = plain_args(path) else { return false };
+        self.renderer.path(path) == "alloc::boxed::Box" && object.traits.iter().any(|bound|
+            bound.generic_params.is_empty() && matches!(plain_args(&bound.trait_), Some([]))
+                && self.renderer.path(&bound.trait_) == "core::error::Error")
     }
 
     /// An opaque iterator of byte sequences that can be copied while the native iterator is live.
@@ -2944,6 +2998,11 @@ fn non_exhaustive(attrs: &[Attribute]) -> bool {
 fn portable(ty: &Type, renderer: &Renderer) -> Type {
     match ty {
         Type::ResolvedPath(path) => Type::ResolvedPath(portable_path(path, renderer)),
+        Type::DynTrait(object) => {
+            let mut object = object.clone();
+            for bound in &mut object.traits { bound.trait_ = portable_path(&bound.trait_, renderer); }
+            Type::DynTrait(object)
+        }
         Type::ImplTrait(bounds) => {
             let mut bounds = bounds.clone();
             for bound in &mut bounds {

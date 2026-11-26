@@ -13,6 +13,16 @@ fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
 }
 fn main() {
     let mut repo = demo::open(".").expect("native Repo");
+    for stop in [false, true] {
+        let shelf = repo.shelf().unwrap();
+        let mut rows = if stop { shelf.fragile() } else { shelf.rows() }.unwrap();
+        let mut strings = Vec::new();
+        let done = rows.all(|row| { strings.push(row.map_or_else(|e| e.to_string(), |r| r.contents.names[0].clone())); !stop });
+        println!("shelf={done}/{}", strings.join("|"));
+    }
+    assert!(repo.shelf().unwrap().unavailable().is_err());
+    assert!(repo.shelf().is_err());
+    assert!(repo.shelf().is_ok());
     let seed = demo::Level::default();
     for input in [None, Some(&seed)] {
         let mut state = repo.reading_log(input);
@@ -438,6 +448,23 @@ static class Program
     {
         using var path = Encoding.UTF8.GetBytes(".").Slice();
         using var repo = Repo.Open(path);
+        foreach (bool stop in new[] { false, true })
+        {
+            using var owner = Repo.Open(path);
+            var items = new List<ResultListingUtf8String>();
+            bool Add(ResultListingUtf8String item) { items.Add(item); return !stop; }
+            bool done = stop ? owner.VisitShelfFragile(Add) : owner.VisitShelfRows(Add);
+            owner.Dispose();
+            var lines = new List<string>();
+            foreach (var item in items)
+                using (item) lines.Add(item.IsErr ? item.AsErr().String : item.AsOk().names[0].String);
+            Console.WriteLine($"shelf={done.ToString().ToLowerInvariant()}/{string.Join("|", lines)}");
+        }
+        int pulls = 0;
+        bool Count(ResultListingUtf8String item) { using (item) { pulls++; return false; } }
+        try { repo.VisitShelfUnavailable(Count); throw new InvalidOperationException("missing listing error"); } catch (EnumException<Error>) { }
+        try { repo.VisitShelfRows(Count); throw new InvalidOperationException("missing factory error"); } catch (EnumException<Error>) { }
+        if (pulls != 0 || repo.VisitShelfFragile(Count) || pulls != 1) throw new InvalidOperationException("failed traversal pulled an item");
         using (var seed = Level.Default())
         {
             ReadingLogScope expired = default;
