@@ -23,6 +23,20 @@ fn main() {
     assert!(repo.shelf().unwrap().unavailable().is_err());
     assert!(repo.shelf().is_err());
     assert!(repo.shelf().is_ok());
+    for bytes in [&[0xff, 0, 7][..], &[], b"!invalid"] {
+        for stop in [false, true] {
+            let shelf = repo.shelf().unwrap();
+            let outcome = match shelf.matching(bytes) {
+                Err(_) => "error".into(),
+                Ok(mut rows) => {
+                    let mut labels = Vec::new();
+                    let done = rows.all(|row| { labels.push(row.unwrap().contents.names[0].clone()); !stop });
+                    format!("{done}/{}", labels.join("|"))
+                }
+            };
+            println!("matching={outcome}");
+        }
+    }
     let seed = demo::Level::default();
     for input in [None, Some(&seed)] {
         let mut state = repo.reading_log(input);
@@ -465,6 +479,33 @@ static class Program
         try { repo.VisitShelfUnavailable(Count); throw new InvalidOperationException("missing listing error"); } catch (EnumException<Error>) { }
         try { repo.VisitShelfRows(Count); throw new InvalidOperationException("missing factory error"); } catch (EnumException<Error>) { }
         if (pulls != 0 || repo.VisitShelfFragile(Count) || pulls != 1) throw new InvalidOperationException("failed traversal pulled an item");
+        foreach (var input in new byte[][] { [255, 0, 7], [], [33, 105, 110, 118, 97, 108, 105, 100] })
+        foreach (bool stop in new[] { false, true })
+        {
+            var bytes = (byte[])input.Clone();
+            using var query = bytes.Slice();
+            using var owner = Repo.Open(path);
+            var saved = new List<ResultListingUtf8String>();
+            try
+            {
+                bool done = owner.VisitShelfMatching(query, item => {
+                    saved.Add(item);
+                    if (saved.Count == 1)
+                    {
+                        Array.Fill(bytes, (byte)42);
+                        try { query.Dispose(); throw new Exception("disposed a borrowed query"); }
+                        catch (InvalidOperationException) { }
+                    }
+                    return !stop;
+                });
+                query.Dispose();
+                owner.Dispose();
+                var labels = saved.Select(item => item.AsOk().names[0].String);
+                Console.WriteLine($"matching={done.ToString().ToLowerInvariant()}/{string.Join("|", labels)}");
+            }
+            catch (EnumException<Error>) { Console.WriteLine("matching=error"); }
+            finally { foreach (var item in saved) item.Dispose(); }
+        }
         using (var seed = Level.Default())
         {
             ReadingLogScope expired = default;

@@ -455,6 +455,8 @@ pub struct Implementations {
     borrowed_parsers: BTreeMap<String, BTreeMap<String, BorrowedParser>>,
     /// The associated error in a direct `TryFrom<&'a str> for &'a T` for every lifetime.
     pub(crate) borrowed_text_errors: BTreeMap<String, BTreeSet<String>>,
+    /// The associated error in a direct `TryFrom<&'a [u8]> for &'a T` for every lifetime.
+    borrowed_byte_errors: BTreeMap<String, BTreeSet<String>>,
     /// `Deref` targets by implementing type.
     deref_targets: BTreeMap<String, String>,
     /// Concrete services implementing unconditional Deref, indexed by the exact target type.
@@ -564,8 +566,9 @@ impl Implementations {
                     if let Some(source) = borrowed_byte_view(krate, &renderer, implementation) {
                         self.borrowed_byte_views.insert(source);
                     }
-                    if let Some((target, error)) = borrowed_text_error(krate, &renderer, implementation) {
-                        self.borrowed_text_errors.entry(target).or_default().insert(error);
+                    if let Some((carrier, target, error)) = borrowed_view_error(krate, &renderer, implementation) {
+                        let errors = if carrier == Carrier::Bytes { &mut self.borrowed_byte_errors } else { &mut self.borrowed_text_errors };
+                        errors.entry(target).or_default().insert(error);
                     }
                     if let Some((target, source, parser)) = borrowed_parser(krate, &renderer, implementation, &type_paths) {
                         self.borrowed_parsers.entry(target).or_default().insert(source, parser);
@@ -1210,6 +1213,8 @@ impl<'a> Classifier<'a> {
         if let Some(visit) = self.platform_visits.get(&function.path) {
             lowered.owner = Some(visit.owner.clone());
             lowered.output = Some(visit.payload.clone());
+            // The visitor accepts only inputs already proven by platform inference.
+            lowered.params.clear();
         }
         if allow_visitor && let Some(item) = self.byte_iterator_item(function).or_else(|| self.visitor_item(function).map(|(item, _)| item)) {
             lowered.output = Some(item.clone());
@@ -1327,6 +1332,22 @@ impl<'a> Classifier<'a> {
         let name = self.renderer.path(path);
         matches!(plain_args(path), Some([])) && (matches!(name.as_str(), "std::io::error::Error" | "core::io::error::Error")
             || self.implementations.is_concrete_value(&name) && self.implementations.implements_exactly(&name, DISPLAY))
+    }
+
+    /// A byte slice can satisfy the exact `TryInto` bound for the duration of this scan.
+    pub(crate) fn platform_byte_query(&self, function: &Function) -> bool {
+        let [(_, Type::ImplTrait(bounds))] = function.params.as_slice() else { return false };
+        let [GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None }] = bounds.as_slice() else { return false };
+        let Some(GenericArgs::AngleBracketed { args, constraints }) = trait_.args.as_deref() else { return false };
+        let [GenericArg::Type(Type::BorrowedRef { lifetime: Some(lt), is_mutable: false, type_ })] = args.as_slice() else { return false };
+        let Type::ResolvedPath(target) = type_.as_ref() else { return false };
+        let [equality] = constraints.as_slice() else { return false };
+        let AssocItemConstraintKind::Equality(Term::Type(Type::ResolvedPath(error))) = &equality.binding else { return false };
+        let target_name = self.renderer.path(target);
+        generic_params.is_empty() && self.renderer.path(trait_) == TRY_INTO && function.local_lifetimes.contains(lt)
+            && matches!(plain_args(target), Some([])) && self.mapping(&target_name).is_none()
+            && equality.name == "Error" && equality.args.is_none() && matches!(plain_args(error), Some([]))
+            && self.implementations.borrowed_byte_errors.get(&target_name).is_some_and(|errors| errors.len() == 1 && errors.contains(&self.renderer.path(error)))
     }
 
     /// The platform, iterator and each error are consumed in one call.
@@ -2874,12 +2895,17 @@ fn parser_error(krate: &Crate, renderer: &Renderer, imp: &Impl) -> Option<String
     })
 }
 
-fn borrowed_text_error(krate: &Crate, renderer: &Renderer, imp: &Impl) -> Option<(String, String)> {
+fn borrowed_view_error(krate: &Crate, renderer: &Renderer, imp: &Impl) -> Option<(Carrier, String, String)> {
     let Type::BorrowedRef { lifetime: Some(target_lifetime), is_mutable: false, type_ } = &imp.for_ else { return None };
     let Type::ResolvedPath(target) = type_.as_ref() else { return None };
-    let (Type::Primitive(source), Some(lifetime)) = borrowed_conversion(krate, renderer, imp, "core::convert::TryFrom")? else { return None };
-    if source != "str" || target_lifetime != lifetime || imp.generics.params.len() != 1 || !plain_args(target)?.is_empty() { return None; }
-    Some((renderer.path(target), parser_error(krate, renderer, imp)?))
+    let (source, Some(lifetime)) = borrowed_conversion(krate, renderer, imp, "core::convert::TryFrom")? else { return None };
+    if target_lifetime != lifetime || imp.generics.params.len() != 1 || !plain_args(target)?.is_empty() { return None; }
+    let carrier = match source {
+        Type::Primitive(name) if name == "str" => Carrier::String,
+        Type::Slice(element) if is_byte(element) => Carrier::Bytes,
+        _ => return None,
+    };
+    Some((carrier, renderer.path(target), parser_error(krate, renderer, imp)?))
 }
 
 fn borrowed_parser(krate: &Crate, renderer: &Renderer, imp: &Impl, paths: &HashMap<Id, String>) -> Option<(String, String, BorrowedParser)> {

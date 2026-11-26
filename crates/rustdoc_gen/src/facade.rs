@@ -953,18 +953,18 @@ fn lowered(function: &Function, context: &Context<'_>, verdict: Verdict) -> Verd
     }
 }
 
-/// Compose a unique borrowing factory with zero-argument readers on its returned platform.
+/// Compose a unique borrowing factory with readers on its returned platform.
 pub fn infer_platform_visits(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
     let service = service_name(classifier);
     if classifier.handles().filter(|h| last_segment(h) == service).count() != 1 { return; }
     let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
     let methods: Vec<_> = functions.iter().filter(|f| f.receiver == Receiver::Shared && f.dependency_method()
-        && f.deref_owner.is_none() && f.params.is_empty() && !classifier.excludes(&f.path)
+        && f.deref_owner.is_none() && (f.params.is_empty() || classifier.platform_byte_query(f)) && !classifier.excludes(&f.path)
         && !decided.contains(f.path.as_str())).collect();
     let mut factories: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for f in &methods {
         let Some(owner) = f.owner.as_deref() else { continue };
-        if last_segment(owner) == service && classifier.mapping(owner) == Some(Mapping::Handle)
+        if f.params.is_empty() && last_segment(owner) == service && classifier.mapping(owner) == Some(Mapping::Handle)
             && classifier.implementations().is_concrete_value(owner) && let Some(platform) = classifier.fallible_borrowing_output(f) {
             factories.entry(platform).or_default().push((owner, f.name.as_str()));
         }
@@ -2005,14 +2005,24 @@ impl Emitter<'_> {
         let payload = format!("token.{}", raw(&visit.field));
         let (callback, returns, value) = self.visitor_output(function, &visit.payload, &payload, false, "iter")?;
         let owner = snake(last_segment(&visit.owner));
-        let setup = [
+        let mut params = vec!["&self".to_owned()];
+        let mut setup = Vec::new();
+        let mut source = format!("    /// Opens `{}` for this scan and copies each yielded record's `{}` field.\n", visit.factory, visit.field);
+        let argument = if let [(param, _)] = function.params.as_slice() {
+            let name = parameter_name(param, 0);
+            let name = if name == "visitor" { "query" } else { name.as_str() };
+            params.push(format!("{name}: ffi::Slice<u8>"));
+            setup.push(format!("let query_bytes = {name}.as_slice().to_vec();"));
+            source.push_str("    /// Copies the query bytes before the first callback so the iterator can borrow them throughout the scan.\n");
+            "query_bytes.as_slice()"
+        } else { "" };
+        setup.extend([
             format!("let owner = &self.inner.{owner}();"),
             format!("let platform = owner.{}().map_err(runtime::error)?;", raw(&visit.factory)),
-            format!("let iter = platform.{}().map_err(runtime::error)?;", raw(&function.name)),
-        ];
-        let params = ["&self".to_owned(), format!("visitor: {callback}")];
+            format!("let iter = platform.{}({argument}).map_err(runtime::error)?;", raw(&function.name)),
+        ]);
+        params.push(format!("visitor: {callback}"));
         let requirements = self.requirements.take();
-        let mut source = format!("    /// Opens `{}` for this scan and copies each yielded record's `{}` field.\n", visit.factory, visit.field);
         source.push_str(&wrapper(Place::Service, &function.path, &name, &params, &returns, &[], &setup, &value, &requirements));
         Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs: self.used_owned.take(), requires_handle: false,
             name, rank: 27, path: function.path.clone(), source, mirrors: self.used.take(), requirements, tuples: self.tuples.take() })))

@@ -2007,6 +2007,25 @@ impl Repo {
 pub struct Shelf<'r>(&'r Repo);
 pub struct AttachedListing<'r> { pub host: &'r Repo, pub contents: Listing }
 pub struct ShelfRows<'s, 'r> { shelf: &'s Shelf<'r>, next: u8, first_only: bool }
+#[repr(transparent)]
+pub struct QueryBytes([u8]);
+impl<'a> TryFrom<&'a [u8]> for &'a QueryBytes {
+    type Error = std::io::Error;
+    fn try_from(bytes: &'a [u8]) -> Result<Self, Self::Error> {
+        if bytes.first() == Some(&b'!') { return Err(std::io::Error::other("invalid query")); }
+        // SAFETY: QueryBytes is transparent over [u8] and has no additional validity requirements.
+        Ok(unsafe { &*(bytes as *const [u8] as *const QueryBytes) })
+    }
+}
+pub struct ShelfMatches<'r, 'q> { host: &'r Repo, bytes: std::slice::Iter<'q, u8> }
+impl<'r> Iterator for ShelfMatches<'r, '_> {
+    type Item = Result<AttachedListing<'r>, std::io::Error>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let byte = self.bytes.next()?;
+        let contents = Listing { entries: Vec::new(), names: vec![format!("{byte:02X}")] };
+        Some(Ok(AttachedListing { host: self.host, contents }))
+    }
+}
 thread_local! { static SHELF_CLOSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 impl Repo {
     pub fn shelf(&self) -> std::io::Result<Shelf<'_>> {
@@ -2014,6 +2033,12 @@ impl Repo {
     }
 }
 impl<'r> Shelf<'r> {
+    pub fn matching<'q>(&self, visitor: impl TryInto<&'q QueryBytes, Error = std::io::Error>) -> std::io::Result<ShelfMatches<'r, 'q>> {
+        Ok(ShelfMatches { host: self.0, bytes: visitor.try_into()?.0.iter() })
+    }
+    pub fn static_query(&self, _: impl TryInto<&'static QueryBytes, Error = std::io::Error>) -> std::io::Result<ShelfRows<'_, 'r>> { self.rows() }
+    pub fn owner_query(&self, _: impl TryInto<&'r QueryBytes, Error = std::io::Error>) -> std::io::Result<ShelfRows<'_, 'r>> { self.rows() }
+    pub fn other_query_error<'q>(&self, _: impl TryInto<&'q QueryBytes, Error = std::convert::Infallible>) -> std::io::Result<ShelfRows<'_, 'r>> { self.rows() }
     pub fn rows(&self) -> std::io::Result<ShelfRows<'_, 'r>> { Ok(ShelfRows { shelf: self, next: 0, first_only: false }) }
     pub fn fragile(&self) -> std::io::Result<ShelfRows<'_, 'r>> { Ok(ShelfRows { first_only: true, ..self.rows()? }) }
     pub fn unavailable(&self) -> std::io::Result<ShelfRows<'_, 'r>> {
@@ -2594,14 +2619,14 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (199, 163),
+            (200, 166),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
-        for member in ["rows", "fragile", "unavailable"] {
+        for member in ["rows", "fragile", "unavailable", "matching"] {
             assert!(source.contains(&format!("pub fn visit_shelf_{member}(")), "missing listing {member}");
         }
-        for member in ["unprintable", "exclusive", "from_row"] {
+        for member in ["unprintable", "exclusive", "from_row", "static_query", "owner_query", "other_query_error"] {
             assert!(!source.contains(&format!("pub fn visit_shelf_{member}(")), "unexpected listing {member}");
         }
         for name in ["with_reading_log", "record_reading", "readings_total"] {
@@ -2765,7 +2790,7 @@ impl Local {
         let generated = generate(&request).expect("generate without the factory");
         assert_eq!(generated.emitted, 196);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
-        for name in ["rows", "fragile", "unavailable"] {
+        for name in ["rows", "fragile", "unavailable", "matching"] {
             let path = format!("demo::Shelf::{name}");
             assert!(manifest.items.iter().any(|i| i.path == path && i.status == Status::Unresolved));
         }
