@@ -1069,6 +1069,7 @@ pub struct Classifier<'a> {
     pub(crate) retained_fields: BTreeMap<String, Vec<(String, Type)>>,
     /// Root paths whose manifest decision explicitly requests collection.
     pub(crate) collected_paths: BTreeSet<String>,
+    pub(crate) scopes: BTreeMap<String, crate::facade::scoped::Method>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -1086,7 +1087,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), scopes: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -1194,7 +1195,8 @@ impl<'a> Classifier<'a> {
         if let Some(prefix) = self.exclude_paths.iter().find(|prefix| is_under(&function.path, prefix) || declared.as_ref().is_some_and(|p| is_under(p, prefix))) {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::ExcludedPath, prefix.clone())] };
         }
-        let mut lowered = self.transparent(function);
+        let projected = self.scopes.get(&function.path).map(|scope| scope.projected(function));
+        let mut lowered = self.transparent(projected.as_ref().unwrap_or(function));
         if allow_visitor && let Some(item) = self.byte_iterator_item(function).or_else(|| self.visitor_item(function).map(|(item, _)| item)) {
             lowered.output = Some(item.clone());
         }
@@ -3153,6 +3155,7 @@ mod tests {
             owner: Some(REPO.to_owned()),
             owner_public: Some("demo::Repo".to_owned()),
             scoped_receiver: true,
+            local_lifetimes: Vec::new(),
             receiver,
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),
             output,

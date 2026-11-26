@@ -13,6 +13,15 @@ fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
 }
 fn main() {
     let mut repo = demo::open(".").expect("native Repo");
+    let seed = demo::Level::default();
+    for input in [None, Some(&seed)] {
+        let mut state = repo.reading_log(input);
+        let first = repo.record_reading(&mut state, 11).unwrap();
+        assert!(repo.record_reading(&mut state, -4).is_err());
+        let second = repo.record_reading(&mut state, 8).unwrap();
+        let mut nested = repo.reading_log(None);
+        println!("ledger={first}/{second}/{}/{}", repo.record_reading(&mut nested, 2).unwrap(), repo.readings_total(&mut state));
+    }
     let settings = repo.settings().unwrap();
     println!("settings={}", settings.active());
     println!("settings_enabled={}", settings.enable(true).active());
@@ -429,6 +438,38 @@ static class Program
     {
         using var path = Encoding.UTF8.GetBytes(".").Slice();
         using var repo = Repo.Open(path);
+        using (var seed = Level.Default())
+        {
+            ReadingLogScope expired = default;
+            foreach (bool useSeed in new[] { false, true })
+            {
+                repo.WithReadingLog(useSeed ? seed : null, scope =>
+                {
+                    expired = scope;
+                    if (useSeed)
+                    {
+                        try { seed.Increment(1); throw new Exception("cache accepted a mutable call while borrowed"); }
+                        catch (InvalidOperationException) { }
+                    }
+                    var first = repo.RecordReading(scope, 11);
+                    try { repo.RecordReading(scope, -4); throw new InvalidOperationException("missing native error"); }
+                    catch (EnumException<Error>) { }
+                    var second = repo.RecordReading(scope, 8);
+                    var inner = 0;
+                    repo.WithReadingLog(null, nested => { inner = repo.RecordReading(nested, 2); });
+                    var offThread = System.Threading.Tasks.Task.Run(() =>
+                    {
+                        try { repo.ReadingsTotal(scope); return false; } catch (EnumException<Error>) { return true; }
+                    }).GetAwaiter().GetResult();
+                    if (!offThread) throw new InvalidOperationException("scope escaped its thread");
+                    Console.WriteLine($"ledger={first}/{second}/{inner}/{repo.ReadingsTotal(scope)}");
+                });
+                try { repo.ReadingsTotal(expired); throw new InvalidOperationException("expired scope"); } catch (EnumException<Error>) { }
+            }
+            try { repo.WithReadingLog(null, scope => { expired = scope; throw new FormatException("ledger callback"); }); throw new InvalidOperationException("lost callback exception"); }
+            catch (FormatException e) when (e.Message == "ledger callback") { }
+            try { repo.ReadingsTotal(expired); throw new InvalidOperationException("unwound scope"); } catch (EnumException<Error>) { }
+        }
         using (var settings = ProducedSettings.RepoSettings(repo))
         {
             Console.WriteLine("settings=" + (settings.Active() ? "true" : "false"));

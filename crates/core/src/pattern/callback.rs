@@ -103,7 +103,7 @@
 #[macro_export]
 macro_rules! callback {
     ($name:ident($($param:ident: $ty:ty),*)) => {
-        callback!($name($($param: $ty),*) -> ());
+        $crate::callback!($name($($param: $ty),*) -> ());
     };
 
     ($name:ident($($param:ident: $ty:ty),*) -> $rval:ty $(, namespace = $ns:expr)?) => {

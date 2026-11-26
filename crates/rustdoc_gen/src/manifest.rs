@@ -435,6 +435,7 @@ mod tests {
             deref_owner: None,
             receiver,
             scoped_receiver: true,
+            local_lifetimes: Vec::new(),
             params: Vec::new(),
             output: Some(Type::Primitive("bool".to_owned())),
             generics: BTreeMap::new(),

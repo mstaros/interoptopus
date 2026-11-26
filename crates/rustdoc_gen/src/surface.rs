@@ -43,6 +43,8 @@ pub struct Function {
     pub receiver: Receiver,
     /// The impl applies to the general owner type. A borrowed receiver also accepts a call-scoped borrow.
     pub scoped_receiver: bool,
+    /// Unconstrained lifetimes introduced by this method.
+    pub local_lifetimes: Vec<String>,
     /// Parameters after the receiver.
     pub params: Vec<(String, Type)>,
     /// The return type, if any.
@@ -305,6 +307,8 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer, facts: Option<&Imple
         deref_owner: None,
         receiver,
         scoped_receiver,
+        local_lifetimes: function.generics.params.iter().filter(|p| matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty()))
+            .map(|p| p.name.clone()).collect(),
         params: params.to_vec(),
         output: function.sig.output.clone(),
         generics,

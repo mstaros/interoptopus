@@ -487,6 +487,7 @@ fn classifier_for<'a>(
     classifier.collected_paths = decisions.iter().filter(|d| d.kind == DecisionKind::Collect).map(|d| d.path.clone()).collect();
     classifier.validate().map_err(|why| EngineError::new(ErrorCode::InvalidRequest, why))?;
     facade::infer_services(&mut classifier, renderer, functions, decisions);
+    facade::scoped::infer(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -2001,6 +2002,33 @@ impl Repo {
         std::sync::Arc::strong_count(token)
     }
 }
+
+pub struct ReadingLog<'repo, 'seed, T> {
+    repo: &'repo Repo,
+    seed: Option<&'seed Level>,
+    entries: Vec<T>,
+}
+pub struct EitherBuffer<'a, T>(&'a Repo, Vec<T>);
+impl Repo {
+    pub fn reading_log<'seed, T>(&self, seed: Option<&'seed Level>) -> ReadingLog<'_, 'seed, T> {
+        ReadingLog { repo: self, seed, entries: Vec::new() }
+    }
+    pub fn record_reading(&self, ledger: &mut ReadingLog<'_, '_, i32>, delta: i32) -> std::io::Result<i32> {
+        assert!(std::ptr::eq(self, ledger.repo));
+        ledger.entries.push(delta);
+        if delta < 0 { return Err(std::io::Error::other("negative")); }
+        Ok(self.readings_total(ledger))
+    }
+    pub fn readings_total(&self, ledger: &mut ReadingLog<'_, '_, i32>) -> i32 {
+        i32::from(ledger.seed.map_or(0, Level::current)) + ledger.entries.iter().sum::<i32>()
+    }
+    pub fn static_reading_input(&self, _: &mut ReadingLog<'_, '_, i32>, _: &'static str) {}
+    pub fn unspecified_recording<T>(&self, _: &mut ReadingLog<'_, '_, i32>) {}
+    pub fn permanent_readings(&self, _: &mut ReadingLog<'static, 'static, i32>) {}
+    pub fn either_ledger<T>(&self) -> EitherBuffer<'_, T> { EitherBuffer(self, Vec::new()) }
+    pub fn either_short(&self, l: &mut EitherBuffer<'_, i16>) -> usize { assert!(std::ptr::eq(self,l.0)); l.1.len() }
+    pub fn either_long(&self, l: &mut EitherBuffer<'_, i64>) -> usize { l.1.len() }
+}
 "#;
     #[test]
     #[ignore = "runs cargo doc with the pinned nightly toolchain and builds the generated facade"]
@@ -2527,10 +2555,16 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (193, 153),
+            (196, 159),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        for name in ["with_reading_log", "record_reading", "readings_total"] {
+            assert!(source.contains(&format!("pub fn {name}(")), "missing scoped member {name}");
+        }
+        for name in ["permanent_readings", "static_reading_input", "unspecified_recording", "with_either_ledger", "either_short", "either_long"] {
+            assert!(!source.contains(&format!("pub fn {name}(")), "invalid scoped member {name}");
+        }
         assert!(source.contains("pub fn visit_demo_packet_labels(") && source.contains("pub fn visit_packets("));
         assert!(source.contains("pub fn demo_collected_labels() -> ffi::Result<ffi::Vec<ffi::Vec<u8>>") && !source.contains("visit_demo_collected_labels"));
         assert!(source.contains("pub fn visit_labels(") && !source.contains("visit_mutable_packets"));

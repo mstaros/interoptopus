@@ -112,6 +112,8 @@ pub mod async_iterator;
 pub mod option;
 pub mod primitive;
 pub mod result;
+#[doc(hidden)]
+pub mod scoped;
 pub mod slice;
 pub mod string;
 pub mod surrogate;

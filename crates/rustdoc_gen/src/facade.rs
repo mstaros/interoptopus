@@ -131,6 +131,8 @@
 //! - for each custom mapping, its `into_rust(&ffi value) -> Result<T, Error>` and
 //!   `into_ffi(&T) -> ffi value` functions.
 
+pub mod scoped;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -350,6 +352,7 @@ struct ConversionRequirements {
     visitor: Option<(String, String)>,
     /// The callback receiving one owned byte vector per call.
     byte_visitor: Option<String>,
+    scope: Option<scoped::Part>,
     /// Name of the timestamp carrier when used by this member or its mirrors.
     system_time: Option<String>,
 }
@@ -1450,6 +1453,7 @@ impl Emitter<'_> {
     }
 
     fn member(&self, declared: &Function) -> Result<Planned, String> {
+        if let Some(scope) = self.context.classifier.scopes.get(&declared.path) { return self.scoped_member(declared, scope); }
         let mut plan = self.plan_member(declared)?;
         if let Planned::Member(member) = &plan && member.name == "clone_shared"
             && member.owned_type.as_ref().is_some_and(|(_, rust_type)| self.shared_service(rust_type))
@@ -3001,6 +3005,12 @@ impl Emitter<'_> {
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "}}");
         out.push_str(&mirror_items);
+        let mut scoped_sources = BTreeMap::new();
+        for member in members.iter().filter(|m| matches!(m.requirements.scope, Some(scoped::Part::Factory { .. }))) {
+            let (types, source) = scoped::render(member, members).map_err(|why| (member.path.clone(), why))?;
+            out.push_str(&types);
+            scoped_sources.insert(&member.path, source);
+        }
         let visitors: BTreeSet<_> = members.iter().filter_map(|member| member.requirements.visitor.as_ref()).collect();
         if !visitors.is_empty() { out.push_str(VISIT_ITEMS); }
         for (callback, token) in visitors {
@@ -3040,7 +3050,7 @@ impl Emitter<'_> {
                 if index > 0 {
                     let _ = writeln!(out);
                 }
-                out.push_str(&member.source);
+                out.push_str(scoped_sources.get(&member.path).unwrap_or(&member.source));
             }
             let _ = writeln!(out, "}}");
         }
@@ -3154,6 +3164,15 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
     }
     for parameter in &requirements.os_str_inputs {
         let _ = writeln!(source, "{indent}/// `{parameter}` takes raw bytes on Unix and WASI, little-endian UTF-16 code units on Windows, and UTF-8 on other targets.");
+    }
+    match &requirements.scope {
+        Some(scoped::Part::Factory { .. }) => {
+            let _ = writeln!(source, "{indent}/// The callback can reuse its workspace on this service and thread until it returns.");
+        }
+        Some(scoped::Part::Operation { .. }) => {
+            let _ = writeln!(source, "{indent}/// Requires the active workspace token from this service's callback.");
+        }
+        None => {}
     }
     if requirements.byte_visitor.is_some() {
         let _ = writeln!(source, "{indent}/// Each callback owns its bytes. Return false to stop. The result is true on exhaustion.");
@@ -3557,6 +3576,7 @@ mod tests {
             owner_public: owner.map(str::to_owned),
             deref_owner: None,
             scoped_receiver: true,
+            local_lifetimes: Vec::new(),
             receiver,
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),
             output,
