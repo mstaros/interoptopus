@@ -133,6 +133,7 @@
 //!   `into_ffi(&T) -> ffi value` functions.
 
 pub mod scoped;
+pub mod terminal;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -509,19 +510,8 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
     members.extend(&additional);
     let scope_readers = scoped::view_readers(&emitter, &members)?;
     members.extend(&scope_readers);
-    // A root can admit several traversals of the same platform or iterator.
-    let reserved = emitter.exported_member_names(&members);
-    let mut other_visits = Vec::new();
-    for f in functions {
-        let Some((_, others)) = context.classifier.platform_visits.get(&f.path).and_then(|visits| visits.split_first()) else { continue };
-        for visit in others {
-            if let Planned::Member(member) = emitter.visit_member(f, visit).map_err(|why| (f.path.clone(), why))?
-                && !reserved.contains(&format!("{}_{}", native_service_prefix(&emitter.service), member.name)) {
-                other_visits.push(*member);
-            }
-        }
-    }
-    members.extend(&other_visits);
+    let others = emitter.alternate_members(functions, &members)?;
+    members.extend(&others);
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
 }
 
@@ -1096,6 +1086,12 @@ fn service_name(classifier: &Classifier<'_>) -> String {
         .to_owned()
 }
 
+#[derive(Clone, Copy)]
+enum Continuation<'a> {
+    Visit(&'a str, &'a Type),
+    Terminal(&'a Function),
+}
+
 struct Emitter<'a> {
     context: &'a Context<'a>,
     service: String,
@@ -1589,9 +1585,34 @@ impl Emitter<'_> {
         })
     }
 
+    /// Secondary wrappers for a root with several callable native paths.
+    fn alternate_members(&self, functions: &[&Function], prior: &[&Member]) -> Result<Vec<Member>, (String, String)> {
+        let mut reserved = self.exported_member_names(prior);
+        let mut members = Vec::new();
+        let mut insert = |f: &Function, plan: Result<Planned, String>| -> Result<(), (String, String)> {
+            if let Planned::Member(member) = plan.map_err(|why| (f.path.clone(), why))?
+                && reserved.insert(format!("{}_{}", native_service_prefix(&self.service), member.name)) {
+                members.push(*member);
+            }
+            Ok(())
+        };
+        for f in functions {
+            for visit in self.context.classifier.platform_visits.get(&f.path).into_iter().flatten().skip(1) {
+                insert(f, self.visit_member(f, visit))?;
+            }
+            for factory in self.context.classifier.terminal_factories.get(&f.path).into_iter().flatten().skip(1) {
+                insert(f, self.plan_member(factory, Some(Continuation::Terminal(f))))?;
+            }
+        }
+        Ok(members)
+    }
+
     fn member(&self, declared: &Function) -> Result<Planned, String> {
         if let Some(visit) = self.context.classifier.platform_visits.get(&declared.path).and_then(|visits| visits.first()) {
             return self.visit_member(declared, visit);
+        }
+        if let Some(factory) = self.context.classifier.terminal_factories.get(&declared.path).and_then(|group| group.first()) {
+            return self.plan_member(factory, Some(Continuation::Terminal(declared)));
         }
         if let Some(scope) = self.context.classifier.scopes.get(&declared.path) { return self.scoped_member(declared, scope); }
         let mut plan = self.plan_member(declared, None)?;
@@ -1689,12 +1710,14 @@ impl Emitter<'_> {
     fn visit_member(&self, declared: &Function, visit: &crate::classify::Visit) -> Result<Planned, String> {
         match visit {
             crate::classify::Visit::Listing(listing) => self.platform_visit_member(declared, listing),
-            crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some((method, payload))),
+            crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some(Continuation::Visit(method, payload))),
         }
     }
 
     #[allow(clippy::too_many_lines)]
-    fn plan_member(&self, declared: &Function, reader: Option<(&str, &Type)>) -> Result<Planned, String> {
+    fn plan_member(&self, declared: &Function, continuation: Option<Continuation<'_>>) -> Result<Planned, String> {
+        let reader = match continuation { Some(Continuation::Visit(name, item)) => Some((name, item)), _ => None };
+        let terminal = match continuation { Some(Continuation::Terminal(method)) => Some(method), _ => None };
         let function = &self.context.classifier.transparent(declared);
         self.reset();
         if let Some(path) = [&function.owner, &function.owner_public].into_iter().flatten().find(|path| {
@@ -1902,6 +1925,7 @@ impl Emitter<'_> {
             let unit = Type::Tuple(Vec::new());
             let base = if method { member_name } else { free_name(&function.path, mirror_member || terminal_move) };
             let name = if let Some((method, _)) = reader { format!("visit_{base}_{}", method.trim_start_matches("r#")) }
+                else if let Some(end) = terminal { format!("{}_{}", base.trim_start_matches("r#"), end.name.trim_start_matches("r#")) }
                 else if visiting { format!("visit_{base}") } else { escaped(&base) };
             *self.current.borrow_mut() = (base, item_path(&function.path).to_owned());
             let (returns, value) = if let Some((method, token)) = reader {
@@ -1910,6 +1934,8 @@ impl Emitter<'_> {
                 let (callback, returns, value) = self.visitor_output(function, token, "token", true, &traversal)?;
                 declarations.push(format!("visitor: {callback}"));
                 (returns, value)
+            } else if let Some(end) = terminal {
+                self.terminal_output(function, end, &call, &holder_prefix, &mut declarations, &mut setup)?
             } else if let Some((token, optional)) = visit {
                 let (callback, returns, value) = self.visitor_output(function, token, "token", optional, &call)?;
                 declarations.push(format!("visitor: {callback}"));
@@ -1930,15 +1956,19 @@ impl Emitter<'_> {
         if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let source = wrapper(place, &function.path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
+        let path = &terminal.unwrap_or(function).path;
+        let mut source = wrapper(place, path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
+        if terminal.is_some() {
+            source.insert_str(0, &format!("    /// Consumes the present value returned by `{}` in the same call.\n", function.path));
+        }
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }
             else { rank };
-        Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle: rebuilt_factory, name, rank, path: function.path.clone(), source, mirrors, requirements, tuples })))
+        Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle: rebuilt_factory, name, rank, path: path.clone(), source, mirrors, requirements, tuples })))
     }
 
     fn parameter(&self, function: &Function, index: usize, name: &str, ty: &Type) -> Result<Input, String> {

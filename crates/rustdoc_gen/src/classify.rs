@@ -1134,6 +1134,8 @@ pub struct Classifier<'a> {
     pub(crate) retained_fields: BTreeMap<String, Vec<(String, Type)>>,
     /// Root paths whose manifest decision explicitly requests collection.
     pub(crate) collected_paths: BTreeSet<String>,
+    /// Existing shared factories that can supply each consuming method's receiver in one call.
+    pub(crate) terminal_factories: BTreeMap<String, Vec<Function>>,
     pub(crate) scopes: BTreeMap<String, crate::facade::scoped::Method>,
     pub(crate) platform_visits: BTreeMap<String, Vec<Visit>>,
     exclude_paths: &'a [String],
@@ -1153,7 +1155,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), scopes: BTreeMap::new(), platform_visits: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), scopes: BTreeMap::new(), terminal_factories: BTreeMap::new(), platform_visits: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -1260,6 +1262,10 @@ impl<'a> Classifier<'a> {
         let declared = function.deref_owner.as_ref().map(|owner| format!("{owner}::{}", function.name));
         if let Some(prefix) = self.exclude_paths.iter().find(|prefix| is_under(&function.path, prefix) || declared.as_ref().is_some_and(|p| is_under(p, prefix))) {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::ExcludedPath, prefix.clone())] };
+        }
+        if self.terminal_factories.contains_key(&function.path) {
+            // Each factory / terminal pair was checked by the normal argument and output lowerers.
+            return Verdict { class: Class::Automatic, reasons: Vec::new() };
         }
         let projected = self.scopes.get(&function.path).map(|scope| scope.projected(function));
         let mut lowered = self.transparent(projected.as_ref().unwrap_or(function));

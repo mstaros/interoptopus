@@ -491,6 +491,7 @@ fn classifier_for<'a>(
     facade::infer_platform_visits(&mut classifier, renderer, functions, decisions);
     facade::scoped::infer_views(&mut classifier, renderer, functions, decisions);
     facade::infer_reader_visits(&mut classifier, renderer, functions, decisions);
+    facade::terminal::infer(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -1819,6 +1820,19 @@ pub struct OrphanWeight(u32);
 pub struct LocalWeight(std::rc::Rc<u32>);
 pub type PermanentWeight = Option<&'static Weight>;
 impl Repo {
+    pub fn sample_entry(&self, mode: u8) -> Result<Option<Entry<'_>>, std::io::Error> {
+        self.weighted_entry(mode, None)
+    }
+    pub fn weighted_entry(&self, mode: u8, weight: Option<&Weight>) -> Result<Option<Entry<'_>>, std::io::Error> {
+        match mode {
+            0 => Ok(None),
+            1 => Err(std::io::Error::other("factory failed")),
+            mode => {
+                let n = u32::from(mode) + if mode > 2 { weight.map_or(0, |w| w.0) } else { 0 };
+                Ok(Some(Entry { name: format!("measured-{n}"), bits: Bits(n), repo: self }))
+            }
+        }
+    }
     pub fn weight(&self, value: u32) -> Weight { Weight(value) }
     pub fn maybe_weight(&self, value: u32) -> Option<Weight> { (value != 0).then_some(Weight(value)) }
     pub fn weighted(&self, left: Option<&Weight>, right: Option<&Weight>, reject: bool) -> std::io::Result<u32> {
@@ -2014,6 +2028,21 @@ impl Repo {
     pub fn differential_token_count(&self, token: &sharing::Token) -> usize {
         std::sync::Arc::strong_count(token)
     }
+}
+
+impl Entry<'_> {
+    pub fn magnitude(self) -> Result<u32, std::io::Error> {
+        if self.bits.0 == 2 { return Err(std::io::Error::other("terminal failed")); }
+        Ok(self.bits.0 + self.repo.mode_bits().0)
+    }
+    pub fn labels(self, suffix: impl Into<Option<String>>) -> Result<Listing, std::io::Error> {
+        if self.bits.0 == 2 { return Err(std::io::Error::other("terminal failed")); }
+        Ok(Listing { entries: vec![], names: vec![self.name, suffix.into().unwrap_or_else(|| "<none>".into())] })
+    }
+    pub fn unprintable(self) -> Result<u32, Bits> { Err(self.bits) }
+}
+impl Entry<'static> {
+    pub fn static_magnitude(self) -> Result<u32, std::io::Error> { self.magnitude() }
 }
 
 pub struct Shelf<'r>(&'r Repo);
@@ -2701,10 +2730,18 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (208, 171),
+            (212, 173),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        for factory in ["sample_entry", "weighted_entry"] {
+            for method in ["magnitude", "labels"] {
+                assert!(source.contains(&format!("pub fn {factory}_{method}(")));
+            }
+            for method in ["static_magnitude", "unprintable"] {
+                assert!(!source.contains(&format!("pub fn {factory}_{method}(")));
+            }
+        }
         for name in ["with_config", "config_scope_serial", "with_checked_config", "checked_config_scope_serial"] {
             assert!(source.contains(&format!("pub fn {name}(")), "missing scoped view member {name}");
         }
@@ -2885,7 +2922,8 @@ impl Local {
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let previous_excludes = manifest.configuration.exclude_paths.clone();
-        manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
+            "demo::Repo::sample_entry", "demo::Entry::labels"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
         analyze(&analysis).expect("recheck adapted visitors");
         generate(&request).expect("generate the remaining visits");
@@ -2896,12 +2934,16 @@ impl Local {
         for name in ["visit_tape_samples", "visit_item_tape_latest", "visit_item_tape_samples"] {
             assert!(!filtered.contains(&format!("pub fn {name}(")));
         }
+        assert!(filtered.contains("pub fn weighted_entry_magnitude("));
+        for name in ["sample_entry_magnitude", "sample_entry_labels", "weighted_entry_labels"] {
+            assert!(!filtered.contains(&format!("pub fn {name}(")));
+        }
         manifest.configuration.exclude_paths = previous_excludes;
         manifest.configuration.exclude_paths.push("demo::Repo::shelf".into());
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 202);
+        assert_eq!(generated.emitted, 206);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
         for name in ["rows", "fragile", "unavailable", "matching"] {
             let path = format!("demo::Shelf::{name}");

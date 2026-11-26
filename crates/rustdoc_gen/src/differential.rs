@@ -67,6 +67,20 @@ fn main() {
             println!("matching={outcome}");
         }
     }
+    for mode in 0..5 {
+        let weight = repo.weight(11);
+        for variant in 0..3 {
+            let factory = || match variant {
+                0 => repo.sample_entry(mode), 1 => repo.weighted_entry(mode, None), _ => repo.weighted_entry(mode, Some(&weight)),
+            };
+            let score = factory().and_then(|entry| entry.map(|e| e.magnitude()).transpose());
+            println!("entry-score={}", match score { Ok(Some(v)) => v.to_string(), Ok(None) => "none".into(), Err(_) => "error".into() });
+            for suffix in [None, Some(""), Some("μ/é")] {
+                let labels = factory().and_then(|entry| entry.map(|e| e.labels(suffix.map(str::to_owned))).transpose());
+                println!("entry-labels={}", match labels { Ok(Some(v)) => v.names.join("|"), Ok(None) => "none".into(), Err(_) => "error".into() });
+            }
+        }
+    }
     let captured = repo.config();
     let original = captured.serial();
     let fresh = repo.config();
@@ -593,6 +607,30 @@ static class Program
             }
             catch (EnumException<Error>) { Console.WriteLine("matching=error"); }
             finally { foreach (var item in saved) item.Dispose(); }
+        }
+        for (byte mode = 0; mode < 5; ++mode)
+        using (var weight = Weight.RepoWeight(repo, 11))
+        for (int variant = 0; variant < 3; ++variant)
+        {
+            var cache = variant == 2 ? weight : null;
+            try {
+                var score = variant == 0 ? repo.SampleEntryMagnitude(mode) : repo.WeightedEntryMagnitude(mode, cache);
+                Console.WriteLine("entry-score=" + (score.IsNone ? "none" : score.AsSome().ToString()));
+            } catch (EnumException<Error>) { Console.WriteLine("entry-score=error"); }
+            foreach (string? text in new string?[] { null, "", "μ/é" })
+            {
+                using var suffix = text is null ? OptionUtf8String.None : OptionUtf8String.Some(text.Utf8());
+                try {
+                    using var owner = Repo.Open(path);
+                    using var labels = variant == 0 ? owner.SampleEntryLabels(mode, suffix) : owner.WeightedEntryLabels(mode, cache, suffix);
+                    owner.Dispose();
+                    if (labels.IsNone) { Console.WriteLine("entry-labels=none"); continue; }
+                    var entryNames = labels.AsSome().names;
+                    using var entryName = entryNames[0];
+                    using var entrySuffix = entryNames[1];
+                    Console.WriteLine($"entry-labels={entryName.String}|{entrySuffix.String}");
+                } catch (EnumException<Error>) { Console.WriteLine("entry-labels=error"); }
+            }
         }
         ConfigScope oldConfig = default;
         using (var other = Repo.Open(path))
