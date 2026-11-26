@@ -441,6 +441,12 @@ pub struct Implementations {
     by_reference: BTreeMap<String, BTreeSet<String>>,
     /// The declared Item of a named iterator implemented for every lifetime of its source.
     borrowed_iterator_items: BTreeMap<String, Type>,
+    /// The Item and obligations for Iterator on Reader<'a, R>, independent of R.
+    bounded_iterator_items: BTreeMap<String, (Type, Vec<String>)>,
+    /// Direct, unconditional trait implementations on concrete value types.
+    concrete_traits: BTreeMap<String, BTreeSet<String>>,
+    /// Exclusive readers on dependency platforms parameterized only by lifetimes.
+    platform_readers: BTreeMap<String, Vec<Function>>,
     /// Unconditional, explicit implementations on the unsized `[u8]` type.
     byte_slice_traits: BTreeSet<String>,
     /// Concrete value types with a direct, unconditional standard `Clone` implementation.
@@ -615,6 +621,7 @@ impl Implementations {
                 Type::Slice(element) if is_byte(element) => { self.byte_slice_traits.insert(trait_path.clone()); }
                 Type::ResolvedPath(path) if matches!(plain_args(path), Some([]))
                     && krate.paths.get(&path.id).is_some_and(|item| matches!(item.kind, ItemKind::Struct | ItemKind::Enum | ItemKind::Union)) => {
+                    self.concrete_traits.entry(renderer.path(path)).or_default().insert(trait_path.clone());
                     match trait_path.as_str() {
                         "core::clone::Clone" => { self.cloneable_types.insert(renderer.path(path)); }
                         "core::default::Default" => { self.default_types.insert(renderer.path(path)); }
@@ -633,11 +640,14 @@ impl Implementations {
         if trait_path == ITERATOR && !implementation.is_synthetic && implementation.blanket_impl.is_none()
             && matches!(plain_args(trait_), Some([]))
             && let Type::ResolvedPath(source) = &implementation.for_
-            && plain_args(source).is_some_and(|args| !args.is_empty() && args.iter().all(|arg| matches!(arg, GenericArg::Lifetime(_))))
-            && surface::general_receiver(krate, implementation, source)
             && let Some(item) = associated_type("Item")
         {
-            self.borrowed_iterator_items.insert(renderer.path(source), portable(item, renderer));
+            if plain_args(source).is_some_and(|args| !args.is_empty() && args.iter().all(|arg| matches!(arg, GenericArg::Lifetime(_))))
+                && surface::general_receiver(krate, implementation, source) {
+                self.borrowed_iterator_items.insert(renderer.path(source), portable(item, renderer));
+            } else if let Some(bounds) = reader_iterator_bounds(krate, renderer, implementation, source) {
+                self.bounded_iterator_items.insert(renderer.path(source), (portable(item, renderer), bounds));
+            }
         }
         if trait_path == DEREF && let Some(target) = associated_type("Target") {
             self.deref_targets.insert(base(&implementer).to_owned(), renderer.ty(target));
@@ -726,6 +736,13 @@ impl Implementations {
 
     fn add_struct(&mut self, krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struct, canonical: String, public: &str) {
         let dependency = canonical.split("::").next() != self.root.as_deref();
+        if dependency && item.deprecation.is_none() && !structure.generics.params.is_empty()
+            && structure.generics.params.iter().all(|p| matches!(p.kind, GenericParamDefKind::Lifetime { .. })) {
+            let mut readers = surface::dependency_methods(krate, renderer, &structure.impls, &canonical, public);
+            readers.retain(|m| m.receiver == Receiver::Exclusive && m.dependency_method());
+            for m in &mut readers { m.output = m.output.as_ref().map(|ty| portable(ty, renderer)); }
+            if !readers.is_empty() { self.platform_readers.insert(canonical.clone(), readers); }
+        }
         if structure.generics.params.len() == 1 {
             let entry = self.argument_derefs.entry(canonical.clone()).or_insert_with(|| Some(BTreeSet::new()));
             if item.deprecation.is_some() || !derefs_to_argument(krate, renderer, item.id, structure) {
@@ -1059,6 +1076,33 @@ impl Implementations {
     }
 }
 
+/// Record only obligations on the actual type argument of an otherwise general Iterator impl.
+fn reader_iterator_bounds(krate: &Crate, renderer: &Renderer, implementation: &Impl, source: &Path) -> Option<Vec<String>> {
+    let [GenericArg::Lifetime(_), GenericArg::Type(Type::Generic(param))] = plain_args(source)? else { return None };
+    let mut general = implementation.clone();
+    let mut required = Vec::new();
+    let mut take_bounds = |bounds: Vec<GenericBound>| {
+        for bound in bounds {
+            let GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None } = bound else { return None };
+            if !generic_params.is_empty() || !matches!(plain_args(&trait_), Some([])) { return None; }
+            required.push(renderer.path(&trait_));
+        }
+        Some(())
+    };
+    for p in &mut general.generics.params {
+        if let GenericParamDefKind::Type { bounds, .. } = &mut p.kind {
+            if p.name != *param { return None; }
+            take_bounds(std::mem::take(bounds))?;
+        }
+    }
+    for predicate in std::mem::take(&mut general.generics.where_predicates) {
+        let WherePredicate::BoundPredicate { type_: Type::Generic(name), bounds, generic_params } = predicate else { return None };
+        if name != *param || !generic_params.is_empty() { return None; }
+        take_bounds(bounds)?;
+    }
+    surface::general_receiver(krate, &general, source).then_some(required)
+}
+
 /// The native factory and the public record field delivered to the visitor.
 #[derive(Clone, Debug)]
 pub struct PlatformVisit {
@@ -1069,6 +1113,12 @@ pub struct PlatformVisit {
     pub adaptor: Option<String>,
     pub field: String,
     pub payload: Type,
+}
+
+#[derive(Clone, Debug)]
+pub enum Visit {
+    Listing(PlatformVisit),
+    Reader { method: String, payload: Type },
 }
 
 /// Classifies surface functions against a type map and exclusion rules.
@@ -1085,7 +1135,7 @@ pub struct Classifier<'a> {
     /// Root paths whose manifest decision explicitly requests collection.
     pub(crate) collected_paths: BTreeSet<String>,
     pub(crate) scopes: BTreeMap<String, crate::facade::scoped::Method>,
-    pub(crate) platform_visits: BTreeMap<String, Vec<PlatformVisit>>,
+    pub(crate) platform_visits: BTreeMap<String, Vec<Visit>>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
     /// The enums whose payloads are being checked, against recursion.
@@ -1214,11 +1264,15 @@ impl<'a> Classifier<'a> {
         let projected = self.scopes.get(&function.path).map(|scope| scope.projected(function));
         let mut lowered = self.transparent(projected.as_ref().unwrap_or(function));
         if let Some(visit) = self.platform_visits.get(&function.path).and_then(|visits| visits.first()) {
-            lowered.owner = Some(visit.owner.clone());
-            lowered.receiver = Receiver::Shared;
-            lowered.output = Some(visit.payload.clone());
-            // The visitor accepts only inputs already proven by platform inference.
-            lowered.params.clear();
+            lowered.output = Some(match visit {
+                Visit::Listing(listing) => {
+                    lowered.owner = Some(listing.owner.clone());
+                    lowered.receiver = Receiver::Shared;
+                    lowered.params.clear();
+                    listing.payload.clone()
+                }
+                Visit::Reader { payload, .. } => payload.clone(),
+            });
         }
         if allow_visitor && let Some(item) = self.byte_iterator_item(function).or_else(|| self.visitor_item(function).map(|(item, _)| item)) {
             lowered.output = Some(item.clone());
@@ -1352,6 +1406,58 @@ impl<'a> Classifier<'a> {
             && matches!(plain_args(target), Some([])) && self.mapping(&target_name).is_none()
             && equality.name == "Error" && equality.args.is_none() && matches!(plain_args(error), Some([]))
             && self.implementations.borrowed_byte_errors.get(&target_name).is_some_and(|errors| errors.len() == 1 && errors.contains(&self.renderer.path(error)))
+    }
+
+    /// A fresh dependency platform may lend its mutable buffer to a single traversal.
+    pub(crate) fn reader_visits(&self, factory: &Function) -> Vec<Visit> {
+        if factory.receiver != Receiver::Shared || !factory.dependency_method() || !factory.params.is_empty()
+            || factory.deref_owner.is_some() || !matches!(self.owner_mapping(factory), Some(Mapping::Handle | Mapping::Keyed(_))) {
+            return Vec::new();
+        }
+        let Some(Type::ResolvedPath(platform)) = factory.output.as_ref().map(|ty| self.resolve_type(ty)) else { return Vec::new() };
+        let path = self.renderer.path(&platform);
+        if self.mapping(&path).is_some() || !plain_args(&platform).is_some_and(|args| args.iter().all(|a| matches!(a, GenericArg::Lifetime(_)))) {
+            return Vec::new();
+        }
+        self.implementations.platform_readers.get(&path).into_iter().flatten()
+            .filter(|r| !self.excludes(&r.path) && !self.excludes(&format!("{path}::{}", r.name))
+                && !self.implementations.path_from_root(&r.path).is_some_and(|p| self.excludes(&p)))
+            .filter_map(|r| {
+                let payload = self.reader_token(r)?;
+                self.value(&payload, factory, Position::Output).ok()?;
+                Some(Visit::Reader { method: r.name.clone(), payload })
+            }).collect()
+    }
+
+    fn reader_token(&self, reader: &Function) -> Option<Type> {
+        let Type::ResolvedPath(result) = self.resolve_type(reader.output.as_ref()?) else { return None };
+        let [GenericArg::Type(Type::ResolvedPath(option)), GenericArg::Type(error)] = plain_args(&result)? else { return None };
+        if self.renderer.path(&result) != "core::result::Result" || !self.displayable_call_error(error)
+            || self.renderer.path(option) != "core::option::Option" { return None; }
+        let [GenericArg::Type(Type::ResolvedPath(iter))] = plain_args(option)? else { return None };
+        let name = self.renderer.path(iter);
+        if self.mapping(&name).is_some() { return None; }
+        let item = match plain_args(iter)? {
+            [GenericArg::Lifetime(_)] => self.implementations.borrowed_iterator_items.get(&name)?,
+            [GenericArg::Lifetime(_), GenericArg::Type(Type::ResolvedPath(arg))] if matches!(plain_args(arg), Some([])) => {
+                let concrete = self.renderer.path(arg);
+                let (item, bounds) = self.implementations.bounded_iterator_items.get(&name)?;
+                // File has unconditional Read and Seek implementations; std rustdoc is optional.
+                let documented = self.implementations.concrete_traits.get(&concrete);
+                if !(concrete == "std::fs::File" || self.implementations.is_concrete_value(&concrete)) || !bounds.iter().all(|bound|
+                    (concrete == "std::fs::File" && matches!(bound.as_str(), "std::io::Read" | "std::io::Seek" | "core::io::seek::Seek"))
+                        || documented.is_some_and(|traits| traits.contains(bound))) { return None; }
+                item
+            }
+            _ => return None,
+        };
+        let Type::ResolvedPath(item) = self.resolve_type(item) else { return None };
+        let [GenericArg::Type(token @ Type::ResolvedPath(record)), GenericArg::Type(error)] = plain_args(&item)? else { return None };
+        let name = self.renderer.path(record);
+        (self.renderer.path(&item) == "core::result::Result" && self.displayable_call_error(error)
+            && matches!(plain_args(record), Some([] | [GenericArg::Lifetime(_)]))
+            && self.mapping(&name).is_none() && self.implementations.mirror(&name).is_some()
+            && self.implementations.struct_def(&name).is_some_and(|def| !def.generic)).then(|| token.clone())
     }
 
     /// The platform, iterator and each error are consumed in one call.

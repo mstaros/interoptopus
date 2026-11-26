@@ -13,6 +13,27 @@ fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
 }
 fn main() {
     let mut repo = demo::open(".").expect("native Repo");
+    for key in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+        for back in [false, true] { for stop in [false, true] {
+            let item = key.and_then(|k| repo.find(k));
+            let mut tape = match (key, &item) {
+                (None, _) => repo.tape(), (_, Some(i)) => i.tape(),
+                _ => { println!("tape=error/"); continue; }
+            };
+            let mut values = Vec::new();
+            let traversal = if back {
+                tape.latest().map(|it| it.map(|mut it| it.all(|row| {
+                    values.push(row.map_or_else(|e| format!("!{e}"), |r| format!("{}:{}", r.value, r.bytes[0]))); !stop
+                })))
+            } else {
+                tape.samples().map(|it| it.map(|mut it| it.all(|row| {
+                    values.push(row.map_or_else(|e| format!("!{e}"), |r| format!("{}:{}", r.text, r.data[0]))); !stop
+                })))
+            };
+            let outcome = match traversal { Err(_) => "error", Ok(None) => "none", Ok(Some(true)) => "done", Ok(Some(false)) => "stop" };
+            println!("tape={outcome}/{}", values.join("|"));
+        }}
+    }
     for stop in [false, true] {
         let shelf = repo.shelf().unwrap();
         let mut rows = if stop { shelf.fragile() } else { shelf.rows() }.unwrap();
@@ -480,6 +501,36 @@ static class Program
     {
         using var path = Encoding.UTF8.GetBytes(".").Slice();
         using var repo = Repo.Open(path);
+        foreach (uint? key in new uint?[] { null, 0, 1, 2, 3, 4 })
+        foreach (bool back in new[] { false, true })
+        foreach (bool stop in new[] { false, true })
+        {
+            using var owner = Repo.Open(path);
+            var owned = new List<IDisposable>();
+            var labels = new List<Func<string>>();
+            bool Forward(ResultGaugesSampleQueryUtf8String item) {
+                owned.Add(item);
+                labels.Add(() => item.IsErr ? "!" + item.AsErr().String : $"{item.AsOk().text.String}:{item.AsOk().data.ToArray()[0]}");
+                return !stop;
+            }
+            bool Back(ResultGaugesReadingUtf8String item) {
+                owned.Add(item);
+                labels.Add(() => item.IsErr ? "!" + item.AsErr().String : $"{item.AsOk().value_}:{item.AsOk().bytes.ToArray()[0]}");
+                return !stop;
+            }
+            try {
+                string outcome;
+                try {
+                    var result = (key, back) switch {
+                        (null, false) => owner.VisitTapeSamples(Forward), (null, true) => owner.VisitTapeLatest(Back),
+                        (uint n, false) => owner.VisitItemTapeSamples(n, Forward), (uint n, true) => owner.VisitItemTapeLatest(n, Back)
+                    };
+                    outcome = result.IsNone ? "none" : result.AsSome() ? "done" : "stop";
+                } catch (EnumException<Error>) { outcome = "error"; }
+                owner.Dispose();
+                Console.WriteLine($"tape={outcome}/{string.Join("|", labels.Select(read => read()))}");
+            } finally { foreach (var item in owned) item.Dispose(); }
+        }
         foreach (bool stop in new[] { false, true })
         {
             using var owner = Repo.Open(path);

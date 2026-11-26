@@ -509,13 +509,13 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
     members.extend(&additional);
     let scope_readers = scoped::view_readers(&emitter, &members)?;
     members.extend(&scope_readers);
-    // One adaptor root can also be reached through other public listings of the same iterator.
+    // A root can admit several traversals of the same platform or iterator.
     let reserved = emitter.exported_member_names(&members);
     let mut other_visits = Vec::new();
     for f in functions {
         let Some((_, others)) = context.classifier.platform_visits.get(&f.path).and_then(|visits| visits.split_first()) else { continue };
         for visit in others {
-            if let Planned::Member(member) = emitter.platform_visit_member(f, visit).map_err(|why| (f.path.clone(), why))?
+            if let Planned::Member(member) = emitter.visit_member(f, visit).map_err(|why| (f.path.clone(), why))?
                 && !reserved.contains(&format!("{}_{}", native_service_prefix(&emitter.service), member.name)) {
                 other_visits.push(*member);
             }
@@ -1035,7 +1035,44 @@ pub fn infer_platform_visits(classifier: &mut Classifier<'_>, renderer: &Rendere
     for (f, visit) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, group)| group) {
         visits.entry(f.path.clone()).or_default().push(visit);
     }
-    classifier.platform_visits = visits;
+    classifier.platform_visits = visits.into_iter().map(|(p, v)| (p, v.into_iter().map(crate::classify::Visit::Listing).collect())).collect();
+}
+
+/// Compose a shared factory with an exclusive reader of its call-local dependency value.
+pub fn infer_reader_visits(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+    let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
+    let factories: Vec<_> = functions.iter().filter(|f| !classifier.excludes(&f.path) && !decided.contains(f.path.as_str()))
+        .map(|f| (f, classifier.reader_visits(f))).filter(|(_, visits)| !visits.is_empty()).collect();
+    if factories.is_empty() { return; }
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let existing: Vec<_> = functions.iter().filter_map(|f| emitter.callable_member(f)).collect();
+    let mut members: Vec<_> = existing.iter().map(AsRef::as_ref).collect();
+    let Ok(additional) = additional_members(&emitter, &members) else { return };
+    members.extend(&additional);
+    let Ok(scoped) = scoped::view_readers(&emitter, &members) else { return };
+    members.extend(&scoped);
+    let mut reserved = emitter.exported_member_names(&members);
+    let prefix = native_service_prefix(&emitter.service);
+    for visits in classifier.platform_visits.values() {
+        for visit in visits {
+            if let crate::classify::Visit::Listing(listing) = visit { reserved.insert(format!("{prefix}_{}", listing.member_name())); }
+        }
+    }
+    let reserved: BTreeSet<_> = reserved.iter().map(|name| pascal(name)).collect();
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    for (f, visits) in factories {
+        if emitter.callable_member(f).is_some() { continue; }
+        for visit in visits {
+            if let Ok(Planned::Member(member)) = emitter.visit_member(f, &visit)
+                && !reserved.contains(&pascal(&format!("{prefix}_{}", member.name))) {
+                candidates.entry(pascal(&member.name)).or_default().push((f.path.clone(), visit));
+            }
+        }
+    }
+    for (path, visit) in candidates.into_values().filter(|group| group.len() == 1).flatten() {
+        classifier.platform_visits.entry(path).or_default().push(visit);
+    }
 }
 
 impl crate::classify::PlatformVisit {
@@ -1554,10 +1591,10 @@ impl Emitter<'_> {
 
     fn member(&self, declared: &Function) -> Result<Planned, String> {
         if let Some(visit) = self.context.classifier.platform_visits.get(&declared.path).and_then(|visits| visits.first()) {
-            return self.platform_visit_member(declared, visit);
+            return self.visit_member(declared, visit);
         }
         if let Some(scope) = self.context.classifier.scopes.get(&declared.path) { return self.scoped_member(declared, scope); }
-        let mut plan = self.plan_member(declared)?;
+        let mut plan = self.plan_member(declared, None)?;
         if let Planned::Member(member) = &plan && member.name == "clone_shared"
             && member.owned_type.as_ref().is_some_and(|(_, rust_type)| self.shared_service(rust_type))
         {
@@ -1649,8 +1686,15 @@ impl Emitter<'_> {
             && let Ok(Planned::Member(member)) = self.member(function) { Some(member) } else { None }
     }
 
+    fn visit_member(&self, declared: &Function, visit: &crate::classify::Visit) -> Result<Planned, String> {
+        match visit {
+            crate::classify::Visit::Listing(listing) => self.platform_visit_member(declared, listing),
+            crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some((method, payload))),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn plan_member(&self, declared: &Function) -> Result<Planned, String> {
+    fn plan_member(&self, declared: &Function, reader: Option<(&str, &Type)>) -> Result<Planned, String> {
         let function = &self.context.classifier.transparent(declared);
         self.reset();
         if let Some(path) = [&function.owner, &function.owner_public].into_iter().flatten().find(|path| {
@@ -1718,7 +1762,7 @@ impl Emitter<'_> {
         // Keep local handle bindings distinct from the public parameters, even across several keys.
         let visit = self.context.classifier.visitor_item(declared);
         let byte_item = self.context.classifier.byte_iterator_item(declared);
-        let visiting = visit.is_some() || byte_item.is_some();
+        let visiting = visit.is_some() || byte_item.is_some() || reader.is_some();
         let mut holder_prefix = String::new();
         while self.context.classifier.handles().any(|handle| {
             let binding = format!("{holder_prefix}{}", snake(last_segment(handle)));
@@ -1803,7 +1847,10 @@ impl Emitter<'_> {
             let accessor = snake(last_segment(&keyed.handle));
             let prefix = self.keyed_prefix(path);
             let name = if keyed.key.is_some() { format!("{prefix}_key") } else { raw(&prefix) };
-            let parameter = fresh_parameter(function, name, &[service, &format!("{holder_prefix}{accessor}")]);
+            let holder_name = format!("{holder_prefix}{accessor}");
+            let mut reserved = vec![service, holder_name.as_str()];
+            if visiting { reserved.push("visitor"); }
+            let parameter = fresh_parameter(function, name, &reserved);
             let key = if keyed.key.is_some() {
                 let key = self.key_input(keyed).map_err(|why| format!("receiver: {why}"))?;
                 declarations.insert(0, format!("{parameter}: {}", key.ffi));
@@ -1854,9 +1901,16 @@ impl Emitter<'_> {
         } else {
             let unit = Type::Tuple(Vec::new());
             let base = if method { member_name } else { free_name(&function.path, mirror_member || terminal_move) };
-            let name = if visiting { format!("visit_{base}") } else { escaped(&base) };
+            let name = if let Some((method, _)) = reader { format!("visit_{base}_{}", method.trim_start_matches("r#")) }
+                else if visiting { format!("visit_{base}") } else { escaped(&base) };
             *self.current.borrow_mut() = (base, item_path(&function.path).to_owned());
-            let (returns, value) = if let Some((token, optional)) = visit {
+            let (returns, value) = if let Some((method, token)) = reader {
+                setup.push(format!("let mut platform = {call};"));
+                let traversal = format!("platform.{}().map_err(runtime::error)?", raw(method));
+                let (callback, returns, value) = self.visitor_output(function, token, "token", true, &traversal)?;
+                declarations.push(format!("visitor: {callback}"));
+                (returns, value)
+            } else if let Some((token, optional)) = visit {
                 let (callback, returns, value) = self.visitor_output(function, token, "token", optional, &call)?;
                 declarations.push(format!("visitor: {callback}"));
                 (returns, value)

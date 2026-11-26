@@ -490,6 +490,7 @@ fn classifier_for<'a>(
     facade::scoped::infer(&mut classifier, renderer, functions, decisions);
     facade::infer_platform_visits(&mut classifier, renderer, functions, decisions);
     facade::scoped::infer_views(&mut classifier, renderer, functions, decisions);
+    facade::infer_reader_visits(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -1853,6 +1854,12 @@ pub fn mixed_slots(_: MixedSlots<Level>) {}
 pub fn restricted_slots(_: RestrictedSlots<Level>) {}
 
 pub use demo_gauges as gauges;
+impl Repo {
+    pub fn tape(&self) -> gauges::Tape<'_> { gauges::Tape::new(&4) }
+}
+impl Item<'_> {
+    pub fn tape(&self) -> gauges::Tape<'_> { gauges::Tape::new(&self.id) }
+}
 pub fn reading_batch() -> (&'static [gauges::Reading], bool) {
     static ROWS: [gauges::Reading; 1] = [gauges::Reading { value: -12, bytes: Vec::new(), note: None }];
     (&ROWS, true)
@@ -2197,6 +2204,44 @@ impl Scale {
     pub unsafe fn unchecked(&self) -> i32 { unsafe { self.0.checked_abs().unwrap_unchecked() } }
 }
 pub struct SampleQuery<'a> { pub text: &'a str, pub data: &'a [u8] }
+pub struct Tape<'a> { mode: &'a u32, buffer: Vec<u8> }
+pub struct Samples<'a>(std::slice::Iter<'a, u8>);
+pub struct BackRows<'a, R>(std::slice::Iter<'a, u8>, std::marker::PhantomData<R>);
+impl<'a> Tape<'a> {
+    pub fn new(mode: &'a u32) -> Self { Self { mode, buffer: Vec::new() } }
+    fn load(&mut self) -> std::io::Result<bool> {
+        match self.mode {
+            1 => Ok(false), 2 => Ok(true), 3 => Err(std::io::Error::other("unreadable tape")),
+            _ => { self.buffer.extend_from_slice(&[17, 255, 0, 9]); Ok(true) }
+        }
+    }
+    pub fn samples(&mut self) -> std::io::Result<Option<Samples<'_>>> {
+        Ok(self.load()?.then(|| Samples(self.buffer.iter())))
+    }
+    pub fn latest(&mut self) -> std::io::Result<Option<BackRows<'_, Unread>>> {
+        Ok(self.load()?.then(|| BackRows(self.buffer.iter(), std::marker::PhantomData)))
+    }
+    pub fn missing_bound(&mut self) -> std::io::Result<Option<BackRows<'_, Reading>>> { Ok(None) }
+    pub fn duplicate_rows(&mut self) -> std::io::Result<Option<Samples<'_>>> { self.samples() }
+    #[allow(non_snake_case)]
+    pub fn duplicateRows(&mut self) -> std::io::Result<Option<Samples<'_>>> { self.samples() }
+    pub fn needs_offset(&mut self, _: u32) -> std::io::Result<Option<Samples<'_>>> { self.samples() }
+    pub fn pinned(&'static mut self) -> std::io::Result<Option<Samples<'static>>> { self.samples() }
+}
+impl<'a> Iterator for Samples<'a> {
+    type Item = Result<SampleQuery<'a>, std::io::Error>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|b| if *b == 255 { Err(std::io::Error::other("bad sample")) }
+            else { Ok(SampleQuery { text: "sample", data: std::slice::from_ref(b) }) })
+    }
+}
+impl<R: std::fmt::Display> Iterator for BackRows<'_, R> {
+    type Item = Result<Reading, std::io::Error>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(|&b| if b == 255 { Err(std::io::Error::other("bad sample")) }
+            else { Ok(Reading { value: i32::from(b), bytes: vec![b], note: None }) })
+    }
+}
 pub type PermanentSample = SampleQuery<'static>;
 #[derive(Clone)]
 pub struct SampleBytes(Vec<u8>);
@@ -2656,7 +2701,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (206, 171),
+            (208, 171),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -2674,6 +2719,12 @@ impl Local {
         }
         for listing in ["rows", "fragile", "matching"] {
             assert!(source.contains(&format!("pub fn visit_shelf_{listing}_tail(")), "missing adapted {listing}");
+        }
+        for factory in ["tape", "item_tape"] {
+            for reader in ["samples", "latest"] { assert!(source.contains(&format!("pub fn visit_{factory}_{reader}("))); }
+            for reader in ["missing_bound", "needs_offset", "pinned", "duplicate_rows", "duplicateRows"] {
+                assert!(!source.contains(&format!("pub fn visit_{factory}_{reader}(")));
+            }
         }
         for adaptor in ["offset", "typed", "unprintable_tail", "maybe_tail", "permanent"] {
             assert!(!source.contains(&format!("pub fn visit_shelf_rows_{adaptor}(")), "unexpected adaptor {adaptor}");
@@ -2833,19 +2884,24 @@ impl Local {
         crate::differential::verify(root);
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
-        manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile".into(), "demo::ShelfMatches::tail".into()]);
+        let previous_excludes = manifest.configuration.exclude_paths.clone();
+        manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
         analyze(&analysis).expect("recheck adapted visitors");
         generate(&request).expect("generate the remaining visits");
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         for name in ["rows_tail", "matching"] { assert!(filtered.contains(&format!("pub fn visit_shelf_{name}("))); }
         for name in ["fragile_tail", "matching_tail"] { assert!(!filtered.contains(&format!("pub fn visit_shelf_{name}("))); }
-        manifest.configuration.exclude_paths.retain(|p| p != "demo::Shelf::fragile" && p != "demo::ShelfMatches::tail");
+        assert!(filtered.contains("pub fn visit_tape_latest("));
+        for name in ["visit_tape_samples", "visit_item_tape_latest", "visit_item_tape_samples"] {
+            assert!(!filtered.contains(&format!("pub fn {name}(")));
+        }
+        manifest.configuration.exclude_paths = previous_excludes;
         manifest.configuration.exclude_paths.push("demo::Repo::shelf".into());
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 200);
+        assert_eq!(generated.emitted, 202);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
         for name in ["rows", "fragile", "unavailable", "matching"] {
             let path = format!("demo::Shelf::{name}");
