@@ -2,8 +2,8 @@
 
 use super::{
     BTreeMap, BTreeSet, Classifier, Context, Continuation, Conv, Decision, Emitter, Function, GenericArg, Mapping, Place,
-    Planned, Receiver, Renderer, Type, VectorHelpers, additional_members, argument, fresh_parameter, last_segment,
-    native_service_prefix, parameter_name, pascal, plain_args, raw, scoped, settle, snake,
+    Planned, Receiver, Renderer, Type, VectorHelpers, argument, fresh_parameter, last_segment,
+    native_service_prefix, parameter_name, pascal, plain_args, raw, snake,
 };
 
 fn success(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<Type> {
@@ -49,19 +49,7 @@ pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[
     if factories.is_empty() { return; }
     let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
     let emitter = Emitter::new(&context);
-    let (items, _) = crate::manifest::items(functions, renderer, |f, kind| crate::facade_verdict(f, &context, kind), decisions);
-    let generated = crate::manifest::generated(decisions);
-    let existing: Vec<_> = functions.iter().zip(&items).filter(|(_, i)| crate::generates(i, &generated)).map(|(f, _)| f).collect();
-    let Ok(prior) = settle(&emitter, &existing) else { return };
-    let mut members: Vec<_> = prior.kept.values().collect();
-    let available: BTreeSet<_> = members.iter().filter(|m| m.place == Place::Service).map(|m| m.path.as_str()).collect();
-    let Ok(additional) = additional_members(&emitter, &members) else { return };
-    members.extend(&additional);
-    let Ok(readers) = scoped::view_readers(&emitter, &members) else { return };
-    members.extend(&readers);
-    let Ok(others) = emitter.alternate_members(&existing, &members) else { return };
-    members.extend(&others);
-    let reserved: BTreeSet<_> = emitter.exported_member_names(&members).iter().map(|name| pascal(name)).collect();
+    let Some((available, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
     let prefix = native_service_prefix(&emitter.service);
     let mut candidates = BTreeMap::<_, Vec<_>>::new();
     for end in functions.iter().filter(allowed) {

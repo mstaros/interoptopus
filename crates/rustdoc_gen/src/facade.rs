@@ -1065,6 +1065,41 @@ pub fn infer_reader_visits(classifier: &mut Classifier<'_>, renderer: &Renderer,
     }
 }
 
+/// Visit an owned projection of each item from a consuming traversal of a call-local platform.
+pub fn infer_projected_visits(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+    let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
+    let mut by_owner = BTreeMap::<_, Vec<_>>::new();
+    for f in functions {
+        if let Some(owner) = &f.owner && !decided.contains(f.path.as_str())
+            && !classifier.excludes(&f.path) && !classifier.excludes(&format!("{owner}::{}", f.name)) {
+            by_owner.entry(owner.as_str()).or_default().push(f);
+        }
+    }
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    let prefix = native_service_prefix(&emitter.service);
+    for factory in by_owner.values().flatten() {
+        let Some(platform) = classifier.walk_platform(factory) else { continue };
+        if emitter.callable_member(factory).is_some() { continue; }
+        for traversal in by_owner.get(platform.as_str()).into_iter().flatten() {
+            let Some(item) = classifier.walk_item(traversal) else { continue };
+            for projection in by_owner.get(item.as_str()).into_iter().flatten() {
+                let Some(payload) = classifier.walk_record(projection) else { continue };
+                let visit = crate::classify::Visit::Projected { traversal: traversal.name.clone(), projection: projection.name.clone(), payload };
+                if let Ok(Planned::Member(member)) = emitter.visit_member(factory, &visit) {
+                    candidates.entry(pascal(&format!("{prefix}_{}", member.name))).or_default().push((factory.path.clone(), visit));
+                }
+            }
+        }
+    }
+    if candidates.is_empty() { return; }
+    let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+    for (path, visit) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, group)| group) {
+        classifier.platform_visits.entry(path).or_default().push(visit);
+    }
+}
+
 impl crate::classify::PlatformVisit {
     fn member_name(&self) -> String {
         let mut name = format!("visit_{}_{}", self.factory.trim_start_matches("r#"), self.listing.trim_start_matches("r#"));
@@ -1088,7 +1123,7 @@ fn service_name(classifier: &Classifier<'_>) -> String {
 
 #[derive(Clone, Copy)]
 enum Continuation<'a> {
-    Visit(&'a str, &'a Type),
+    Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type },
     Terminal(&'a Function),
 }
 
@@ -1585,6 +1620,23 @@ impl Emitter<'_> {
         })
     }
 
+    /// Already emitted service roots and reserved native names, including secondary wrappers.
+    fn prior_service_names(&self, functions: &[Function], decisions: &[Decision]) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+        let (items, _) = crate::manifest::items(functions, self.context.renderer, |f, kind| crate::facade_verdict(f, self.context, kind), decisions);
+        let generated = crate::manifest::generated(decisions);
+        let existing: Vec<_> = functions.iter().zip(&items).filter(|(_, i)| crate::generates(i, &generated)).map(|(f, _)| f).collect();
+        let prior = settle(self, &existing).ok()?;
+        let mut members: Vec<_> = prior.kept.values().collect();
+        let available = members.iter().filter(|m| m.place == Place::Service).map(|m| m.path.clone()).collect();
+        let additional = additional_members(self, &members).ok()?;
+        members.extend(&additional);
+        let readers = scoped::view_readers(self, &members).ok()?;
+        members.extend(&readers);
+        let others = self.alternate_members(&existing, &members).ok()?;
+        members.extend(&others);
+        Some((available, self.exported_member_names(&members).iter().map(|name| pascal(name)).collect()))
+    }
+
     /// Secondary wrappers for a root with several callable native paths.
     fn alternate_members(&self, functions: &[&Function], prior: &[&Member]) -> Result<Vec<Member>, (String, String)> {
         let mut reserved = self.exported_member_names(prior);
@@ -1710,13 +1762,15 @@ impl Emitter<'_> {
     fn visit_member(&self, declared: &Function, visit: &crate::classify::Visit) -> Result<Planned, String> {
         match visit {
             crate::classify::Visit::Listing(listing) => self.platform_visit_member(declared, listing),
-            crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some(Continuation::Visit(method, payload))),
+            crate::classify::Visit::Projected { traversal, projection, payload } => self.plan_member(declared,
+                Some(Continuation::Visit { method: traversal, projection: Some(projection), payload })),
+            crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some(Continuation::Visit { method, projection: None, payload })),
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn plan_member(&self, declared: &Function, continuation: Option<Continuation<'_>>) -> Result<Planned, String> {
-        let reader = match continuation { Some(Continuation::Visit(name, item)) => Some((name, item)), _ => None };
+        let reader = match continuation { Some(Continuation::Visit { method, projection, payload }) => Some((method, projection, payload)), _ => None };
         let terminal = match continuation { Some(Continuation::Terminal(method)) => Some(method), _ => None };
         let function = &self.context.classifier.transparent(declared);
         self.reset();
@@ -1786,10 +1840,12 @@ impl Emitter<'_> {
         let visit = self.context.classifier.visitor_item(declared);
         let byte_item = self.context.classifier.byte_iterator_item(declared);
         let visiting = visit.is_some() || byte_item.is_some() || reader.is_some();
+        let projected = matches!(reader, Some((_, Some(_), _)));
+        let callback_param = if projected { fresh_parameter(function, "visitor".to_owned(), &[]) } else { "visitor".to_owned() };
         let mut holder_prefix = String::new();
         while self.context.classifier.handles().any(|handle| {
             let binding = format!("{holder_prefix}{}", snake(last_segment(handle)));
-            (visiting && binding == "visitor") || function.params.iter().enumerate().any(|(i, (name, _))| parameter_name(name, i) == binding)
+            (visiting && binding == callback_param) || function.params.iter().enumerate().any(|(i, (name, _))| parameter_name(name, i) == binding)
         }) {
             holder_prefix.push_str("holder_");
         }
@@ -1833,6 +1889,10 @@ impl Emitter<'_> {
                 }
             }
             let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter `{name}`: {why}"))?;
+            if projected && !matches!(&input.conv, Conv::Slice { element, borrowed: false }
+                if matches!(**element, Conv::Same | Conv::Text | Conv::Custom { borrowed: false, .. } | Conv::Parse { borrowed: false, .. })) {
+                return Err("a traversal requires owned iterator inputs before the first callback".to_owned());
+            }
             if mirror_receiver && let Conv::Mirror { function: rebuild, borrowed: true, fallible } = &input.conv {
                 // Keep the receiver and any other shared mirror inputs usable by the caller after this call.
                 declarations.push(format!("{name}: &{}", input.ffi));
@@ -1872,7 +1932,7 @@ impl Emitter<'_> {
             let name = if keyed.key.is_some() { format!("{prefix}_key") } else { raw(&prefix) };
             let holder_name = format!("{holder_prefix}{accessor}");
             let mut reserved = vec![service, holder_name.as_str()];
-            if visiting { reserved.push("visitor"); }
+            if visiting { reserved.push(&callback_param); }
             let parameter = fresh_parameter(function, name, &reserved);
             let key = if keyed.key.is_some() {
                 let key = self.key_input(keyed).map_err(|why| format!("receiver: {why}"))?;
@@ -1924,20 +1984,29 @@ impl Emitter<'_> {
         } else {
             let unit = Type::Tuple(Vec::new());
             let base = if method { member_name } else { free_name(&function.path, mirror_member || terminal_move) };
-            let name = if let Some((method, _)) = reader { format!("visit_{base}_{}", method.trim_start_matches("r#")) }
+            let name = if let Some((method, projection, _)) = reader {
+                let mut name = format!("visit_{base}_{}", method.trim_start_matches("r#"));
+                if let Some(projection) = projection { name.push('_'); name.push_str(projection.trim_start_matches("r#")); }
+                name
+            }
                 else if let Some(end) = terminal { format!("{}_{}", base.trim_start_matches("r#"), end.name.trim_start_matches("r#")) }
                 else if visiting { format!("visit_{base}") } else { escaped(&base) };
             *self.current.borrow_mut() = (base, item_path(&function.path).to_owned());
-            let (returns, value) = if let Some((method, token)) = reader {
-                setup.push(format!("let mut platform = {call};"));
-                let traversal = format!("platform.{}().map_err(runtime::error)?", raw(method));
-                let (callback, returns, value) = self.visitor_output(function, token, "token", true, &traversal)?;
-                declarations.push(format!("visitor: {callback}"));
+            let (returns, value) = if let Some((method, projection, token)) = reader {
+                let (traversal, payload) = if let Some(projection) = projection {
+                    // Keep a temporary receiver alive for the entire visit expression.
+                    (format!("{call}.{}().map_err(runtime::error)?", raw(method)), format!("token.{}()", raw(projection)))
+                } else {
+                    setup.push(format!("let mut platform = {call};"));
+                    (format!("platform.{}().map_err(runtime::error)?", raw(method)), "token".to_owned())
+                };
+                let (callback, returns, value) = self.visitor_output(function, token, &payload, projection.is_none(), &traversal, &callback_param)?;
+                declarations.push(format!("{callback_param}: {callback}"));
                 (returns, value)
             } else if let Some(end) = terminal {
                 self.terminal_output(function, end, &call, &holder_prefix, &mut declarations, &mut setup)?
             } else if let Some((token, optional)) = visit {
-                let (callback, returns, value) = self.visitor_output(function, token, "token", optional, &call)?;
+                let (callback, returns, value) = self.visitor_output(function, token, "token", optional, &call, "visitor")?;
                 declarations.push(format!("visitor: {callback}"));
                 (returns, value)
             } else if let Some(item) = byte_item {
@@ -2130,7 +2199,7 @@ impl Emitter<'_> {
     }
 
     /// Copies one item before the next iteration. A false callback result stops pulling the source.
-    fn visitor_output(&self, function: &Function, token: &Type, payload: &str, optional: bool, call: &str) -> Result<(String, String, String), String> {
+    fn visitor_output(&self, function: &Function, token: &Type, payload: &str, optional: bool, call: &str, callback_param: &str) -> Result<(String, String, String), String> {
         let (mirror, converted) = self.output(function, token, payload)?;
         let mut callback = format!("{mirror}Visitor");
         let mut suffix = 2;
@@ -2139,7 +2208,7 @@ impl Emitter<'_> {
             suffix += 1;
         }
         self.requirements.borrow_mut().visitor = Some((callback.clone(), mirror));
-        let visit = |iter: &str| format!("visit_items({iter}, |token| Ok({converted}), |item| visitor.call(item))");
+        let visit = |iter: &str| format!("visit_items({iter}, |token| Ok({converted}), |item| {callback_param}.call(item))");
         let (returns, value) = if optional {
             ("ffi::Option<bool>", format!("ffi::Option::from({call}.map(|iter| {}).transpose()?)", visit("iter")))
         } else {
@@ -2153,7 +2222,7 @@ impl Emitter<'_> {
         let name = visit.member_name();
         *self.current.borrow_mut() = (name.clone(), function.path.clone());
         let payload = format!("token.{}", raw(&visit.field));
-        let (callback, returns, value) = self.visitor_output(function, &visit.payload, &payload, false, "iter")?;
+        let (callback, returns, value) = self.visitor_output(function, &visit.payload, &payload, false, "iter", "visitor")?;
         let owner = snake(last_segment(&visit.owner));
         let mut params = vec!["&self".to_owned()];
         let mut setup = Vec::new();

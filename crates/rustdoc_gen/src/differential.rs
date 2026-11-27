@@ -81,6 +81,22 @@ fn main() {
             }
         }
     }
+    for (route, seeds) in [(0, vec![]), (1, vec![]), (2, vec![]), (2, vec![3,13,8]), (2, vec![23]), (2, vec![8,99])] {
+        for limit in [0,1,2] {
+            if seeds.contains(&99) && limit != 1 { continue; }
+            let keyed = repo.find(2).unwrap();
+            let shelf = match route { 0 => repo.catalog(), 1 => keyed.catalog(), _ => repo.catalog_for(seeds.iter().copied().map(demo::Bits)) };
+            let mut rows = Vec::new();
+            let state = match shelf.read_all() {
+                Err(_) => "open-error",
+                Ok(mut iter) => if iter.all(|r| {
+                    rows.push(r.map_or_else(|e| format!("!{e}"), |r| r.into_contents().names[0].clone()));
+                    limit == 0 || rows.len() < limit
+                }) { "done" } else { "stop" }
+            };
+            println!("catalog={state}/{}", rows.join("|"));
+        }
+    }
     let captured = repo.config();
     let original = captured.serial();
     let fresh = repo.config();
@@ -632,6 +648,40 @@ static class Program
                 } catch (EnumException<Error>) { Console.WriteLine("entry-labels=error"); }
             }
         }
+        foreach (var (catalogRoute, catalogSeeds) in new (int, uint[])[] {
+            (0, []), (1, []), (2, []), (2, [3,13,8]), (2, [23]), (2, [8,99]) })
+        foreach (int catalogLimit in new[] { 0, 1, 2 })
+        {
+            if (catalogSeeds.Contains(99u) && catalogLimit != 1) continue;
+            using var catalogOwner = Repo.Open(path);
+            var catalogInputs = (uint[])catalogSeeds.Clone();
+            using var catalogSlice = catalogInputs.Slice();
+            var catalogRows = new List<ResultListingUtf8String>();
+            string catalogState;
+            bool CollectCatalog(ResultListingUtf8String row) {
+                catalogRows.Add(row);
+                Array.Fill(catalogInputs, 42u);
+                return catalogLimit == 0 || catalogRows.Count < catalogLimit;
+            }
+            try {
+                bool completed = catalogRoute switch {
+                    0 => catalogOwner.VisitCatalogReadAllIntoContents(CollectCatalog),
+                    1 => catalogOwner.VisitItemCatalogReadAllIntoContents(2, CollectCatalog),
+                    _ => catalogOwner.VisitCatalogForReadAllIntoContents(catalogSlice, CollectCatalog)
+                };
+                catalogState = completed ? "done" : "stop";
+            } catch (EnumException<Error>) { catalogState = "open-error"; }
+            catalogOwner.Dispose();
+            catalogSlice.Dispose();
+            var catalogText = new List<string>();
+            foreach (var row in catalogRows) using (row) {
+                if (row.IsErr) { catalogText.Add("!" + row.AsErr().String); continue; }
+                using var catalogLabel = row.AsOk().names[0];
+                catalogText.Add(catalogLabel.String);
+            }
+            Console.WriteLine($"catalog={catalogState}/{string.Join("|", catalogText)}");
+        }
+        if (repo.VisitReservedCatalogReadAllIntoContents() != 41) throw new InvalidOperationException("catalog name collision");
         ConfigScope oldConfig = default;
         using (var other = Repo.Open(path))
         {

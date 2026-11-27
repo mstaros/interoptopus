@@ -1103,6 +1103,11 @@ fn reader_iterator_bounds(krate: &Crate, renderer: &Renderer, implementation: &I
     surface::general_receiver(krate, &general, source).then_some(required)
 }
 
+fn consuming_no_args(f: &Function) -> bool {
+    f.dependency_builder_candidate() && f.deref_owner.is_none() && f.params.is_empty() && f.generics.is_empty()
+        && f.consts.is_empty() && !f.has_other_bounds
+}
+
 /// The native factory and the public record field delivered to the visitor.
 #[derive(Clone, Debug)]
 pub struct PlatformVisit {
@@ -1119,6 +1124,7 @@ pub struct PlatformVisit {
 pub enum Visit {
     Listing(PlatformVisit),
     Reader { method: String, payload: Type },
+    Projected { traversal: String, projection: String, payload: Type },
 }
 
 /// Classifies surface functions against a type map and exclusion rules.
@@ -1277,7 +1283,7 @@ impl<'a> Classifier<'a> {
                     lowered.params.clear();
                     listing.payload.clone()
                 }
-                Visit::Reader { payload, .. } => payload.clone(),
+                Visit::Reader { payload, .. } | Visit::Projected { payload, .. } => payload.clone(),
             });
         }
         if allow_visitor && let Some(item) = self.byte_iterator_item(function).or_else(|| self.visitor_item(function).map(|(item, _)| item)) {
@@ -1433,6 +1439,60 @@ impl<'a> Classifier<'a> {
                 self.value(&payload, factory, Position::Output).ok()?;
                 Some(Visit::Reader { method: r.name.clone(), payload })
             }).collect()
+    }
+
+    /// A shared factory may accept owned tips. Any collection must be materialized before a callback.
+    pub(crate) fn walk_platform(&self, factory: &Function) -> Option<String> {
+        if factory.receiver != Receiver::Shared || !factory.dependency_method() || factory.deref_owner.is_some()
+            || !matches!(self.owner_mapping(factory), Some(Mapping::Handle | Mapping::Keyed(_))) { return None; }
+        match factory.params.as_slice() {
+            [] => {}
+            [(_, Type::ImplTrait(bounds))] => {
+                let [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }] = bounds.as_slice() else { return None };
+                let GenericArgs::AngleBracketed { args, constraints } = trait_.args.as_deref()? else { return None };
+                if !generic_params.is_empty() || self.renderer.path(trait_) != INTO_ITERATOR || !args.is_empty()
+                    || constraints.len() != 1 || constraints[0].args.is_some() { return None; }
+                match iterator_item(trait_)? {
+                    Type::Primitive(_) => {}
+                    Type::ImplTrait(inner) => {
+                        let [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }] = inner.as_slice() else { return None };
+                        let [GenericArg::Type(Type::ResolvedPath(ty))] = plain_args(trait_)? else { return None };
+                        if !generic_params.is_empty() || self.renderer.path(trait_) != INTO || !matches!(plain_args(ty), Some([]))
+                            || !self.implementations.is_concrete_value(&self.renderer.path(ty)) { return None; }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        let Type::ResolvedPath(platform) = self.resolve_type(factory.output.as_ref()?) else { return None };
+        let path = self.renderer.path(&platform);
+        (self.mapping(&path).is_none() && self.implementations.has_lifetime(&path)
+            && matches!(plain_args(&platform), Some([GenericArg::Lifetime(lt)]) if lt != "'static")).then_some(path)
+    }
+
+    /// Resolves the exact Item of a documented, generally applicable Iterator implementation.
+    pub(crate) fn walk_item(&self, traversal: &Function) -> Option<String> {
+        if !consuming_no_args(traversal) { return None; }
+        let iter = self.fallible_borrowing_output(traversal)?;
+        let Type::ResolvedPath(result) = self.resolve_type(self.implementations.borrowed_iterator_items.get(&iter)?) else { return None };
+        let [GenericArg::Type(Type::ResolvedPath(item)), GenericArg::Type(error)] = plain_args(&result)? else { return None };
+        let name = self.renderer.path(item);
+        (self.renderer.path(&result) == "core::result::Result" && self.displayable_call_error(error)
+            && self.mapping(&name).is_none() && self.implementations.has_lifetime(&name)
+            && matches!(plain_args(item), Some([GenericArg::Lifetime(lt)]) if lt != "'static")).then_some(name)
+    }
+
+    /// An explicit native move into a concrete public record whose fields can all be copied.
+    pub(crate) fn walk_record(&self, projection: &Function) -> Option<Type> {
+        if !consuming_no_args(projection) { return None; }
+        let payload = self.resolve_type(projection.output.as_ref()?);
+        let Type::ResolvedPath(record) = &payload else { return None };
+        let name = self.renderer.path(record);
+        let def = self.implementations.struct_def(&name)?;
+        (matches!(plain_args(record), Some([])) && self.mapping(&name).is_none() && self.implementations.is_concrete_value(&name)
+            && !def.borrows && !def.generic && self.implementations.mirror(&name).is_some()
+            && self.value(&payload, projection, Position::Output).is_ok()).then_some(payload)
     }
 
     fn reader_token(&self, reader: &Function) -> Option<Type> {

@@ -492,6 +492,7 @@ fn classifier_for<'a>(
     facade::scoped::infer_views(&mut classifier, renderer, functions, decisions);
     facade::infer_reader_visits(&mut classifier, renderer, functions, decisions);
     facade::terminal::infer(&mut classifier, renderer, functions, decisions);
+    facade::infer_projected_visits(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -2045,7 +2046,7 @@ impl Entry<'static> {
     pub fn static_magnitude(self) -> Result<u32, std::io::Error> { self.magnitude() }
 }
 
-pub struct Shelf<'r>(&'r Repo);
+pub struct Shelf<'r>(&'r Repo, Vec<u32>);
 impl Config<'_> {
     pub fn serial(&self) -> u32 { self.serial }
 }
@@ -2059,6 +2060,43 @@ impl Repo {
     pub fn static_config(&self) -> Config<'static> { static OWNER: Repo = Repo; OWNER.config() }
 }
 pub struct AttachedListing<'r> { pub host: &'r Repo, pub contents: Listing }
+impl AttachedListing<'_> {
+    pub fn into_contents(self) -> Listing { self.contents }
+}
+impl AttachedListing<'static> {
+    pub fn static_contents(self) -> Listing { self.contents }
+}
+pub struct CatalogRows<'r> { host: &'r Repo, numbers: std::vec::IntoIter<u32> }
+impl<'r> Iterator for CatalogRows<'r> {
+    type Item = Result<AttachedListing<'r>, std::io::Error>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let n = self.numbers.next()?;
+        assert_ne!(n, 99, "read past early stop");
+        if n == 13 { return Some(Err(std::io::Error::other("damaged catalog row"))); }
+        let contents = Listing { entries: vec![], names: vec![format!("sample-{n}")] };
+        Some(Ok(AttachedListing { host: self.host, contents }))
+    }
+}
+impl<'r> Shelf<'r> {
+    pub fn read_all(self) -> Result<CatalogRows<'r>, std::io::Error> {
+        if self.1.first() == Some(&23) { return Err(std::io::Error::other("cannot open catalog")); }
+        Ok(CatalogRows { host: self.0, numbers: self.1.into_iter() })
+    }
+    pub fn opaque_rows(self) -> Result<CatalogRows<'r>, Bits> { Err(Bits(1)) }
+}
+impl Repo {
+    pub fn catalog(&self) -> Shelf<'_> { Shelf(self, vec![2, 13, 5]) }
+    pub fn catalog_for(&self, visitor: impl IntoIterator<Item = impl Into<Bits>>) -> Shelf<'_> {
+        Shelf(self, visitor.into_iter().map(|n| n.into().0).collect())
+    }
+    pub fn permanent_catalog(&'static self) -> Shelf<'static> { self.catalog() }
+    pub fn borrowed_catalog(&self, _: impl IntoIterator<Item = &'static str>) -> Shelf<'_> { self.catalog() }
+    pub fn reserved_catalog(&self) -> Shelf<'_> { self.catalog() }
+    pub fn visit_reserved_catalog_read_all_into_contents(&self) -> u32 { 41 }
+}
+impl Item<'_> {
+    pub fn catalog(&self) -> Shelf<'_> { Shelf(self.repo, vec![self.id, 13, self.id + 7]) }
+}
 pub struct ShelfRows<'s, 'r> { shelf: &'s Shelf<'r>, next: u8, first_only: bool }
 #[repr(transparent)]
 pub struct QueryBytes([u8]);
@@ -2088,7 +2126,7 @@ impl<'r> Iterator for ShelfMatches<'r, '_> {
 thread_local! { static SHELF_CLOSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 impl Repo {
     pub fn shelf(&self) -> std::io::Result<Shelf<'_>> {
-        if SHELF_CLOSED.replace(false) { Err(std::io::Error::other("shelf closed")) } else { Ok(Shelf(self)) }
+        if SHELF_CLOSED.replace(false) { Err(std::io::Error::other("shelf closed")) } else { Ok(Shelf(self, Vec::new())) }
     }
     pub fn visit_shelf_unavailable_tail(&self) -> u32 { 77 }
 }
@@ -2730,10 +2768,20 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (212, 173),
+            (216, 180),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        for factory in ["catalog", "catalog_for", "item_catalog"] {
+            assert!(source.contains(&format!("pub fn visit_{factory}_read_all_into_contents(")));
+            for blocked in ["opaque_rows_into_contents", "read_all_static_contents"] {
+                assert!(!source.contains(&format!("pub fn visit_{factory}_{blocked}(")));
+            }
+        }
+        for blocked in ["permanent_catalog", "borrowed_catalog"] {
+            assert!(!source.contains(&format!("pub fn visit_{blocked}_read_all_into_contents(")));
+        }
+        assert_eq!(source.matches("pub fn visit_reserved_catalog_read_all_into_contents(").count(), 1);
         for factory in ["sample_entry", "weighted_entry"] {
             for method in ["magnitude", "labels"] {
                 assert!(source.contains(&format!("pub fn {factory}_{method}(")));
@@ -2923,7 +2971,7 @@ impl Local {
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let previous_excludes = manifest.configuration.exclude_paths.clone();
         manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
-            "demo::Repo::sample_entry", "demo::Entry::labels"].map(str::to_owned));
+            "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
         analyze(&analysis).expect("recheck adapted visitors");
         generate(&request).expect("generate the remaining visits");
@@ -2934,17 +2982,22 @@ impl Local {
         for name in ["visit_tape_samples", "visit_item_tape_latest", "visit_item_tape_samples"] {
             assert!(!filtered.contains(&format!("pub fn {name}(")));
         }
+        assert!(!filtered.contains("pub fn visit_catalog_read_all_into_contents("));
+        assert!(!filtered.contains("pub fn visit_item_catalog_read_all_into_contents("));
         assert!(filtered.contains("pub fn weighted_entry_magnitude("));
         for name in ["sample_entry_magnitude", "sample_entry_labels", "weighted_entry_labels"] {
             assert!(!filtered.contains(&format!("pub fn {name}(")));
         }
         manifest.configuration.exclude_paths = previous_excludes;
-        manifest.configuration.exclude_paths.push("demo::Repo::shelf".into());
+        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 206);
+        assert_eq!(generated.emitted, 207);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
+        for path in ["demo::Repo::catalog", "demo::Repo::catalog_for", "demo::Item::catalog"] {
+            assert!(manifest.items.iter().any(|i| i.path == path && i.status == Status::Unresolved));
+        }
         for name in ["rows", "fragile", "unavailable", "matching"] {
             let path = format!("demo::Shelf::{name}");
             assert!(manifest.items.iter().any(|i| i.path == path && i.status == Status::Unresolved));
