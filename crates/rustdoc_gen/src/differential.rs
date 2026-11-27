@@ -81,6 +81,14 @@ fn main() {
             }
         }
     }
+    for value in [0, 2, 7] {
+        let made = demo::prepare_draft(value).map(demo::Repo::from);
+        println!("draft={}/{}", made.is_ok(), repo.draft_trace());
+        for (path, enabled) in [("", false), (".", false), ("étude", true)] {
+            let made = demo::TicketDraft::build(demo::Bits(value), path, demo::builder::Options::new().toggle(enabled)).map(demo::Repo::from);
+            println!("draft-build={}/{}", made.is_ok(), made.as_ref().unwrap_or(&repo).draft_trace());
+        }
+    }
     for (route, seeds) in [(0, vec![]), (1, vec![]), (2, vec![]), (2, vec![3,13,8]), (2, vec![23]), (2, vec![8,99])] {
         let settings = if route == 2 { 0..9 } else { 0..1 };
         for (setting, limit) in settings.flat_map(|setting| [0,1,2].map(|limit| (setting, limit))) {
@@ -655,6 +663,29 @@ static class Program
                 } catch (EnumException<Error>) { Console.WriteLine("entry-labels=error"); }
             }
         }
+        foreach (uint number in new uint[] { 0, 2, 7 }) {
+            bool success;
+            try { using var child = Repo.PrepareDraftIntoRepo(number); success = true; }
+            catch (EnumException<Error>) { success = false; }
+            using var trace = repo.DraftTrace();
+            Console.WriteLine($"draft={success.ToString().ToLowerInvariant()}/{trace.String}");
+            foreach (var (where, enabled) in new[] { ("", false), (".", false), ("étude", true) }) {
+                using var location = Encoding.UTF8.GetBytes(where).Slice();
+                using var options = BuilderOptions.New();
+                options.Toggle(enabled);
+                try {
+                    using var child = Repo.TicketDraftBuildIntoRepo(number, location, options);
+                    using var stamp = child.DraftTrace();
+                    Console.WriteLine($"draft-build=true/{stamp.String}");
+                } catch (EnumException<Error>) {
+                    using var stamp = repo.DraftTrace();
+                    Console.WriteLine($"draft-build=false/{stamp.String}");
+                }
+                try { options.Value(); throw new InvalidOperationException("factory input remained live"); }
+                catch (ObjectDisposedException) { }
+            }
+        }
+        if (repo.ReservedDraftIntoRepo() != 71) throw new InvalidOperationException("factory conversion name collision");
         foreach (var (catalogRoute, catalogSeeds) in new (int, uint[])[] {
             (0, []), (1, []), (2, []), (2, [3,13,8]), (2, [23]), (2, [8,99]) })
         foreach (var setting in Enumerable.Range(0, catalogRoute == 2 ? 9 : 1))

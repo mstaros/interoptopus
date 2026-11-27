@@ -53,6 +53,8 @@ pub struct Function {
     pub generics: BTreeMap<String, Vec<GenericBound>>,
     /// Lifetime or where-clause obligations that the facade has yet to prove for its input.
     pub has_other_bounds: bool,
+    /// A named factory input that can use the identity `TryInto<T, Error = Infallible>`.
+    pub factory_identity: Option<(usize, Type)>,
     /// Generic inputs whose concrete type can be chosen independently of the other bounds.
     pub independent_inputs: Vec<bool>,
     /// Declared const generic parameters and their types; the facade has no value for them.
@@ -299,6 +301,9 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer, facts: Option<&Imple
     // Bounds on Self or an impl parameter can specialize a method even on a general impl.
     let scoped_receiver = local_borrow && (text_bound || function.generics.where_predicates.iter().all(|predicate| matches!(predicate,
         WherePredicate::BoundPredicate { type_: Type::Generic(name), generic_params, .. } if generic_params.is_empty() && generics.contains_key(name))));
+    let factory_identity = if receiver == Receiver::None {
+        facts.and_then(|facts| factory_identity(function, params, &generics, renderer, facts))
+    } else { None };
     Some(Function {
         path: format!("{prefix}::{name}"),
         name,
@@ -315,6 +320,7 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer, facts: Option<&Imple
         has_other_bounds: bounded_lifetimes || (!text_bound && function.generics.where_predicates.iter().any(|predicate| {
             !matches!(predicate, WherePredicate::BoundPredicate { type_: Type::Generic(_), generic_params, .. } if generic_params.is_empty())
         })),
+        factory_identity,
         independent_inputs,
         consts: const_generics(function),
         deprecated: item.deprecation.is_some(),
@@ -356,6 +362,33 @@ fn proven_text_bound(
         found_from = true;
     }
     found_from.then_some(())
+}
+
+/// Choose the owned T itself for a sole named `V: TryInto<T, Error = E>`. Every
+/// concrete obligation on `E` must accept `Infallible` with an unconditional `From` impl.
+fn factory_identity(f: &rustdoc_types::Function, params: &[(String, Type)], generics: &BTreeMap<String, Vec<GenericBound>>,
+    renderer: &Renderer, facts: &Implementations) -> Option<(usize, Type)> {
+    if generics.len() != 2 || f.generics.params.iter().any(|p| !matches!(p.kind, GenericParamDefKind::Type { .. })) { return None; }
+    let mut named = params.iter().enumerate().filter_map(|(i, (_, ty))| match ty { Type::Generic(n) => Some((i, n)), _ => None });
+    let (index, name) = named.next()?;
+    if named.next().is_some() { return None; }
+    let bound = required_trait(generics.get(name)?, "core::convert::TryInto", renderer)?;
+    let GenericArgs::AngleBracketed { args, constraints } = bound.args.as_deref()? else { return None };
+    let [GenericArg::Type(Type::ResolvedPath(target))] = args.as_slice() else { return None };
+    let [binding] = constraints.as_slice() else { return None };
+    let AssocItemConstraintKind::Equality(Term::Type(Type::Generic(error))) = &binding.binding else { return None };
+    if name == error || !generics.get(error)?.is_empty() || binding.name != "Error" || binding.args.is_some()
+        || !matches!(plain_args(target), Some([])) || !facts.is_concrete_value(&renderer.path(target)) { return None; }
+    for pred in &f.generics.where_predicates {
+        let WherePredicate::BoundPredicate { type_, bounds, generic_params } = pred else { return None };
+        if !generic_params.is_empty() { return None; }
+        if matches!(type_, Type::Generic(n) if n == name) { continue; }
+        let Type::ResolvedPath(dest) = type_ else { return None };
+        let from = required_trait(bounds, "core::convert::From", renderer)?;
+        if !matches!(plain_args(dest), Some([])) || !facts.from_infallible.contains(&renderer.path(dest))
+            || !matches!(plain_args(from), Some([GenericArg::Type(Type::Generic(e))]) if e == error) { return None; }
+    }
+    Some((index, Type::ResolvedPath(target.clone())))
 }
 
 fn required_trait<'a>(bounds: &'a [GenericBound], path: &str, renderer: &Renderer) -> Option<&'a Path> {

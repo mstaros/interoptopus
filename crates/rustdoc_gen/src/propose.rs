@@ -285,6 +285,7 @@ mod tests {
             output,
             generics: BTreeMap::new(),
             has_other_bounds: false,
+            factory_identity: None,
             independent_inputs: Vec::new(),
             consts: Vec::new(),
             deprecated: false,

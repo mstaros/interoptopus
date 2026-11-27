@@ -493,6 +493,7 @@ fn classifier_for<'a>(
     facade::infer_reader_visits(&mut classifier, renderer, functions, decisions);
     facade::terminal::infer(&mut classifier, renderer, functions, decisions);
     facade::infer_projected_visits(&mut classifier, renderer, functions, decisions);
+    facade::infer_from_factories(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -1035,6 +1036,54 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
 "#;
 
     const OWNED_DEMO: &str = r#"
+impl From<std::convert::Infallible> for Bits {
+    fn from(never: std::convert::Infallible) -> Self { match never {} }
+}
+
+pub struct TicketDraft(std::rc::Rc<u32>);
+thread_local! { static DRAFT_COUNTS: std::cell::Cell<(u32,u32,u32)> = const { std::cell::Cell::new((0,0,0)) }; }
+impl Drop for TicketDraft {
+    fn drop(&mut self) {
+        let (last, moved, dropped) = DRAFT_COUNTS.get();
+        DRAFT_COUNTS.set((last, moved, dropped + 1));
+    }
+}
+impl From<TicketDraft> for Repo {
+    fn from(draft: TicketDraft) -> Self {
+        let (_, moved, dropped) = DRAFT_COUNTS.get();
+        DRAFT_COUNTS.set((*draft.0, moved + 1, dropped));
+        Repo
+    }
+}
+impl From<TicketDraft> for Bits {
+    fn from(draft: TicketDraft) -> Self { Self(*draft.0) }
+}
+pub fn prepare_draft(value: u32) -> std::io::Result<TicketDraft> {
+    let draft = TicketDraft(std::rc::Rc::new(value));
+    if value == 0 { Err(std::io::Error::other("empty draft")) } else { Ok(draft) }
+}
+impl TicketDraft {
+    pub fn build<V,E>(value: V, path: impl AsRef<std::path::Path>, options: builder::Options) -> std::io::Result<Self>
+    where V: TryInto<Bits,Error=E>, Bits: From<E> {
+        let value = value.try_into().map_err(|e| { let _ = Bits::from(e); std::io::Error::other("invalid value") })?;
+        if path.as_ref().as_os_str().is_empty() { return Err(std::io::Error::other("empty path")); }
+        prepare_draft(value.0 + u32::from(options.value()))
+    }
+}
+pub fn reserved_draft(value: u32) -> std::io::Result<TicketDraft> { prepare_draft(value) }
+pub fn borrowed_draft(draft: &TicketDraft) -> std::io::Result<&TicketDraft> { Ok(draft) }
+pub fn restricted_draft<V,E>(value: V) -> std::io::Result<TicketDraft>
+where V: TryInto<Bits,Error=E>, Name: From<E> {
+    prepare_draft(value.try_into().map_err(|e| { let _ = Name::from(e); std::io::Error::other("invalid value") })?.0)
+}
+impl Repo {
+    pub fn reserved_draft_into_repo(&self) -> u32 { 71 }
+    pub fn draft_trace(&self) -> String {
+        let (last, moved, dropped) = DRAFT_COUNTS.get();
+        format!("{last}/{moved}/{dropped}")
+    }
+}
+
 pub struct Window<'a>(&'a [u8]);
 impl<'a> From<Window<'a>> for schema::Key {
     fn from(value: Window<'a>) -> Self { Self(value.0.iter().rev().copied().collect()) }
@@ -2548,6 +2597,16 @@ impl Local {
         for path in ["demo::take_window", "demo::borrowed_window", "demo::typed_window", "demo::permanent_window", "demo::permanent_small", "demo::mutable_small"] {
             assert_eq!(status(path), Status::Unresolved, "{path}");
         }
+        for name in ["demo::prepare_draft", "demo::TicketDraft::build"] {
+            assert_eq!(status(name), Status::Ready, "owned factory {name}");
+        }
+        let ambiguous = root.join("draft-targets.json");
+        let mut trial = manifest.clone();
+        trial.configuration.type_map.insert("demo::Bits".into(), Mapping::Handle);
+        trial.write(&ambiguous).unwrap();
+        analyze(&AnalyzeRequest { rustdoc_json: rustdoc_json.clone(), manifest: Some(ambiguous.clone()), dependency_json: deps.clone(), probe: None }).unwrap();
+        assert_eq!(Manifest::read(&ambiguous).unwrap().items.iter().find(|i| i.path == "demo::prepare_draft").unwrap().status,
+            Status::Unresolved, "both mapped handles implement From<TicketDraft>");
         for (label, only_static) in [("ambiguous", false), ("specialized", true)] {
             let path = root.join(format!("{label}.json"));
             let mut trial = manifest.clone();
@@ -2786,10 +2845,17 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (221, 182),
+            (225, 185),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        assert!(source.contains("pub fn prepare_draft_into_repo("));
+        assert!(source.contains("pub fn ticket_draft_build_into_repo("));
+        assert!(source.contains("<demo::Repo as std::convert::From<_>>::from"));
+        assert_eq!(source.matches("pub fn reserved_draft_into_repo(").count(), 1);
+        for name in ["restricted_draft", "borrowed_draft"] {
+            assert!(!source.contains(&format!("pub fn {name}_into_repo(")));
+        }
         for factory in ["catalog", "catalog_for", "item_catalog"] {
             assert!(source.contains(&format!("pub fn visit_{factory}_read_all_into_contents(")));
             for blocked in ["opaque_rows_into_contents", "read_all_static_contents"] {
@@ -3029,7 +3095,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 208);
+        assert_eq!(generated.emitted, 212);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
         for path in ["demo::Repo::catalog", "demo::Repo::catalog_for", "demo::Item::catalog", "demo::Shelf::backwards", "demo::Shelf::reverse_if", "demo::Shelf::select_mode", "demo::Shelf::omit"] {
             assert!(manifest.items.iter().any(|i| i.path == path && i.status == Status::Unresolved));

@@ -455,6 +455,8 @@ pub struct Implementations {
     default_types: BTreeSet<String>,
     /// Opaque source values and their concrete `From` destinations, with public Rust paths.
     from_opaque: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    /// Concrete destinations of unconditional From<Infallible> implementations.
+    pub(crate) from_infallible: BTreeSet<String>,
     /// Sources that can borrow any incoming byte slice through a direct From implementation.
     borrowed_byte_views: BTreeSet<String>,
     /// Opaque targets and their unconditional parsers, indexed by the borrowed source.
@@ -473,8 +475,8 @@ pub struct Implementations {
     flag_bits: BTreeMap<String, String>,
     /// Types declared with generic parameters, and whether any of those are lifetimes.
     generic_types: BTreeMap<String, bool>,
-    /// Nominal value types whose defining document declares no generic parameters.
-    concrete_types: BTreeSet<String>,
+    /// Nominal types without generic parameters and their public paths in the defining crate, when reachable.
+    concrete_types: BTreeMap<String, Option<String>>,
     /// The crates whose rustdoc JSON was added, so their trait implementations are known.
     crates: BTreeSet<String>,
     /// Public enums by canonical path.
@@ -592,7 +594,7 @@ impl Implementations {
                         let borrows = generics.params.iter().any(|param| matches!(param.kind, GenericParamDefKind::Lifetime { .. }));
                         self.generic_types.insert(summary.path.join("::"), borrows);
                     } else if summary.crate_id == 0 {
-                        self.concrete_types.insert(summary.path.join("::"));
+                        self.concrete_types.insert(summary.path.join("::"), public_paths.get(&item.id).cloned());
                     }
                     if summary.crate_id == 0 && generics.params.iter().all(|p| matches!(p.kind, GenericParamDefKind::Type { .. }))
                         && thread_safe_definition(krate, &renderer, item.id, impls, generics.params.len())
@@ -612,6 +614,14 @@ impl Implementations {
         }
         let implementer = renderer.ty(&implementation.for_);
         let trait_path = renderer.path(trait_);
+        if trait_path == "core::convert::From" && !implementation.is_synthetic && implementation.blanket_impl.is_none()
+            && implementation.generics.params.is_empty() && implementation.generics.where_predicates.is_empty()
+            && let Some([GenericArg::Type(Type::ResolvedPath(source))]) = plain_args(trait_)
+            && renderer.path(source) == "core::convert::Infallible" && matches!(plain_args(source), Some([]))
+            && let Type::ResolvedPath(dest) = &implementation.for_ && matches!(plain_args(dest), Some([]))
+        {
+            self.from_infallible.insert(renderer.path(dest));
+        }
         if !implementation.is_synthetic && implementation.blanket_impl.is_none()
             && implementation.generics.params.is_empty() && implementation.generics.where_predicates.is_empty()
             && matches!(plain_args(trait_), Some([]))
@@ -731,7 +741,7 @@ impl Implementations {
     }
 
     pub(crate) fn is_concrete_value(&self, path: &str) -> bool {
-        self.concrete_types.contains(path)
+        self.concrete_types.contains_key(path)
     }
 
     fn add_struct(&mut self, krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struct, canonical: String, public: &str) {
@@ -993,6 +1003,11 @@ impl Implementations {
         self.path_from_root(public)
     }
 
+    /// A concrete type reached through a public path, regardless of how its fields are represented.
+    pub(crate) fn concrete_public_path(&self, canonical: &str) -> Option<String> {
+        self.path_from_root(self.concrete_types.get(canonical)?.as_deref()?)
+    }
+
     fn path_from_root(&self, public: &str) -> Option<String> {
         let (krate, rest) = public.split_once("::")?;
         if Some(krate) == self.root.as_deref() {
@@ -1023,7 +1038,7 @@ impl Implementations {
 
     #[cfg(test)]
     pub(crate) fn with_concrete_types(mut self, paths: &[&str]) -> Self {
-        self.concrete_types.extend(paths.iter().map(|path| (*path).to_owned()));
+        self.concrete_types.extend(paths.iter().map(|path| ((*path).to_owned(), Some((*path).to_owned()))));
         self
     }
 
@@ -1143,6 +1158,8 @@ pub struct Classifier<'a> {
     pub(crate) collected_paths: BTreeSet<String>,
     /// Existing shared factories that can supply each consuming method's receiver in one call.
     pub(crate) terminal_factories: BTreeMap<String, Vec<Function>>,
+    /// Public native destination of an explicitly converted factory result.
+    pub(crate) from_factories: BTreeMap<String, String>,
     pub(crate) scopes: BTreeMap<String, crate::facade::scoped::Method>,
     pub(crate) platform_visits: BTreeMap<String, Vec<Visit>>,
     exclude_paths: &'a [String],
@@ -1162,7 +1179,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), scopes: BTreeMap::new(), terminal_factories: BTreeMap::new(), platform_visits: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), scopes: BTreeMap::new(), terminal_factories: BTreeMap::new(), from_factories: BTreeMap::new(), platform_visits: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -1270,7 +1287,7 @@ impl<'a> Classifier<'a> {
         if let Some(prefix) = self.exclude_paths.iter().find(|prefix| is_under(&function.path, prefix) || declared.as_ref().is_some_and(|p| is_under(p, prefix))) {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::ExcludedPath, prefix.clone())] };
         }
-        if self.terminal_factories.contains_key(&function.path)
+        if self.from_factories.contains_key(&function.path) || self.terminal_factories.contains_key(&function.path)
             || matches!(self.platform_visits.get(&function.path).and_then(|v| v.first()), Some(Visit::Projected { factory: Some(_), .. })) {
             // The full call, including the selected factory, passed the normal argument and output lowerers.
             return Verdict { class: Class::Automatic, reasons: Vec::new() };
@@ -1441,6 +1458,42 @@ impl<'a> Classifier<'a> {
                 self.value(&payload, factory, Position::Output).ok()?;
                 Some(Visit::Reader { method: r.name.clone(), payload })
             }).collect()
+    }
+
+    /// A receiverless factory may move a concrete opaque success into one mapped handle.
+    pub(crate) fn converted_factory_target(&self, f: &Function) -> Option<String> {
+        if f.receiver != Receiver::None || f.header.is_unsafe || f.header.is_async || f.deprecated || f.deref_owner.is_some()
+            || !f.consts.is_empty() || !f.local_lifetimes.is_empty()
+            || ((!f.generics.is_empty() || f.has_other_bounds) && f.factory_identity.is_none()) { return None; }
+        let Type::ResolvedPath(result) = self.resolve_type(f.output.as_ref()?) else { return None };
+        let [GenericArg::Type(ok), GenericArg::Type(error)] = plain_args(&result)? else { return None };
+        if self.renderer.path(&result) != "core::result::Result" || !self.displayable_call_error(error) { return None; }
+        let source = match ok {
+            Type::ResolvedPath(path) if matches!(plain_args(path), Some([])) => self.renderer.path(path),
+            Type::Generic(n) if n == "Self" => f.owner.clone()?,
+            _ => return None,
+        };
+        let facts = self.implementations;
+        if f.owner.as_ref().is_some_and(|o| *o != source) || self.mapping(&source).is_some() || !facts.is_concrete_value(&source)
+            || self.excludes(&source) || facts.concrete_public_path(&source).is_some_and(|path| self.excludes(&path)) { return None; }
+        let mut choices = facts.from_opaque.get(&source)?.iter().filter(|(dest, _)| self.mapping(dest) == Some(Mapping::Handle));
+        let (dest, public) = choices.next()?;
+        let public = facts.path_from_root(public.as_ref()?)?;
+        if choices.next().is_some() || !facts.is_concrete_value(dest) || self.excludes(dest) || self.excludes(&public) { return None; }
+        for (i, (_, ty)) in f.params.iter().enumerate() {
+            if f.factory_identity.as_ref().is_some_and(|(arg, _)| *arg == i) { continue; }
+            match ty {
+                Type::Primitive(n) if PRIMITIVES.contains(&n.as_str()) => {}
+                Type::ResolvedPath(p) if matches!(plain_args(p), Some([])) && facts.is_concrete_value(&self.renderer.path(p)) => {}
+                Type::ImplTrait(bounds) if matches!(bounds.as_slice(),
+                    [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }]
+                    if generic_params.is_empty() && self.renderer.path(trait_) == "core::convert::AsRef"
+                        && matches!(plain_args(trait_), Some([GenericArg::Type(Type::ResolvedPath(p))])
+                            if self.renderer.path(p) == "std::path::Path" && matches!(plain_args(p), Some([])))) => {}
+                _ => return None,
+            }
+        }
+        Some(public)
     }
 
     /// A shared factory may accept owned tips. Any collection must be materialized before a callback.
@@ -3456,6 +3509,7 @@ mod tests {
             output,
             generics: BTreeMap::new(),
             has_other_bounds: false,
+            factory_identity: None,
             independent_inputs: Vec::new(),
             consts: Vec::new(),
             deprecated: false,

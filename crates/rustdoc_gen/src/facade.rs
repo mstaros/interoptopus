@@ -1131,6 +1131,28 @@ pub fn infer_projected_visits(classifier: &mut Classifier<'_>, renderer: &Render
     }
 }
 
+/// Only add an explicitly named conversion when the ordinary factory has no binding.
+pub fn infer_from_factories(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+    let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    for f in functions {
+        if decided.contains(f.path.as_str()) || classifier.excludes(&f.path)
+            || f.owner.as_ref().is_some_and(|o| classifier.excludes(&format!("{o}::{}", f.name))) { continue; }
+        let Some(dest) = classifier.converted_factory_target(f) else { continue };
+        if emitter.callable_member(f).is_some() { continue; }
+        if let Ok(Planned::Member(member)) = emitter.converted_factory_member(f, &dest) {
+            let name = pascal(&format!("{}_{}", native_service_prefix(&emitter.service), member.name));
+            candidates.entry(name).or_default().push((f.path.clone(), dest));
+        }
+    }
+    if candidates.is_empty() { return; }
+    let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+    classifier.from_factories = candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name))
+        .flat_map(|(_, group)| group).collect();
+}
+
 impl crate::classify::PlatformVisit {
     fn member_name(&self) -> String {
         let mut name = format!("visit_{}_{}", self.factory.trim_start_matches("r#"), self.listing.trim_start_matches("r#"));
@@ -1691,6 +1713,9 @@ impl Emitter<'_> {
     }
 
     fn member(&self, declared: &Function) -> Result<Planned, String> {
+        if let Some(dest) = self.context.classifier.from_factories.get(&declared.path) {
+            return self.converted_factory_member(declared, dest);
+        }
         if let Some(visit) = self.context.classifier.platform_visits.get(&declared.path).and_then(|visits| visits.first()) {
             return self.visit_member(declared, visit);
         }
@@ -1788,6 +1813,51 @@ impl Emitter<'_> {
     fn callable_member(&self, function: &Function) -> Option<Box<Member>> {
         if self.context.classifier.classify(function).class == Class::Automatic
             && let Ok(Planned::Member(member)) = self.member(function) { Some(member) } else { None }
+    }
+
+    fn converted_factory_member(&self, f: &Function, destination: &str) -> Result<Planned, String> {
+        self.reset();
+        let mut params = Vec::new();
+        let mut setup = Vec::new();
+        let mut args = Vec::new();
+        let mut consuming = Vec::new();
+        for (i, (param, ty)) in f.params.iter().enumerate() {
+            let name = parameter_name(param, i);
+            let identity = f.factory_identity.as_ref().filter(|(index, _)| *index == i);
+            let ty = identity.map_or(ty, |(_, target)| target);
+            let input = self.input(f, ty)?;
+            let mut value = argument(&name, &input.conv, "self", "", &mut setup);
+            match &input.conv {
+                Conv::OwnedMove if consuming.is_empty() && identity.is_none() => {
+                    // The by-value input transfers on entry, even if another input fails to convert.
+                    consuming.push(name.clone());
+                    let local = fresh_parameter(f, "moved_".into(), &[]);
+                    setup.insert(0, format!("let {local} = {value};"));
+                    value = local;
+                }
+                Conv::Same | Conv::Text | Conv::Path { borrowed: false } | Conv::Custom { borrowed: false, .. }
+                | Conv::Mirror { borrowed: false, .. } => {}
+                _ => return Err("factory argument needs an owned native input".into()),
+            }
+            if identity.is_some() {
+                let Type::ResolvedPath(target) = ty else { return Err("identity argument needs a concrete target".into()) };
+                let target = self.context.classifier.implementations().concrete_public_path(&self.context.renderer.path(target))
+                    .ok_or("identity target has no public Rust path")?;
+                value = format!("std::convert::identity::<{}>({value})", rust_path(&target));
+            }
+            params.push(format!("{name}: {}", input.ffi));
+            args.push(value);
+        }
+        let owner = f.owner_public.as_deref().map(|p| format!("{}_", snake(last_segment(p)))).unwrap_or_default();
+        let name = format!("{owner}{}_into_{}", snake(&f.name), snake(last_segment(destination)));
+        let factory = rust_path(item_path(&f.path));
+        let call = format!("{factory}({}).map(<{} as std::convert::From<_>>::from)", args.join(", "), rust_path(destination));
+        let result = FactoryResult { fallible: true, optional: false, cloned: false };
+        let (returns, value) = result.wrap(&call, &format!("runtime::{}::from", self.service), self.scope_identity_field(Place::Service));
+        let requirements = self.requirements.take();
+        let source = wrapper(Place::Service, &f.path, &name, &params, returns, &consuming, &setup, &value, &requirements);
+        Ok(Planned::Member(Box::new(Member { place: Place::Service, name, rank: 29, path: f.path.clone(), source, owned_type: None,
+            owned_inputs: self.used_owned.take(), requires_handle: false, mirrors: self.used.take(), requirements, tuples: self.tuples.take() })))
     }
 
     fn visit_member(&self, declared: &Function, visit: &crate::classify::Visit) -> Result<Planned, String> {
@@ -3939,6 +4009,7 @@ mod tests {
             output,
             generics: BTreeMap::new(),
             has_other_bounds: false,
+            factory_identity: None,
             independent_inputs: Vec::new(),
             consts: Vec::new(),
             deprecated: false,
