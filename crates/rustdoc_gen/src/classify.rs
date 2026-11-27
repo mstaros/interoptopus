@@ -1183,6 +1183,8 @@ pub struct Classifier<'a> {
     pub(crate) terminal_factories: BTreeMap<String, Vec<Function>>,
     /// Public native destination of an explicitly converted factory result.
     pub(crate) from_factories: BTreeMap<String, String>,
+    /// Each fallible keyed builder's owned input and matching read-only accessor.
+    pub(crate) builder_reads: BTreeMap<String, (Type, Function)>,
     pub(crate) scopes: BTreeMap<String, crate::facade::scoped::Method>,
     pub(crate) platform_visits: BTreeMap<String, Vec<Visit>>,
     exclude_paths: &'a [String],
@@ -1202,7 +1204,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), scopes: BTreeMap::new(), terminal_factories: BTreeMap::new(), from_factories: BTreeMap::new(), platform_visits: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), scopes: BTreeMap::new(), terminal_factories: BTreeMap::new(), from_factories: BTreeMap::new(), builder_reads: BTreeMap::new(), platform_visits: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -1310,7 +1312,7 @@ impl<'a> Classifier<'a> {
         if let Some(prefix) = self.exclude_paths.iter().find(|prefix| is_under(&function.path, prefix) || declared.as_ref().is_some_and(|p| is_under(p, prefix))) {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::ExcludedPath, prefix.clone())] };
         }
-        if self.from_factories.contains_key(&function.path) || self.terminal_factories.contains_key(&function.path) {
+        if self.from_factories.contains_key(&function.path) || self.terminal_factories.contains_key(&function.path) || self.builder_reads.contains_key(&function.path) {
             // The full call, including the selected factory, passed the normal argument and output lowerers.
             return Verdict { class: Class::Automatic, reasons: Vec::new() };
         }
@@ -1487,7 +1489,7 @@ impl<'a> Classifier<'a> {
     pub(crate) fn converted_factory_target(&self, f: &Function) -> Option<String> {
         if f.receiver != Receiver::None || f.header.is_unsafe || f.header.is_async || f.deprecated || f.deref_owner.is_some()
             || !f.consts.is_empty() || !f.local_lifetimes.is_empty()
-            || ((!f.generics.is_empty() || f.has_other_bounds) && f.factory_identity.is_none()) { return None; }
+            || ((!f.generics.is_empty() || f.has_other_bounds) && f.owned_identity.is_none()) { return None; }
         let Type::ResolvedPath(result) = self.resolve_type(f.output.as_ref()?) else { return None };
         let [GenericArg::Type(ok), GenericArg::Type(error)] = plain_args(&result)? else { return None };
         if self.renderer.path(&result) != "core::result::Result" || !self.displayable_call_error(error) { return None; }
@@ -1504,7 +1506,7 @@ impl<'a> Classifier<'a> {
         let public = facts.path_from_root(public.as_ref()?)?;
         if choices.next().is_some() || !facts.is_concrete_value(dest) || self.excludes(dest) || self.excludes(&public) { return None; }
         for (i, (_, ty)) in f.params.iter().enumerate() {
-            if f.factory_identity.as_ref().is_some_and(|(arg, _)| *arg == i) { continue; }
+            if f.owned_identity.as_ref().is_some_and(|(arg, _)| *arg == i) { continue; }
             match ty {
                 Type::Primitive(n) if PRIMITIVES.contains(&n.as_str()) => {}
                 Type::ResolvedPath(p) if matches!(plain_args(p), Some([])) && facts.is_concrete_value(&self.renderer.path(p)) => {}
@@ -1517,6 +1519,36 @@ impl<'a> Classifier<'a> {
             }
         }
         Some(public)
+    }
+
+    /// A general keyed move taking one owned data value and returning the same concrete Self on success.
+    pub(crate) fn keyed_builder_input(&self, f: &Function) -> Option<Type> {
+        if f.receiver != Receiver::Value || f.deprecated || f.header.is_async || f.header.is_unsafe || f.deref_owner.is_some()
+            || !f.consts.is_empty() || !f.local_lifetimes.is_empty() || !matches!(self.owner_mapping(f), Some(Mapping::Keyed(keyed)) if keyed.key.is_some()) { return None; }
+        let [(_, param)] = f.params.as_slice() else { return None };
+        let ty = match (&f.owned_identity, param) {
+            (Some((0, target)), Type::Generic(_)) => target,
+            (None, Type::ResolvedPath(_)) if f.scoped_receiver && !f.has_other_bounds && f.generics.is_empty() => param,
+            _ => return None,
+        };
+        let Type::ResolvedPath(input) = ty else { return None };
+        let name = self.renderer.path(input);
+        if !matches!(plain_args(input), Some([])) || !self.implementations.is_concrete_value(&name)
+            || !self.mapping(&name).is_some_and(|mapping| mapping.is_data()) { return None; }
+        let Type::ResolvedPath(result) = self.resolve_type(f.output.as_ref()?) else { return None };
+        let [GenericArg::Type(Type::Generic(ok)), GenericArg::Type(error)] = plain_args(&result)? else { return None };
+        (ok == "Self" && self.renderer.path(&result) == "core::result::Result" && self.displayable_call_error(error)).then(|| ty.clone())
+    }
+
+    /// An existing getter yields an optional shared reference to exactly the value the builder accepted.
+    pub(crate) fn reads_builder_input(&self, f: &Function, target: &Type) -> bool {
+        if f.receiver != Receiver::Shared || !f.dependency_method() || f.deref_owner.is_some() || f.params.len() > 1
+            || !f.params.iter().all(|(_, ty)| !matches!(ty, Type::BorrowedRef { .. }) && self.dependency_reader_input(ty)) { return false; }
+        let Some(Type::ResolvedPath(option)) = f.output.as_ref() else { return false };
+        let Some([GenericArg::Type(Type::BorrowedRef { lifetime, is_mutable: false, type_ })]) = plain_args(option) else { return false };
+        let (Type::ResolvedPath(value), Type::ResolvedPath(input)) = (type_.as_ref(), target) else { return false };
+        self.renderer.path(option) == "core::option::Option" && lifetime.as_deref().is_none_or(|lt| lt == "'_")
+            && matches!(plain_args(value), Some([])) && self.renderer.path(value) == self.renderer.path(input)
     }
 
     /// A shared factory may accept owned tips. Any collection must be materialized before a callback.
@@ -3567,7 +3599,7 @@ mod tests {
             output,
             generics: BTreeMap::new(),
             has_other_bounds: false,
-            factory_identity: None,
+            owned_identity: None,
             independent_inputs: Vec::new(),
             consts: Vec::new(),
             deprecated: false,

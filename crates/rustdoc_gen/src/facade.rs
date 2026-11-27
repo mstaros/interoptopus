@@ -1184,6 +1184,31 @@ pub fn infer_recorders(classifier: &mut Classifier<'_>, renderer: &Renderer, fun
     }
 }
 
+/// Read an optional value from the actual keyed builder result while its native owner is alive.
+pub fn infer_keyed_builder_reads(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+    let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
+    let allowed = |f: &&Function| !decided.contains(f.path.as_str()) && !classifier.excludes(&f.path)
+        && !f.owner.as_ref().is_some_and(|owner| classifier.excludes(&format!("{owner}::{}", f.name)));
+    let builders: Vec<_> = functions.iter().filter(allowed).filter_map(|f| Some((f, classifier.keyed_builder_input(f)?))).collect();
+    if builders.is_empty() { return; }
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let Some((available, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    for (builder, input) in builders {
+        if emitter.callable_member(builder).is_some() { continue; }
+        let mut getters = functions.iter().filter(allowed).filter(|r| r.owner == builder.owner && available.contains(&r.path)
+            && classifier.reads_builder_input(r, &input));
+        let Some(getter) = getters.next() else { continue };
+        if getters.next().is_some() { continue; }
+        if let Ok(Planned::Member(member)) = emitter.plan_member(getter, Some(Continuation::BuilderRead { builder, input: &input })) {
+            let name = pascal(&format!("{}_{}", native_service_prefix(&emitter.service), member.name));
+            if !reserved.contains(&name) { candidates.entry(name).or_default().push((builder.path.clone(), (input, getter.clone()))); }
+        }
+    }
+    classifier.builder_reads = candidates.into_values().filter(|v| v.len() == 1).flatten().collect();
+}
+
 impl crate::classify::PlatformVisit {
     fn member_name(&self) -> String {
         let mut name = format!("visit_{}_{}", self.factory.trim_start_matches("r#"), self.listing.trim_start_matches("r#"));
@@ -1209,6 +1234,7 @@ fn service_name(classifier: &Classifier<'_>) -> String {
 enum Continuation<'a> {
     Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type, builder: Option<&'a Function> },
     Terminal(&'a Function),
+    BuilderRead { builder: &'a Function, input: &'a Type },
     Recorded { method: &'a Function, recorder: &'a crate::classify::Recorder },
 }
 
@@ -1745,6 +1771,9 @@ impl Emitter<'_> {
     }
 
     fn member(&self, declared: &Function) -> Result<Planned, String> {
+        if let Some((input, getter)) = self.context.classifier.builder_reads.get(&declared.path) {
+            return self.plan_member(getter, Some(Continuation::BuilderRead { builder: declared, input }));
+        }
         if let Some(dest) = self.context.classifier.from_factories.get(&declared.path) {
             return self.converted_factory_member(declared, dest);
         }
@@ -1847,6 +1876,13 @@ impl Emitter<'_> {
             && let Ok(Planned::Member(member)) = self.member(function) { Some(member) } else { None }
     }
 
+    fn owned_identity_argument(&self, ty: &Type, value: &str) -> Result<String, String> {
+        let Type::ResolvedPath(target) = ty else { return Err("identity argument needs a concrete target".into()) };
+        let target = self.context.classifier.implementations().concrete_public_path(&self.context.renderer.path(target))
+            .ok_or("identity target has no public Rust path")?;
+        Ok(format!("std::convert::identity::<{}>({value})", rust_path(&target)))
+    }
+
     fn converted_factory_member(&self, f: &Function, destination: &str) -> Result<Planned, String> {
         self.reset();
         let mut params = Vec::new();
@@ -1855,7 +1891,7 @@ impl Emitter<'_> {
         let mut consuming = Vec::new();
         for (i, (param, ty)) in f.params.iter().enumerate() {
             let name = parameter_name(param, i);
-            let identity = f.factory_identity.as_ref().filter(|(index, _)| *index == i);
+            let identity = f.owned_identity.as_ref().filter(|(index, _)| *index == i);
             let ty = identity.map_or(ty, |(_, target)| target);
             let input = self.input(f, ty)?;
             let mut value = argument(&name, &input.conv, "self", "", &mut setup);
@@ -1872,10 +1908,7 @@ impl Emitter<'_> {
                 _ => return Err("factory argument needs an owned native input".into()),
             }
             if identity.is_some() {
-                let Type::ResolvedPath(target) = ty else { return Err("identity argument needs a concrete target".into()) };
-                let target = self.context.classifier.implementations().concrete_public_path(&self.context.renderer.path(target))
-                    .ok_or("identity target has no public Rust path")?;
-                value = format!("std::convert::identity::<{}>({value})", rust_path(&target));
+                value = self.owned_identity_argument(ty, &value)?;
             }
             params.push(format!("{name}: {}", input.ffi));
             args.push(value);
@@ -1907,6 +1940,7 @@ impl Emitter<'_> {
         let reader = match continuation { Some(Continuation::Visit { method, projection, payload, .. }) => Some((method, projection, payload)), _ => None };
         let builder = match continuation { Some(Continuation::Visit { builder, .. }) => builder, _ => None };
         let terminal = match continuation { Some(Continuation::Terminal(method)) => Some(method), _ => None };
+        let builder_read = match continuation { Some(Continuation::BuilderRead { builder, input }) => Some((builder, input)), _ => None };
         let recorded = match continuation { Some(Continuation::Recorded { method, recorder }) => Some((method, recorder)), _ => None };
         let function = &self.context.classifier.transparent(declared);
         self.reset();
@@ -2060,7 +2094,12 @@ impl Emitter<'_> {
         if takes_keyed && persistent {
             return Err("takes a keyed handle, rebuilt from the handle `&mut self` changes".to_owned());
         }
-        let member_name = keyed_owner.as_ref().map_or_else(|| function.name.clone(), |(path, _)| format!("{}_{}", self.keyed_prefix(path), function.name));
+        let member_name = keyed_owner.as_ref().map_or_else(|| function.name.clone(), |(path, _)| {
+            let prefix = self.keyed_prefix(path);
+            if let Some((builder, _)) = builder_read {
+                format!("{prefix}_{}_then_{}", builder.name.trim_start_matches("r#"), function.name.trim_start_matches("r#"))
+            } else { format!("{prefix}_{}", function.name) }
+        });
         let call = if let Some((path, keyed)) = &keyed_owner {
             let accessor = snake(last_segment(&keyed.handle));
             let prefix = self.keyed_prefix(path);
@@ -2083,7 +2122,17 @@ impl Emitter<'_> {
             }
             let mutable = function.receiver == Receiver::Exclusive;
             let conv = Conv::Keyed { keyed: Box::new(keyed.clone()), key, accessor, borrowed: false, mutable };
-            let receiver = argument(&parameter, &conv, service, &holder_prefix, &mut setup);
+            let mut receiver = argument(&parameter, &conv, service, &holder_prefix, &mut setup);
+            if let Some((builder, target)) = builder_read {
+                let name = fresh_parameter(function, parameter_name(&builder.params[0].0, 0), &[&parameter, &holder_name]);
+                let input = self.input(builder, target)?;
+                declarations.insert(1, format!("{name}: {}", input.ffi));
+                let mut value = argument(&name, &input.conv, service, &holder_prefix, &mut setup);
+                if builder.owned_identity.is_some() { value = self.owned_identity_argument(target, &value)?; }
+                let local = fresh_parameter(function, "configured_".into(), &[&parameter, &holder_name, &name]);
+                setup.push(format!("let {local} = {receiver}.{}({value}).map_err(runtime::error)?;", raw(&builder.name)));
+                receiver = local;
+            }
             format!("{receiver}.{}({})", raw(&function.name), arguments.join(", "))
         } else {
             match (method, &accessor) {
@@ -2172,8 +2221,11 @@ impl Emitter<'_> {
         if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let path = &builder.or(terminal).or_else(|| recorded.map(|(method, _)| method)).unwrap_or(function).path;
+        let path = &builder.or(terminal).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
         let mut source = wrapper(place, path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
+        if builder_read.is_some() {
+            source.insert_str(0, &format!("    /// Reads `{}` on the builder result before dropping it.\n", declared.path));
+        }
         if let Some((_, recorder)) = recorded {
             source.insert_str(0, &format!("    /// Returns `{}::{}` after a successful traversal with its default recorder.\n", recorder.public, recorder.field));
         }
@@ -2182,7 +2234,7 @@ impl Emitter<'_> {
         }
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }
@@ -4053,7 +4105,7 @@ mod tests {
             output,
             generics: BTreeMap::new(),
             has_other_bounds: false,
-            factory_identity: None,
+            owned_identity: None,
             independent_inputs: Vec::new(),
             consts: Vec::new(),
             deprecated: false,

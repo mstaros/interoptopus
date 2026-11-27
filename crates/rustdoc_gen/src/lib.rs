@@ -495,6 +495,7 @@ fn classifier_for<'a>(
     facade::infer_projected_visits(&mut classifier, renderer, functions, decisions);
     facade::infer_from_factories(&mut classifier, renderer, functions, decisions);
     facade::infer_recorders(&mut classifier, renderer, functions, decisions);
+    facade::infer_keyed_builder_reads(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -773,7 +774,7 @@ mod inner {
         }
 
         pub fn find(&self, id: u32) -> Option<crate::Item<'_>> {
-            (id != 0).then_some(crate::Item { id, repo: self })
+            (id != 0).then_some(crate::Item { id, repo: self, observed: crate::Bits(id) })
         }
 
         pub fn mode(&self) -> crate::mode::Mode {
@@ -1008,6 +1009,7 @@ pub use util::version;
 pub struct Item<'a> {
     id: u32,
     repo: &'a Repo,
+    observed: Bits,
 }
 
 impl Item<'_> {
@@ -1037,6 +1039,38 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
 "#;
 
     const OWNED_DEMO: &str = r#"
+impl Item<'_> {
+    pub fn sample(&self, slot: bool) -> Option<&Bits> { slot.then_some(&self.observed) }
+    pub fn default_sample(&self) -> Option<&Bits> { Some(&self.observed) }
+
+    pub fn with_sample<V, E>(mut self, slot: V) -> std::io::Result<Self>
+    where V: TryInto<Bits, Error = E>, Bits: From<E> {
+        let v = slot.try_into().map_err(|e| { let _ = Bits::from(e); std::io::Error::other("invalid sample") })?;
+        if v.0 == 0 { return Err(std::io::Error::other("zero sample")); }
+        self.observed = Bits(self.observed.0.wrapping_add(v.0));
+        Ok(self)
+    }
+
+    pub fn scale_sample(mut self, item_key: Bits) -> std::io::Result<Self> {
+        if item_key.0 == 0 { return Err(std::io::Error::other("zero multiplier")); }
+        self.observed = Bits(self.observed.0.wrapping_mul(item_key.0));
+        Ok(self)
+    }
+
+    pub fn restricted_sample<V, E>(self, value: V) -> std::io::Result<Self>
+    where V: TryInto<Bits, Error = E>, Name: From<E> {
+        self.scale_sample(value.try_into().map_err(|e| { let _ = Name::from(e); std::io::Error::other("invalid") })?)
+    }
+
+    pub fn reserved_sample(self, value: Bits) -> std::io::Result<Self> { self.scale_sample(value) }
+    pub fn optional_sample(self, value: Bits) -> std::io::Result<Option<Self>> { self.scale_sample(value).map(Some) }
+}
+impl Item<'static> {
+    pub fn permanent_sample<V, E>(self, value: V) -> std::io::Result<Self>
+    where V: TryInto<Bits, Error = E>, Bits: From<E> { self.with_sample(value) }
+}
+impl Repo { pub fn item_reserved_sample_then_sample(&self) -> u32 { 83 } }
+
 pub trait SurveySink { fn observe(&mut self, value: String); }
 pub trait OtherSink {}
 pub struct Journal {
@@ -2628,7 +2662,7 @@ impl Local {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned", "demo_gauges::SampleBytes": "bytes"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags", "demo::gauges::Calibration::suppressed", "demo_gauges::Mark::hidden_sample", "demo_gauges::Reading::hidden_value", "demo::gauges::Reading::ignored_value"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned", "demo_gauges::SampleBytes": "bytes"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags", "demo::gauges::Calibration::suppressed", "demo_gauges::Mark::hidden_sample", "demo_gauges::Reading::hidden_value", "demo::gauges::Reading::ignored_value", "demo::Item::default_sample"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let deps: Vec<_> = extracted.crates.iter().skip(1).map(|c| c.json.clone()).collect();
@@ -2893,7 +2927,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (229, 189),
+            (233, 193),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -2904,6 +2938,13 @@ impl Local {
         assert_eq!(source.matches("pub fn item_survey_reserved_with_journal(").count(), 1);
         assert!(!source.contains("pub fn item_survey_ambiguous_"));
         assert!(!source.contains("pub fn item_survey_permanent_"));
+        for builder in ["with_sample", "scale_sample"] {
+            assert!(source.contains(&format!("pub fn item_{builder}_then_sample(")), "{builder}");
+        }
+        for builder in ["restricted_sample", "optional_sample", "permanent_sample"] {
+            assert!(!source.contains(&format!("pub fn item_{builder}_then_sample(")), "{builder}");
+        }
+        assert_eq!(source.matches("pub fn item_reserved_sample_then_sample(").count(), 1);
         assert!(source.contains("pub fn prepare_draft_into_repo("));
         assert!(source.contains("pub fn ticket_draft_build_into_repo("));
         assert!(source.contains("<demo::Repo as std::convert::From<_>>::from"));
@@ -3118,8 +3159,20 @@ impl Local {
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let previous_excludes = manifest.configuration.exclude_paths.clone();
+        manifest.configuration.exclude_paths.retain(|p| p != "demo::Item::default_sample");
+        manifest.write(&manifest_path).unwrap();
+        analyze(&analysis).unwrap();
+        generate(&request).unwrap();
+        let ambiguous = fs::read_to_string(&generated.rust_module).unwrap();
+        for getter in ["sample", "default_sample"] {
+            assert!(ambiguous.contains(&format!("pub fn item_{getter}(")));
+            for builder in ["with_sample", "scale_sample"] {
+                assert!(!ambiguous.contains(&format!("pub fn item_{builder}_then_{getter}(")));
+            }
+        }
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
         manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
+        manifest.configuration.exclude_paths.push("demo::Item::sample".into());
         manifest.write(&manifest_path).expect("exclude one walk builder");
         analyze(&analysis).expect("analyze the remaining builders");
         generate(&request).expect("emit the remaining builders");
@@ -3127,6 +3180,12 @@ impl Local {
         assert!(!filtered.contains("pub fn visit_catalog_for_backwards_read_all_into_contents("));
         assert!(filtered.contains("pub fn visit_catalog_for_omit_read_all_into_contents("));
         assert!(filtered.contains("pub fn visit_catalog_for_read_all_into_contents("));
+        assert!(!filtered.contains("pub fn item_with_sample_then_sample("));
+        assert!(!filtered.contains("pub fn item_scale_sample_then_sample("));
+        for builder in ["with_sample", "scale_sample"] {
+            assert!(filtered.contains(&format!("pub fn item_{builder}_then_default_sample(")));
+        }
+        assert!(filtered.contains("pub fn item_reserved_sample_then_sample("));
         assert!(!filtered.contains("pub fn item_survey_forward_with_journal("));
         assert!(!filtered.contains("pub fn item_survey_reverse_with_journal("));
         assert!(filtered.contains("pub fn item_survey_reserved_with_journal("));
@@ -3154,7 +3213,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 214);
+        assert_eq!(generated.emitted, 218);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
         for path in ["demo::Survey::forward", "demo::Survey::reverse", "demo::Repo::catalog", "demo::Repo::catalog_for", "demo::Item::catalog", "demo::Shelf::backwards", "demo::Shelf::reverse_if", "demo::Shelf::select_mode", "demo::Shelf::omit"] {
             assert!(manifest.items.iter().any(|i| i.path == path && i.status == Status::Unresolved));

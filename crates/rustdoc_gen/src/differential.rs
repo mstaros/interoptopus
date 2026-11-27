@@ -90,6 +90,15 @@ fn main() {
         };
         println!("survey={observed}/{}", repo.survey_drop_size());
     }}
+    for key in [0, 2, 5] { for value in [0, 3, 8] { for slot in [false, true] { for scale in [false, true] {
+        let observed = repo.find(key).ok_or(()).and_then(|item| {
+            let result = if scale { item.scale_sample(demo::Bits(value)) } else { item.with_sample(demo::Bits(value)) };
+            result.map(|built| built.sample(slot).map(|v| v.0)).map_err(|_| ())
+        });
+        let show = match observed { Ok(Some(v)) => v.to_string(), Ok(None) => "none".into(), Err(()) => "error".into() };
+        let original = repo.find(key).and_then(|item| item.sample(true).map(|v| v.0));
+        println!("built-sample={show}/{}",original.map_or_else(|| "missing".into(), |v| v.to_string()));
+    }}}}
     for value in [0, 2, 7] {
         let made = demo::prepare_draft(value).map(demo::Repo::from);
         println!("draft={}/{}", made.is_ok(), repo.draft_trace());
@@ -683,6 +692,17 @@ static class Program
                 observed = string.Join("|", labels);
             } catch (EnumException<Error>) { observed = "error"; }
             Console.WriteLine($"survey={observed}/{repo.SurveyDropSize()}");
+        }
+        foreach (uint key in new uint[] { 0, 2, 5 }) foreach (uint value in new uint[] { 0, 3, 8 })
+        foreach (bool slot in new[] { false, true }) foreach (bool scale in new[] { false, true }) {
+            string observed, originalSample;
+            try {
+                var v = scale ? repo.ItemScaleSampleThenSample(key, value, slot) : repo.ItemWithSampleThenSample(key, value, slot);
+                observed = v.IsNone ? "none" : v.AsSome().ToString();
+            } catch (EnumException<Error>) { observed = "error"; }
+            try { originalSample = repo.ItemSample(key, true).AsSome().ToString(); }
+            catch (EnumException<Error>) { originalSample = "missing"; }
+            Console.WriteLine($"built-sample={observed}/{originalSample}");
         }
         foreach (uint number in new uint[] { 0, 2, 7 }) {
             bool success;
