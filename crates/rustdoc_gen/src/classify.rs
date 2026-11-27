@@ -1156,6 +1156,15 @@ pub enum Visit {
     /// A configured visit is indexed by the builder method and retains its supplying factory.
     Projected { traversal: String, projection: String, payload: Type, factory: Option<Box<Function>> },
     Recorded { factory: Box<Function>, recorder: Recorder },
+    /// Read keys from a yielded item before advancing the existing synchronous walk.
+    Keys { factory: Box<Function>, builder: Option<Box<Function>>, traversal: String, item: Type, shape: WalkKeys },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkKeys {
+    One,
+    Fallible,
+    Collect,
 }
 
 /// The concrete Default visitor and its readable output.
@@ -1320,7 +1329,7 @@ impl<'a> Classifier<'a> {
         let mut lowered = self.transparent(projected.as_ref().unwrap_or(function));
         if let Some(visit) = self.platform_visits.get(&function.path).and_then(|visits| visits.first()) {
             lowered.output = Some(match visit {
-                Visit::Recorded { .. } | Visit::Projected { factory: Some(_), .. } => return Verdict { class: Class::Automatic, reasons: Vec::new() },
+                Visit::Recorded { .. } | Visit::Keys { .. } | Visit::Projected { factory: Some(_), .. } => return Verdict { class: Class::Automatic, reasons: Vec::new() },
                 Visit::Listing(listing) => {
                     lowered.owner = Some(listing.owner.clone());
                     lowered.receiver = Receiver::Shared;
@@ -1658,6 +1667,31 @@ impl<'a> Classifier<'a> {
         (matches!(plain_args(record), Some([])) && self.mapping(&name).is_none() && self.implementations.is_concrete_value(&name)
             && !def.borrows && !def.generic && self.implementations.mirror(&name).is_some()
             && self.value(&payload, projection, Position::Output).is_ok()).then_some(payload)
+    }
+
+    /// A shared zero-argument getter on a yielded value with a manifest-defined output key.
+    pub(crate) fn walk_keys(&self, getter: &Function) -> Option<(WalkKeys, Type)> {
+        if getter.receiver != Receiver::Shared || !getter.dependency_method() || getter.deref_owner.is_some()
+            || !getter.params.is_empty() { return None; }
+        let output = self.resolve_type(getter.output.as_ref()?);
+        let (shape, item) = match &output {
+            Type::ResolvedPath(path) if self.renderer.path(path) == "core::result::Result" => {
+                let [GenericArg::Type(item), GenericArg::Type(error)] = plain_args(path)? else { return None };
+                if !self.displayable_call_error(error) { return None; }
+                (WalkKeys::Fallible, item)
+            }
+            Type::ImplTrait(bounds) if bounds.iter().all(|b| matches!(b, GenericBound::Outlives(_)) || matches!(b,
+                GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None }
+                    if generic_params.is_empty() && self.renderer.path(trait_) == ITERATOR)) =>
+                (WalkKeys::Collect, self.collected_item(bounds)?),
+            _ => (WalkKeys::One, &output),
+        };
+        let ty = self.resolve_type(item);
+        let Type::ResolvedPath(path) = &ty else { return None };
+        let name = self.renderer.path(path);
+        let Some(Mapping::Keyed(key)) = self.mapping(&name) else { return None };
+        (key.key.is_some() && key.key_of.is_some() && !self.excludes(&name) && !self.excludes(&key.name)
+            && plain_args(path)?.iter().all(|arg| matches!(arg, GenericArg::Lifetime(_)))).then_some((shape, ty))
     }
 
     fn reader_token(&self, reader: &Function) -> Option<Type> {

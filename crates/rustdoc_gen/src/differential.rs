@@ -130,6 +130,30 @@ fn main() {
             println!("catalog={state}/{}", rows.join("|"));
         }
     }
+    for seeds in [vec![], vec![3,13,5,8], vec![23], vec![7,99]] {
+        for backwards in [false,true] { for getter in 0..3 { for limit in [0,1,3] {
+            if seeds.contains(&99) && (backwards || limit!=1) { continue; }
+            let shelf=repo.catalog_for(seeds.iter().copied().map(demo::Bits));
+            let shelf=if backwards { shelf.backwards() } else { shelf };
+            let mut rows=Vec::new();
+            let state=(|| {
+                for row in shelf.read_all()? {
+                    let value=match row {
+                        Err(e)=>format!("!{e}"),
+                        Ok(row)=>match getter {
+                            0=>row.piece().id().to_string(),
+                            1=>row.checked_piece()?.id().to_string(),
+                            _=>format!("[{}]",row.pieces().map(|x|x.id().to_string()).collect::<Vec<_>>().join(",")),
+                        },
+                    };
+                    rows.push(value);
+                    if limit!=0 && rows.len()==limit { return Ok("stop"); }
+                }
+                Ok::<_,std::io::Error>("done")
+            })().unwrap_or("error");
+            println!("walk-keys={state}/{}",rows.join("|"));
+        }}}
+    }
     let captured = repo.config();
     let original = captured.serial();
     let fresh = repo.config();
@@ -773,6 +797,37 @@ static class Program
             }
             Console.WriteLine($"catalog={catalogState}/{string.Join("|", catalogText)}");
         }
+        foreach (uint[] seedsForKeys in new uint[][] { [], [3,13,5,8], [23], [7,99] })
+        foreach (bool reverseKeys in new[]{false,true}) foreach (var getter in new[]{0,1,2}) foreach (var stopAt in new[]{0,1,3}) {
+            if (seedsForKeys.Contains(99u) && (reverseKeys || stopAt != 1)) continue;
+            using var owner = Repo.Open(path);
+            using var tipSlice = seedsForKeys.ToArray().Slice();
+            var keyRows = new List<ResultUintUtf8String>();
+            var keyLists = new List<ResultVecUintUtf8String>();
+            bool SaveKey(ResultUintUtf8String row) { keyRows.Add(row); return stopAt==0 || keyRows.Count<stopAt; }
+            bool SaveKeys(ResultVecUintUtf8String row) { keyLists.Add(row); return stopAt==0 || keyLists.Count<stopAt; }
+            string keyState;
+            try {
+                bool completed = (getter, reverseKeys) switch {
+                    (0,false) => owner.VisitCatalogForReadAllPiece(tipSlice, SaveKey),
+                    (0,true) => owner.VisitCatalogForBackwardsReadAllPiece(tipSlice, SaveKey),
+                    (1,false) => owner.VisitCatalogForReadAllCheckedPiece(tipSlice, SaveKey),
+                    (1,true) => owner.VisitCatalogForBackwardsReadAllCheckedPiece(tipSlice, SaveKey),
+                    (2,false) => owner.VisitCatalogForReadAllCollectPieces(tipSlice, SaveKeys),
+                    _ => owner.VisitCatalogForBackwardsReadAllCollectPieces(tipSlice, SaveKeys)
+                };
+                keyState=completed ? "done" : "stop";
+            } catch (EnumException<Error>) { keyState="error"; }
+            owner.Dispose();
+            tipSlice.Dispose();
+            var keyText = new List<string>();
+            foreach (var row in keyRows) using(row) { keyText.Add(row.IsErr ? "!"+row.AsErr().String : row.AsOk().ToString()); }
+            foreach (var row in keyLists) using(row) {
+                keyText.Add(row.IsErr ? "!"+row.AsErr().String : "["+string.Join(",",row.AsOk().ToArray())+"]");
+            }
+            Console.WriteLine($"walk-keys={keyState}/{string.Join("|",keyText)}");
+        }
+        if (repo.VisitCatalogReadAllPiece() != 89) throw new InvalidOperationException("key visitor collision");
         if (repo.VisitReservedCatalogReadAllIntoContents() != 41) throw new InvalidOperationException("catalog name collision");
         if (repo.VisitCatalogBackwardsReadAllIntoContents() != 37) throw new InvalidOperationException("configured catalog name collision");
         ConfigScope oldConfig = default;

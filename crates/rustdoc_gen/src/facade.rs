@@ -143,7 +143,7 @@ use rustdoc_types::{GenericArg, GenericArgs, GenericBound, Path, Type};
 
 use crate::classify::{
     AS_REF_BYTES, Carrier, Class, Classifier, Conversion, DISPLAY, EnumDef, FROM_BYTE_VEC, FROM_BYTES, FROM_STR, HANDLE_PLACEHOLDER, KEY_PLACEHOLDER,
-    Keyed, Mapping, Reason, StructDef, SYSTEM_TIME, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, ffi_integer, map_items, plain_args,
+    Keyed, Mapping, Reason, StructDef, SYSTEM_TIME, TRY_FROM_STR, VALUE_PLACEHOLDER, VariantFields, Verdict, WalkKeys, ffi_integer, map_items, plain_args,
 };
 use crate::forbidden::escaped;
 use crate::render::{Renderer, last_segment, type_args};
@@ -1209,6 +1209,48 @@ pub fn infer_keyed_builder_reads(classifier: &mut Classifier<'_>, renderer: &Ren
     classifier.builder_reads = candidates.into_values().filter(|v| v.len() == 1).flatten().collect();
 }
 
+/// Read a key from each item of a directly proven walk, optionally configuring the platform first.
+pub fn infer_walk_keys(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+    use crate::classify::Visit;
+    let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
+    let mut methods = BTreeMap::<_, Vec<_>>::new();
+    for f in functions {
+        if let Some(owner) = &f.owner && !decided.contains(f.path.as_str()) && !classifier.excludes(&f.path)
+            && !classifier.excludes(&format!("{owner}::{}", f.name)) {
+            methods.entry(owner.as_str()).or_default().push(f);
+        }
+    }
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    for factory in methods.values().flatten().copied() {
+        let Some(platform) = classifier.walk_platform(factory) else { continue };
+        let Some(steps) = methods.get(platform.as_str()) else { continue };
+        let builders: Vec<_> = std::iter::once(None).chain(steps.iter().copied().filter(|f| classifier.walk_builder(f)).map(Some)).collect();
+        for traversal in steps {
+            let Some(row) = classifier.walk_item(traversal) else { continue };
+            for getter in methods.get(row.as_str()).into_iter().flatten() {
+                let Some((shape, item)) = classifier.walk_keys(getter) else { continue };
+                if emitter.callable_member(getter).is_some() { continue; }
+                for &builder in &builders {
+                    let visit = Visit::Keys { factory: Box::new(factory.clone()), builder: builder.map(|b| Box::new(b.clone())),
+                        traversal: traversal.name.clone(), item: item.clone(), shape };
+                    if let Ok(Planned::Member(member)) = emitter.visit_member(getter, &visit)
+                        && member.place == Place::Service && member.path == getter.path {
+                        let name = pascal(&format!("{}_{}", native_service_prefix(&emitter.service), member.name));
+                        candidates.entry(name).or_default().push((getter.path.clone(), visit));
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() { return; }
+    let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+    for (path, visit) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, v)| v) {
+        classifier.platform_visits.entry(path).or_default().push(visit);
+    }
+}
+
 impl crate::classify::PlatformVisit {
     fn member_name(&self) -> String {
         let mut name = format!("visit_{}_{}", self.factory.trim_start_matches("r#"), self.listing.trim_start_matches("r#"));
@@ -1232,7 +1274,7 @@ fn service_name(classifier: &Classifier<'_>) -> String {
 
 #[derive(Clone, Copy)]
 enum Continuation<'a> {
-    Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type, builder: Option<&'a Function> },
+    Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type, builder: Option<&'a Function>, keys: Option<(WalkKeys, &'a Function)> },
     Terminal(&'a Function),
     BuilderRead { builder: &'a Function, input: &'a Type },
     Recorded { method: &'a Function, recorder: &'a crate::classify::Recorder },
@@ -1930,13 +1972,17 @@ impl Emitter<'_> {
             crate::classify::Visit::Listing(listing) => self.platform_visit_member(declared, listing),
             crate::classify::Visit::Recorded { factory, recorder } => self.plan_member(factory, Some(Continuation::Recorded { method: declared, recorder })),
             crate::classify::Visit::Projected { traversal, projection, payload, factory } => self.plan_member(factory.as_deref().unwrap_or(declared),
-                Some(Continuation::Visit { method: traversal, projection: Some(projection), payload, builder: factory.as_ref().map(|_| declared) })),
-            crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some(Continuation::Visit { method, projection: None, payload, builder: None })),
+                Some(Continuation::Visit { method: traversal, projection: Some(projection), payload, builder: factory.as_ref().map(|_| declared), keys: None })),
+            crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some(Continuation::Visit { method, projection: None, payload, builder: None, keys: None })),
+            crate::classify::Visit::Keys { factory, builder, traversal, item, shape } => self.plan_member(factory,
+                Some(Continuation::Visit { method: traversal, projection: Some(&declared.name), payload: item,
+                    builder: builder.as_deref(), keys: Some((*shape, declared)) })),
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn plan_member(&self, declared: &Function, continuation: Option<Continuation<'_>>) -> Result<Planned, String> {
+        let keys = match continuation { Some(Continuation::Visit { keys, .. }) => keys, _ => None };
         let reader = match continuation { Some(Continuation::Visit { method, projection, payload, .. }) => Some((method, projection, payload)), _ => None };
         let builder = match continuation { Some(Continuation::Visit { builder, .. }) => builder, _ => None };
         let terminal = match continuation { Some(Continuation::Terminal(method)) => Some(method), _ => None };
@@ -2172,7 +2218,11 @@ impl Emitter<'_> {
                 let mut name = format!("visit_{base}");
                 if let Some(builder) = builder { name.push('_'); name.push_str(builder.name.trim_start_matches("r#")); }
                 name.push('_'); name.push_str(method.trim_start_matches("r#"));
-                if let Some(projection) = projection { name.push('_'); name.push_str(projection.trim_start_matches("r#")); }
+                if let Some(projection) = projection {
+                    name.push('_');
+                    if matches!(keys, Some((WalkKeys::Collect, _))) { name.push_str("collect_"); }
+                    name.push_str(projection.trim_start_matches("r#"));
+                }
                 name
             }
                 else if let Some((method, recorder)) = recorded {
@@ -2192,7 +2242,9 @@ impl Emitter<'_> {
                     setup.push(format!("let mut platform = {call};"));
                     (format!("platform.{}().map_err(runtime::error)?", raw(method)), "token".to_owned())
                 };
-                let (callback, returns, value) = self.visitor_output(function, token, &payload, projection.is_none(), &traversal, &callback_param)?;
+                let (callback, returns, value) = if let Some((shape, getter)) = keys {
+                    self.walk_key_output(getter, shape, token, &payload, &traversal, &callback_param)?
+                } else { self.visitor_output(function, token, &payload, projection.is_none(), &traversal, &callback_param)? };
                 declarations.push(format!("{callback_param}: {callback}"));
                 (returns, value)
             } else if let Some((method, recorder)) = recorded {
@@ -2221,8 +2273,13 @@ impl Emitter<'_> {
         if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let path = &builder.or(terminal).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
+        let path = &keys.map(|(_, getter)| getter).or(builder).or(terminal).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
         let mut source = wrapper(place, path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
+        if let Some((shape, _)) = keys {
+            let keys = if shape == WalkKeys::Collect { "the ordered list of keys" } else { "an owned key" };
+            let failure = if shape == WalkKeys::Fallible { " A getter error ends the call." } else { "" };
+            source.insert_str(0, &format!("    /// Visits {keys} for each item from `{}`. Iterator errors reach the callback.{failure} Returning false stops the walk.\n", function.path));
+        }
         if builder_read.is_some() {
             source.insert_str(0, &format!("    /// Reads `{}` on the builder result before dropping it.\n", declared.path));
         }
@@ -2234,7 +2291,7 @@ impl Emitter<'_> {
         }
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if keys.is_some() { 32 } else if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }
@@ -2420,6 +2477,28 @@ impl Emitter<'_> {
         declarations.push(format!("{param}: {callback}"));
         self.requirements.borrow_mut().byte_visitor = Some(callback);
         Ok(("bool".to_owned(), format!("std::iter::Iterator::all(&mut ({call}), |item| bool::from({param}.call({convert})))")))
+    }
+
+    fn walk_key_output(&self, getter: &Function, shape: WalkKeys, ty: &Type, call: &str, iter: &str, visitor: &str) -> Result<(String, String, String), String> {
+        let (carrier, converted) = match shape {
+            WalkKeys::One => self.output(getter, ty, call)?,
+            WalkKeys::Fallible => self.output(getter, ty, &format!("{call}.map_err(runtime::error)?"))?,
+            WalkKeys::Collect => self.collected_output(getter, ty, call, None)?,
+        };
+        // A key carrier contains only primitives, owned FFI strings or vectors of these.
+        let parts = carrier.replace("ffi::", "");
+        let label: String = parts.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).map(pascal).collect();
+        let base = format!("Walk{label}Key");
+        let mut stem = base.clone();
+        let mut suffix = 2;
+        while self.context.classifier.claims_type_name(&stem) || self.context.classifier.claims_type_name(&format!("{stem}Visitor"))
+            || format!("{stem}Visitor") == self.service {
+            stem = format!("{base}{suffix}"); suffix += 1;
+        }
+        let callback = format!("{stem}Visitor");
+        self.requirements.borrow_mut().visitor = Some((callback.clone(), carrier));
+        let value = format!("visit_items({iter}, |token| Ok({converted}), |item| {visitor}.call(item))?");
+        Ok((callback, "bool".to_owned(), value))
     }
 
     /// Copies one item before the next iteration. A false callback result stops pulling the source.

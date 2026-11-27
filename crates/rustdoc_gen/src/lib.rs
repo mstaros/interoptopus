@@ -496,6 +496,7 @@ fn classifier_for<'a>(
     facade::infer_from_factories(&mut classifier, renderer, functions, decisions);
     facade::infer_recorders(&mut classifier, renderer, functions, decisions);
     facade::infer_keyed_builder_reads(&mut classifier, renderer, functions, decisions);
+    facade::infer_walk_keys(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -2192,9 +2193,21 @@ impl Repo {
 }
 pub struct AttachedListing<'r> { pub host: &'r Repo, pub contents: Listing }
 impl AttachedListing<'_> {
+    fn number(&self) -> u32 { self.contents.names[0].strip_prefix("sample-").and_then(|s| s.parse().ok()).unwrap_or(0) }
+    pub fn piece(&self) -> Item<'_> { self.host.find(self.number() + 1).unwrap() }
+    pub fn checked_piece(&self) -> std::io::Result<Item<'_>> {
+        if self.number() == 5 { return Err(std::io::Error::other("missing piece")); }
+        Ok(self.host.find(self.number() + 10).unwrap())
+    }
+    pub fn pieces(&self) -> impl Iterator<Item = Item<'_>> + '_ {
+        (0..self.number() % 3).rev().map(|i| self.host.find(self.number() + i + 1).unwrap())
+    }
+    pub fn opaque_piece(&self) -> Result<Item<'_>, Bits> { Err(Bits(1)) }
+    pub fn keyless_piece(&self) -> Config<'_> { self.host.config() }
     pub fn into_contents(self) -> Listing { self.contents }
 }
 impl AttachedListing<'static> {
+    pub fn static_piece(&self) -> Item<'_> { self.piece() }
     pub fn static_contents(self) -> Listing { self.contents }
 }
 pub struct CatalogRows<'r> { host: &'r Repo, numbers: std::vec::IntoIter<u32> }
@@ -2233,6 +2246,7 @@ impl Shelf<'static> {
     pub fn permanent_order(self) -> Self { self }
 }
 impl Repo {
+    pub fn visit_catalog_read_all_piece(&self) -> u32 { 89 }
     pub fn visit_catalog_backwards_read_all_into_contents(&self) -> u32 { 37 }
     pub fn catalog(&self) -> Shelf<'_> { Shelf(self, vec![2, 13, 5]) }
     pub fn catalog_for(&self, visitor: impl IntoIterator<Item = impl Into<Bits>>) -> Shelf<'_> {
@@ -2927,7 +2941,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (233, 193),
+            (237, 196),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -2945,6 +2959,14 @@ impl Local {
             assert!(!source.contains(&format!("pub fn item_{builder}_then_sample(")), "{builder}");
         }
         assert_eq!(source.matches("pub fn item_reserved_sample_then_sample(").count(), 1);
+        assert_eq!(source.matches("pub fn visit_catalog_read_all_piece(").count(), 1);
+        for suffix in ["piece", "checked_piece", "collect_pieces"] {
+            assert!(source.contains(&format!("pub fn visit_catalog_for_read_all_{suffix}(")));
+            assert!(source.contains(&format!("pub fn visit_catalog_for_backwards_read_all_{suffix}(")));
+        }
+        for suffix in ["opaque_piece", "keyless_piece", "static_piece"] {
+            assert!(!source.contains(&format!("pub fn visit_catalog_for_read_all_{suffix}(")));
+        }
         assert!(source.contains("pub fn prepare_draft_into_repo("));
         assert!(source.contains("pub fn ticket_draft_build_into_repo("));
         assert!(source.contains("<demo::Repo as std::convert::From<_>>::from"));
@@ -3191,7 +3213,7 @@ impl Local {
         assert!(filtered.contains("pub fn item_survey_reserved_with_journal("));
         manifest.configuration.exclude_paths.clone_from(&previous_excludes);
         manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
-            "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents"].map(str::to_owned));
+            "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
         analyze(&analysis).expect("recheck adapted visitors");
         generate(&request).expect("generate the remaining visits");
@@ -3204,6 +3226,10 @@ impl Local {
         }
         assert!(!filtered.contains("pub fn visit_catalog_read_all_into_contents("));
         assert!(!filtered.contains("pub fn visit_item_catalog_read_all_into_contents("));
+        assert!(!filtered.contains("pub fn visit_catalog_for_read_all_checked_piece("));
+        for suffix in ["piece", "collect_pieces"] {
+            assert!(filtered.contains(&format!("pub fn visit_catalog_for_read_all_{suffix}(")), "key getters do not depend on an unrelated record conversion");
+        }
         assert!(filtered.contains("pub fn weighted_entry_magnitude("));
         for name in ["sample_entry_magnitude", "sample_entry_labels", "weighted_entry_labels"] {
             assert!(!filtered.contains(&format!("pub fn {name}(")));
@@ -3213,7 +3239,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 218);
+        assert_eq!(generated.emitted, 219);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
         for path in ["demo::Survey::forward", "demo::Survey::reverse", "demo::Repo::catalog", "demo::Repo::catalog_for", "demo::Item::catalog", "demo::Shelf::backwards", "demo::Shelf::reverse_if", "demo::Shelf::select_mode", "demo::Shelf::omit"] {
             assert!(manifest.items.iter().any(|i| i.path == path && i.status == Status::Unresolved));
