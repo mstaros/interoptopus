@@ -82,10 +82,17 @@ fn main() {
         }
     }
     for (route, seeds) in [(0, vec![]), (1, vec![]), (2, vec![]), (2, vec![3,13,8]), (2, vec![23]), (2, vec![8,99])] {
-        for limit in [0,1,2] {
-            if seeds.contains(&99) && limit != 1 { continue; }
+        let settings = if route == 2 { 0..9 } else { 0..1 };
+        for (setting, limit) in settings.flat_map(|setting| [0,1,2].map(|limit| (setting, limit))) {
+            if seeds.contains(&99) && (limit != 1 || !matches!(setting, 0 | 3 | 5 | 8)) { continue; }
             let keyed = repo.find(2).unwrap();
             let shelf = match route { 0 => repo.catalog(), 1 => keyed.catalog(), _ => repo.catalog_for(seeds.iter().copied().map(demo::Bits)) };
+            let shelf = match setting {
+                0 => shelf, 1 => shelf.backwards(),
+                2 => shelf.reverse_if(None), 3 => shelf.reverse_if(Some(false)), 4 => shelf.reverse_if(Some(true)),
+                5 => shelf.select_mode(demo::mode::Mode::Read), 6 => shelf.select_mode(demo::mode::Mode::Write),
+                7 => shelf.select_mode(demo::mode::Mode::Admin()), _ => shelf.omit([demo::Bits(13), demo::Bits(5)]),
+            };
             let mut rows = Vec::new();
             let state = match shelf.read_all() {
                 Err(_) => "open-error",
@@ -650,29 +657,42 @@ static class Program
         }
         foreach (var (catalogRoute, catalogSeeds) in new (int, uint[])[] {
             (0, []), (1, []), (2, []), (2, [3,13,8]), (2, [23]), (2, [8,99]) })
+        foreach (var setting in Enumerable.Range(0, catalogRoute == 2 ? 9 : 1))
         foreach (int catalogLimit in new[] { 0, 1, 2 })
         {
-            if (catalogSeeds.Contains(99u) && catalogLimit != 1) continue;
+            if (catalogSeeds.Contains(99u) && (catalogLimit != 1 || setting is not (0 or 3 or 5 or 8))) continue;
             using var catalogOwner = Repo.Open(path);
             var catalogInputs = (uint[])catalogSeeds.Clone();
             using var catalogSlice = catalogInputs.Slice();
+            uint[] omitted = [13, 5];
+            using var omittedSlice = omitted.Slice();
             var catalogRows = new List<ResultListingUtf8String>();
             string catalogState;
             bool CollectCatalog(ResultListingUtf8String row) {
                 catalogRows.Add(row);
                 Array.Fill(catalogInputs, 42u);
+                Array.Fill(omitted, 42u);
                 return catalogLimit == 0 || catalogRows.Count < catalogLimit;
             }
             try {
                 bool completed = catalogRoute switch {
                     0 => catalogOwner.VisitCatalogReadAllIntoContents(CollectCatalog),
                     1 => catalogOwner.VisitItemCatalogReadAllIntoContents(2, CollectCatalog),
-                    _ => catalogOwner.VisitCatalogForReadAllIntoContents(catalogSlice, CollectCatalog)
+                    _ => setting switch {
+                        0 => catalogOwner.VisitCatalogForReadAllIntoContents(catalogSlice, CollectCatalog),
+                        1 => catalogOwner.VisitCatalogForBackwardsReadAllIntoContents(catalogSlice, CollectCatalog),
+                        2 or 3 or 4 => catalogOwner.VisitCatalogForReverseIfReadAllIntoContents(catalogSlice,
+                            setting == 2 ? OptionBool.None : OptionBool.Some(setting == 4), CollectCatalog),
+                        5 or 6 or 7 => catalogOwner.VisitCatalogForSelectModeReadAllIntoContents(catalogSlice,
+                            setting == 5 ? ModeMode.Read : setting == 6 ? ModeMode.Write : ModeMode.Admin, CollectCatalog),
+                        _ => catalogOwner.VisitCatalogForOmitReadAllIntoContents(catalogSlice, omittedSlice, CollectCatalog)
+                    }
                 };
                 catalogState = completed ? "done" : "stop";
             } catch (EnumException<Error>) { catalogState = "open-error"; }
             catalogOwner.Dispose();
             catalogSlice.Dispose();
+            omittedSlice.Dispose();
             var catalogText = new List<string>();
             foreach (var row in catalogRows) using (row) {
                 if (row.IsErr) { catalogText.Add("!" + row.AsErr().String); continue; }
@@ -682,6 +702,7 @@ static class Program
             Console.WriteLine($"catalog={catalogState}/{string.Join("|", catalogText)}");
         }
         if (repo.VisitReservedCatalogReadAllIntoContents() != 41) throw new InvalidOperationException("catalog name collision");
+        if (repo.VisitCatalogBackwardsReadAllIntoContents() != 37) throw new InvalidOperationException("configured catalog name collision");
         ConfigScope oldConfig = default;
         using (var other = Repo.Open(path))
         {

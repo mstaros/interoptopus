@@ -1124,7 +1124,8 @@ pub struct PlatformVisit {
 pub enum Visit {
     Listing(PlatformVisit),
     Reader { method: String, payload: Type },
-    Projected { traversal: String, projection: String, payload: Type },
+    /// A configured visit is indexed by the builder method and retains its supplying factory.
+    Projected { traversal: String, projection: String, payload: Type, factory: Option<Box<Function>> },
 }
 
 /// Classifies surface functions against a type map and exclusion rules.
@@ -1269,8 +1270,9 @@ impl<'a> Classifier<'a> {
         if let Some(prefix) = self.exclude_paths.iter().find(|prefix| is_under(&function.path, prefix) || declared.as_ref().is_some_and(|p| is_under(p, prefix))) {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::ExcludedPath, prefix.clone())] };
         }
-        if self.terminal_factories.contains_key(&function.path) {
-            // Each factory / terminal pair was checked by the normal argument and output lowerers.
+        if self.terminal_factories.contains_key(&function.path)
+            || matches!(self.platform_visits.get(&function.path).and_then(|v| v.first()), Some(Visit::Projected { factory: Some(_), .. })) {
+            // The full call, including the selected factory, passed the normal argument and output lowerers.
             return Verdict { class: Class::Automatic, reasons: Vec::new() };
         }
         let projected = self.scopes.get(&function.path).map(|scope| scope.projected(function));
@@ -1445,30 +1447,50 @@ impl<'a> Classifier<'a> {
     pub(crate) fn walk_platform(&self, factory: &Function) -> Option<String> {
         if factory.receiver != Receiver::Shared || !factory.dependency_method() || factory.deref_owner.is_some()
             || !matches!(self.owner_mapping(factory), Some(Mapping::Handle | Mapping::Keyed(_))) { return None; }
-        match factory.params.as_slice() {
-            [] => {}
-            [(_, Type::ImplTrait(bounds))] => {
-                let [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }] = bounds.as_slice() else { return None };
-                let GenericArgs::AngleBracketed { args, constraints } = trait_.args.as_deref()? else { return None };
-                if !generic_params.is_empty() || self.renderer.path(trait_) != INTO_ITERATOR || !args.is_empty()
-                    || constraints.len() != 1 || constraints[0].args.is_some() { return None; }
-                match iterator_item(trait_)? {
-                    Type::Primitive(_) => {}
-                    Type::ImplTrait(inner) => {
-                        let [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }] = inner.as_slice() else { return None };
-                        let [GenericArg::Type(Type::ResolvedPath(ty))] = plain_args(trait_)? else { return None };
-                        if !generic_params.is_empty() || self.renderer.path(trait_) != INTO || !matches!(plain_args(ty), Some([]))
-                            || !self.implementations.is_concrete_value(&self.renderer.path(ty)) { return None; }
-                    }
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        }
+        if !(factory.params.is_empty() || matches!(factory.params.as_slice(), [(_, ty)] if self.walk_sequence(ty))) { return None; }
         let Type::ResolvedPath(platform) = self.resolve_type(factory.output.as_ref()?) else { return None };
         let path = self.renderer.path(&platform);
         (self.mapping(&path).is_none() && self.implementations.has_lifetime(&path)
             && matches!(plain_args(&platform), Some([GenericArg::Lifetime(lt)]) if lt != "'static")).then_some(path)
+    }
+
+    /// A collection of native values can be fully materialized before entering managed code.
+    fn walk_sequence(&self, ty: &Type) -> bool {
+        let Type::ImplTrait(bounds) = ty else { return false };
+        let [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }] = bounds.as_slice() else { return false };
+        let Some(GenericArgs::AngleBracketed { args, constraints }) = trait_.args.as_deref() else { return false };
+        if !generic_params.is_empty() || self.renderer.path(trait_) != INTO_ITERATOR || !args.is_empty()
+            || constraints.len() != 1 || constraints[0].args.is_some() { return false; }
+        match iterator_item(trait_) {
+            Some(Type::Primitive(_)) => true,
+            Some(Type::ImplTrait(inner)) => {
+                let [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }] = inner.as_slice() else { return false };
+                matches!(plain_args(trait_), Some([GenericArg::Type(Type::ResolvedPath(ty))]) if generic_params.is_empty()
+                    && self.renderer.path(trait_) == INTO && matches!(plain_args(ty), Some([])) && self.implementations.is_concrete_value(&self.renderer.path(ty)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Explicitly apply a single native move to the same platform before its traversal starts.
+    pub(crate) fn walk_builder(&self, f: &Function) -> bool {
+        if !f.dependency_builder_candidate() || f.deref_owner.is_some() || f.has_other_bounds || !f.generics.is_empty() || !f.consts.is_empty()
+            || !matches!(f.output.as_ref(), Some(Type::Generic(ty)) if ty == "Self") { return false; }
+        let ty = match f.params.as_slice() {
+            [] => return true,
+            [(_, ty)] => ty,
+            _ => return false,
+        };
+        if self.walk_sequence(ty) { return true; }
+        match &self.transparent(f).params[0].1 {
+            Type::Primitive(name) => PRIMITIVES.contains(&name.as_str()),
+            Type::ResolvedPath(path) if self.renderer.path(path) == "core::option::Option" => {
+                matches!(plain_args(path), Some([GenericArg::Type(Type::Primitive(name))]) if PRIMITIVES.contains(&name.as_str()))
+            }
+            Type::ResolvedPath(path) => matches!(plain_args(path), Some([])) && self.implementations.enum_def(&self.renderer.path(path)).is_some()
+                && self.copyable_field_mirror(&self.renderer.path(path), &mut BTreeSet::new(), true),
+            _ => false,
+        }
     }
 
     /// Resolves the exact Item of a documented, generally applicable Iterator implementation.

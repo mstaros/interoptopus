@@ -467,6 +467,12 @@ enum Conv {
     Slice { element: Box<Self>, borrowed: bool },
 }
 
+/// The slice lowerer collects each converted element before the first callback.
+fn owned_walk_sequence(conv: &Conv) -> bool {
+    matches!(conv, Conv::Slice { element, borrowed: false }
+        if matches!(**element, Conv::Same | Conv::Text | Conv::Custom { borrowed: false, .. } | Conv::Parse { borrowed: false, .. }))
+}
+
 /// A lowered parameter: the FFI type and how it converts.
 struct Input {
     ffi: String,
@@ -1086,7 +1092,7 @@ pub fn infer_projected_visits(classifier: &mut Classifier<'_>, renderer: &Render
             let Some(item) = classifier.walk_item(traversal) else { continue };
             for projection in by_owner.get(item.as_str()).into_iter().flatten() {
                 let Some(payload) = classifier.walk_record(projection) else { continue };
-                let visit = crate::classify::Visit::Projected { traversal: traversal.name.clone(), projection: projection.name.clone(), payload };
+                let visit = crate::classify::Visit::Projected { traversal: traversal.name.clone(), projection: projection.name.clone(), payload, factory: None };
                 if let Ok(Planned::Member(member)) = emitter.visit_member(factory, &visit) {
                     candidates.entry(pascal(&format!("{prefix}_{}", member.name))).or_default().push((factory.path.clone(), visit));
                 }
@@ -1096,6 +1102,31 @@ pub fn infer_projected_visits(classifier: &mut Classifier<'_>, renderer: &Render
     if candidates.is_empty() { return; }
     let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
     for (path, visit) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, group)| group) {
+        classifier.platform_visits.entry(path).or_default().push(visit);
+    }
+
+    // Extend only the direct visits that survived decisions and symbol selection.
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let Some((available, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+    let mut configured = BTreeMap::<_, Vec<_>>::new();
+    for factory in functions.iter().filter(|f| available.contains(&f.path)) {
+        let Some(visits) = classifier.platform_visits.get(&factory.path) else { continue };
+        let Some(platform) = classifier.walk_platform(factory) else { continue };
+        for visit in visits {
+            let crate::classify::Visit::Projected { traversal, projection, payload, factory: None } = visit else { continue };
+            for builder in by_owner.get(platform.as_str()).into_iter().flatten().filter(|b| classifier.walk_builder(b)) {
+                if emitter.callable_member(builder).is_some() { continue; }
+                let configured_visit = crate::classify::Visit::Projected { traversal: traversal.clone(), projection: projection.clone(),
+                    payload: payload.clone(), factory: Some(Box::new(factory.clone())) };
+                if let Ok(Planned::Member(member)) = emitter.visit_member(builder, &configured_visit) {
+                    let name = pascal(&format!("{prefix}_{}", member.name));
+                    if !reserved.contains(&name) { configured.entry(name).or_default().push((builder.path.clone(), configured_visit)); }
+                }
+            }
+        }
+    }
+    for (path, visit) in configured.into_values().filter(|group| group.len() == 1).flatten() {
         classifier.platform_visits.entry(path).or_default().push(visit);
     }
 }
@@ -1123,7 +1154,7 @@ fn service_name(classifier: &Classifier<'_>) -> String {
 
 #[derive(Clone, Copy)]
 enum Continuation<'a> {
-    Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type },
+    Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type, builder: Option<&'a Function> },
     Terminal(&'a Function),
 }
 
@@ -1762,15 +1793,16 @@ impl Emitter<'_> {
     fn visit_member(&self, declared: &Function, visit: &crate::classify::Visit) -> Result<Planned, String> {
         match visit {
             crate::classify::Visit::Listing(listing) => self.platform_visit_member(declared, listing),
-            crate::classify::Visit::Projected { traversal, projection, payload } => self.plan_member(declared,
-                Some(Continuation::Visit { method: traversal, projection: Some(projection), payload })),
-            crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some(Continuation::Visit { method, projection: None, payload })),
+            crate::classify::Visit::Projected { traversal, projection, payload, factory } => self.plan_member(factory.as_deref().unwrap_or(declared),
+                Some(Continuation::Visit { method: traversal, projection: Some(projection), payload, builder: factory.as_ref().map(|_| declared) })),
+            crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some(Continuation::Visit { method, projection: None, payload, builder: None })),
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn plan_member(&self, declared: &Function, continuation: Option<Continuation<'_>>) -> Result<Planned, String> {
-        let reader = match continuation { Some(Continuation::Visit { method, projection, payload }) => Some((method, projection, payload)), _ => None };
+        let reader = match continuation { Some(Continuation::Visit { method, projection, payload, .. }) => Some((method, projection, payload)), _ => None };
+        let builder = match continuation { Some(Continuation::Visit { builder, .. }) => builder, _ => None };
         let terminal = match continuation { Some(Continuation::Terminal(method)) => Some(method), _ => None };
         let function = &self.context.classifier.transparent(declared);
         self.reset();
@@ -1889,8 +1921,7 @@ impl Emitter<'_> {
                 }
             }
             let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter `{name}`: {why}"))?;
-            if projected && !matches!(&input.conv, Conv::Slice { element, borrowed: false }
-                if matches!(**element, Conv::Same | Conv::Text | Conv::Custom { borrowed: false, .. } | Conv::Parse { borrowed: false, .. })) {
+            if projected && !owned_walk_sequence(&input.conv) {
                 return Err("a traversal requires owned iterator inputs before the first callback".to_owned());
             }
             if mirror_receiver && let Conv::Mirror { function: rebuild, borrowed: true, fallible } = &input.conv {
@@ -1985,7 +2016,9 @@ impl Emitter<'_> {
             let unit = Type::Tuple(Vec::new());
             let base = if method { member_name } else { free_name(&function.path, mirror_member || terminal_move) };
             let name = if let Some((method, projection, _)) = reader {
-                let mut name = format!("visit_{base}_{}", method.trim_start_matches("r#"));
+                let mut name = format!("visit_{base}");
+                if let Some(builder) = builder { name.push('_'); name.push_str(builder.name.trim_start_matches("r#")); }
+                name.push('_'); name.push_str(method.trim_start_matches("r#"));
                 if let Some(projection) = projection { name.push('_'); name.push_str(projection.trim_start_matches("r#")); }
                 name
             }
@@ -1994,7 +2027,10 @@ impl Emitter<'_> {
             *self.current.borrow_mut() = (base, item_path(&function.path).to_owned());
             let (returns, value) = if let Some((method, projection, token)) = reader {
                 let (traversal, payload) = if let Some(projection) = projection {
-                    // Keep a temporary receiver alive for the entire visit expression.
+                    // Keep even a temporary keyed receiver alive for the entire expression.
+                    let call = if let Some(builder) = builder {
+                        format!("{call}{}", self.walk_builder_suffix(function, builder, &callback_param, &holder_prefix, &mut declarations, &mut setup)?)
+                    } else { call };
                     (format!("{call}.{}().map_err(runtime::error)?", raw(method)), format!("token.{}()", raw(projection)))
                 } else {
                     setup.push(format!("let mut platform = {call};"));
@@ -2025,7 +2061,7 @@ impl Emitter<'_> {
         if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let path = &terminal.unwrap_or(function).path;
+        let path = &builder.or(terminal).unwrap_or(function).path;
         let mut source = wrapper(place, path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         if terminal.is_some() {
             source.insert_str(0, &format!("    /// Consumes the present value returned by `{}` in the same call.\n", function.path));
@@ -2038,6 +2074,28 @@ impl Emitter<'_> {
             else if takes_keyed && !method { 6 }
             else { rank };
         Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle: rebuilt_factory, name, rank, path: path.clone(), source, mirrors, requirements, tuples })))
+    }
+
+    fn walk_builder_suffix(&self, factory: &Function, builder: &Function, callback: &str, holder_prefix: &str,
+        declarations: &mut Vec<String>, setup: &mut Vec<String>) -> Result<String, String> {
+        let builder = self.context.classifier.transparent(builder);
+        let mut args = Vec::new();
+        for (i, (param, ty)) in builder.params.iter().enumerate() {
+            let holders: Vec<_> = self.context.classifier.handles().map(|h| format!("{holder_prefix}{}", snake(last_segment(h)))).collect();
+            let reserved: Vec<_> = declarations.iter().filter_map(|d| d.split_once(':').map(|(n, _)| n))
+                .chain(holders.iter().map(String::as_str)).chain([callback]).collect();
+            let name = fresh_parameter(factory, parameter_name(param, i), &reserved);
+            let input = self.input(&builder, ty)?;
+            match &input.conv {
+                Conv::Same | Conv::Mirror { borrowed: false, .. } => {}
+                Conv::Option(item) if matches!(**item, Conv::Same) => {}
+                conv if owned_walk_sequence(conv) => {}
+                _ => return Err("a walk builder requires owned arguments before the first callback".to_owned()),
+            }
+            declarations.push(format!("{name}: {}", input.ffi));
+            args.push(argument(&name, &input.conv, "self", holder_prefix, setup));
+        }
+        Ok(format!(".{}({})", raw(&builder.name), args.join(", ")))
     }
 
     fn parameter(&self, function: &Function, index: usize, name: &str, ty: &Type) -> Result<Input, String> {

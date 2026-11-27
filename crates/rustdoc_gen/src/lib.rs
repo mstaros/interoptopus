@@ -2078,13 +2078,31 @@ impl<'r> Iterator for CatalogRows<'r> {
     }
 }
 impl<'r> Shelf<'r> {
+    pub fn backwards(mut self) -> Self { self.1.reverse(); self }
+    pub fn reverse_if(self, toggle: impl Into<Option<bool>>) -> Self {
+        if toggle.into().unwrap_or(true) { self.backwards() } else { self }
+    }
+    pub fn select_mode(mut self, mode: mode::Mode) -> Self {
+        match mode { mode::Mode::Read => {}, mode::Mode::Write => self.1.sort(), mode::Mode::Admin() => self.1.truncate(1) };
+        self
+    }
+    pub fn omit(mut self, visitor: impl IntoIterator<Item = impl Into<Bits>>) -> Self {
+        let omitted: Vec<_> = visitor.into_iter().map(|v| v.into().0).collect();
+        self.1.retain(|v| !omitted.contains(v));
+        self
+    }
+    pub fn borrowed_toggle(self, _: &'static bool) -> Self { self }
     pub fn read_all(self) -> Result<CatalogRows<'r>, std::io::Error> {
         if self.1.first() == Some(&23) { return Err(std::io::Error::other("cannot open catalog")); }
         Ok(CatalogRows { host: self.0, numbers: self.1.into_iter() })
     }
     pub fn opaque_rows(self) -> Result<CatalogRows<'r>, Bits> { Err(Bits(1)) }
 }
+impl Shelf<'static> {
+    pub fn permanent_order(self) -> Self { self }
+}
 impl Repo {
+    pub fn visit_catalog_backwards_read_all_into_contents(&self) -> u32 { 37 }
     pub fn catalog(&self) -> Shelf<'_> { Shelf(self, vec![2, 13, 5]) }
     pub fn catalog_for(&self, visitor: impl IntoIterator<Item = impl Into<Bits>>) -> Shelf<'_> {
         Shelf(self, visitor.into_iter().map(|n| n.into().0).collect())
@@ -2768,7 +2786,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (216, 180),
+            (221, 182),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -2778,6 +2796,15 @@ impl Local {
                 assert!(!source.contains(&format!("pub fn visit_{factory}_{blocked}(")));
             }
         }
+        for factory in ["catalog_for", "item_catalog"] {
+            for builder in ["backwards", "reverse_if", "select_mode", "omit"] {
+                assert!(source.contains(&format!("pub fn visit_{factory}_{builder}_read_all_into_contents(")));
+            }
+            for blocked in ["borrowed_toggle", "permanent_order", "backwards_omit"] {
+                assert!(!source.contains(&format!("pub fn visit_{factory}_{blocked}_read_all_into_contents(")));
+            }
+        }
+        assert_eq!(source.matches("pub fn visit_catalog_backwards_read_all_into_contents(").count(), 1);
         for blocked in ["permanent_catalog", "borrowed_catalog"] {
             assert!(!source.contains(&format!("pub fn visit_{blocked}_read_all_into_contents(")));
         }
@@ -2970,6 +2997,15 @@ impl Local {
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let previous_excludes = manifest.configuration.exclude_paths.clone();
+        manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
+        manifest.write(&manifest_path).expect("exclude one walk builder");
+        analyze(&analysis).expect("analyze the remaining builders");
+        generate(&request).expect("emit the remaining builders");
+        let filtered = fs::read_to_string(&generated.rust_module).unwrap();
+        assert!(!filtered.contains("pub fn visit_catalog_for_backwards_read_all_into_contents("));
+        assert!(filtered.contains("pub fn visit_catalog_for_omit_read_all_into_contents("));
+        assert!(filtered.contains("pub fn visit_catalog_for_read_all_into_contents("));
+        manifest.configuration.exclude_paths.clone_from(&previous_excludes);
         manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
             "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
@@ -2993,9 +3029,9 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 207);
+        assert_eq!(generated.emitted, 208);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
-        for path in ["demo::Repo::catalog", "demo::Repo::catalog_for", "demo::Item::catalog"] {
+        for path in ["demo::Repo::catalog", "demo::Repo::catalog_for", "demo::Item::catalog", "demo::Shelf::backwards", "demo::Shelf::reverse_if", "demo::Shelf::select_mode", "demo::Shelf::omit"] {
             assert!(manifest.items.iter().any(|i| i.path == path && i.status == Status::Unresolved));
         }
         for name in ["rows", "fragile", "unavailable", "matching"] {
