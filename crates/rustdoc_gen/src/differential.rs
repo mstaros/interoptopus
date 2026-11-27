@@ -154,6 +154,19 @@ fn main() {
             println!("walk-keys={state}/{}",rows.join("|"));
         }}}
     }
+    for keyed in [false,true] { for seed in [0,3,99] { for value in [0,5,7] { for edit in 0..3 {
+        let outcome=(|| {
+            let parent = if keyed { Some(repo.find(seed).ok_or(())?) } else { None };
+            let mut sheet = if let Some(item)=&parent { item.worksheet() } else { repo.worksheet(seed) }.map_err(|_| ())?;
+            let selected = match edit {
+                0 => &mut sheet, 1 => sheet.choose(value).map_err(|_| ())?,
+                _ => sheet.adopt(&repo.find(value).ok_or(())?).map_err(|_| ())?,
+            };
+            selected.seal().map(|item| item.id()).map_err(|_| ())
+        })();
+        let shown=outcome.map_or_else(|()|"error".to_owned(),|id|id.to_string());
+        println!("worksheet={shown}/{}",repo.worksheet_trace());
+    }}}}
     let captured = repo.config();
     let original = captured.serial();
     let fresh = repo.config();
@@ -828,6 +841,20 @@ static class Program
             Console.WriteLine($"walk-keys={keyState}/{string.Join("|",keyText)}");
         }
         if (repo.VisitCatalogReadAllPiece() != 89) throw new InvalidOperationException("key visitor collision");
+        foreach (bool keyedSheet in new[]{false,true}) foreach (uint initial in new uint[]{0,3,99})
+        foreach (uint nextValue in new uint[]{0,5,7}) foreach (int edit in new[]{0,1,2}) {
+            string sheetResult;
+            try {
+                uint key = (keyedSheet,edit) switch {
+                    (false,0) => repo.WorksheetSeal(initial), (true,0) => repo.ItemWorksheetSeal(initial),
+                    (false,1) => repo.WorksheetChooseThenSeal(initial,nextValue), (true,1) => repo.ItemWorksheetChooseThenSeal(initial,nextValue),
+                    (false,2) => repo.WorksheetAdoptThenSeal(initial,nextValue), _ => repo.ItemWorksheetAdoptThenSeal(initial,nextValue)
+                };
+                sheetResult=key.ToString();
+            } catch (EnumException<Error>) { sheetResult="error"; }
+            Console.WriteLine($"worksheet={sheetResult}/{repo.WorksheetTrace()}");
+        }
+        if (repo.WorksheetReservedThenSeal() != 91) throw new InvalidOperationException("worksheet name collision");
         if (repo.VisitReservedCatalogReadAllIntoContents() != 41) throw new InvalidOperationException("catalog name collision");
         if (repo.VisitCatalogBackwardsReadAllIntoContents() != 37) throw new InvalidOperationException("configured catalog name collision");
         ConfigScope oldConfig = default;

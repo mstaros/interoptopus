@@ -1188,8 +1188,8 @@ pub struct Classifier<'a> {
     pub(crate) retained_fields: BTreeMap<String, Vec<(String, Type)>>,
     /// Root paths whose manifest decision explicitly requests collection.
     pub(crate) collected_paths: BTreeSet<String>,
-    /// Existing shared factories that can supply each consuming method's receiver in one call.
-    pub(crate) terminal_factories: BTreeMap<String, Vec<Function>>,
+    /// Factory routes that execute a terminal on its live native receiver.
+    pub(crate) terminal_factories: BTreeMap<String, Vec<crate::facade::terminal::Route>>,
     /// Public native destination of an explicitly converted factory result.
     pub(crate) from_factories: BTreeMap<String, String>,
     /// Each fallible keyed builder's owned input and matching read-only accessor.

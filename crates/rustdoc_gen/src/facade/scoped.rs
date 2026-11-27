@@ -59,7 +59,7 @@ fn closed(ty: &Type) -> bool {
 }
 
 /// Only the workspace borrows across calls. Every ordinary argument must be constructible for this call.
-fn call_input(ty: &Type) -> bool {
+pub(super) fn call_input(ty: &Type) -> bool {
     match ty {
         Type::Primitive(_) => true,
         Type::ResolvedPath(path) => call_path(path),
