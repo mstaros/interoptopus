@@ -81,6 +81,15 @@ fn main() {
             }
         }
     }
+    for id in [1, 2, 3, 5, 7] { for reverse in [false, true] {
+        let item = repo.find(id).unwrap();
+        let observed = {
+            let mut journal = <demo::Journal as Default>::default();
+            let outcome = if reverse { item.survey().reverse(&mut journal) } else { item.survey().forward(&mut journal) };
+            outcome.map_or_else(|_| "error".to_owned(), |()| journal.rows.join("|"))
+        };
+        println!("survey={observed}/{}", repo.survey_drop_size());
+    }}
     for value in [0, 2, 7] {
         let made = demo::prepare_draft(value).map(demo::Repo::from);
         println!("draft={}/{}", made.is_ok(), repo.draft_trace());
@@ -662,6 +671,18 @@ static class Program
                     Console.WriteLine($"entry-labels={entryName.String}|{entrySuffix.String}");
                 } catch (EnumException<Error>) { Console.WriteLine("entry-labels=error"); }
             }
+        }
+        foreach (uint id in new uint[] { 1, 2, 3, 5, 7 }) foreach (bool reverse in new[] { false, true }) {
+            using var owner = Repo.Open(path);
+            string observed;
+            try {
+                using var rows = reverse ? owner.ItemSurveyReverseWithJournal(id) : owner.ItemSurveyForwardWithJournal(id);
+                owner.Dispose();
+                var labels = new List<string>();
+                for (int i = 0; i < rows.Count; i++) { using var label = rows[i]; labels.Add(label.String); }
+                observed = string.Join("|", labels);
+            } catch (EnumException<Error>) { observed = "error"; }
+            Console.WriteLine($"survey={observed}/{repo.SurveyDropSize()}");
         }
         foreach (uint number in new uint[] { 0, 2, 7 }) {
             bool success;

@@ -494,6 +494,7 @@ fn classifier_for<'a>(
     facade::terminal::infer(&mut classifier, renderer, functions, decisions);
     facade::infer_projected_visits(&mut classifier, renderer, functions, decisions);
     facade::infer_from_factories(&mut classifier, renderer, functions, decisions);
+    facade::infer_recorders(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -1036,6 +1037,53 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
 "#;
 
     const OWNED_DEMO: &str = r#"
+pub trait SurveySink { fn observe(&mut self, value: String); }
+pub trait OtherSink {}
+pub struct Journal {
+    pub rows: Vec<String>,
+    marker: std::rc::Rc<()>,
+}
+impl Default for Journal {
+    fn default() -> Self { Self { rows: vec!["header".into()], marker: std::rc::Rc::new(()) } }
+}
+impl Journal {
+    #[allow(dead_code)]
+    fn default() -> Self { panic!("the binding must call the standard trait") }
+}
+thread_local! { static SURVEY_DROP_SIZE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+impl Drop for Journal {
+    fn drop(&mut self) { let _ = &self.marker; SURVEY_DROP_SIZE.set(self.rows.len()); }
+}
+impl SurveySink for Journal { fn observe(&mut self, value: String) { self.rows.push(value); } }
+impl OtherSink for Journal {}
+#[derive(Default)]
+pub struct Backup { pub items: Vec<u32>, _marker: std::rc::Rc<()> }
+impl OtherSink for Backup {}
+
+pub struct Survey<'item, 'repo> { item: &'item Item<'repo> }
+impl<'r> Item<'r> {
+    pub fn survey(&self) -> Survey<'_, 'r> { Survey { item: self } }
+}
+impl Survey<'_, '_> {
+    fn run(&self, sink: &mut impl SurveySink, reverse: bool) -> std::io::Result<()> {
+        for i in 1..self.item.id.min(5) {
+            let n = if reverse { self.item.id - i } else { i };
+            sink.observe(format!("étape-{n}"));
+            if self.item.id == 2 { return Err(std::io::Error::other("partial survey")); }
+        }
+        Ok(())
+    }
+    pub fn forward<V: SurveySink>(&self, sink: &mut V) -> std::io::Result<()> { self.run(sink, false) }
+    pub fn reverse<V>(&self, sink: &mut V) -> std::io::Result<()> where V: SurveySink { self.run(sink, true) }
+    pub fn reserved<V: SurveySink>(&self, sink: &mut V) -> std::io::Result<()> { self.run(sink, true) }
+    pub fn ambiguous<V: OtherSink>(&self, _: &mut V) -> std::io::Result<()> { Ok(()) }
+    pub fn permanent<V: SurveySink>(&self, _: &'static mut V) -> std::io::Result<()> { Ok(()) }
+}
+impl Repo {
+    pub fn item_survey_reserved_with_journal(&self) -> u32 { 93 }
+    pub fn survey_drop_size(&self) -> usize { SURVEY_DROP_SIZE.get() }
+}
+
 impl From<std::convert::Infallible> for Bits {
     fn from(never: std::convert::Infallible) -> Self { match never {} }
 }
@@ -2845,10 +2893,17 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (225, 185),
+            (229, 189),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        for method in ["forward", "reverse"] {
+            assert!(source.contains(&format!("pub fn item_survey_{method}_with_journal(")));
+        }
+        assert!(source.contains("<demo::Journal as std::default::Default>::default()"));
+        assert_eq!(source.matches("pub fn item_survey_reserved_with_journal(").count(), 1);
+        assert!(!source.contains("pub fn item_survey_ambiguous_"));
+        assert!(!source.contains("pub fn item_survey_permanent_"));
         assert!(source.contains("pub fn prepare_draft_into_repo("));
         assert!(source.contains("pub fn ticket_draft_build_into_repo("));
         assert!(source.contains("<demo::Repo as std::convert::From<_>>::from"));
@@ -3064,6 +3119,7 @@ impl Local {
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let previous_excludes = manifest.configuration.exclude_paths.clone();
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
+        manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
         manifest.write(&manifest_path).expect("exclude one walk builder");
         analyze(&analysis).expect("analyze the remaining builders");
         generate(&request).expect("emit the remaining builders");
@@ -3071,6 +3127,9 @@ impl Local {
         assert!(!filtered.contains("pub fn visit_catalog_for_backwards_read_all_into_contents("));
         assert!(filtered.contains("pub fn visit_catalog_for_omit_read_all_into_contents("));
         assert!(filtered.contains("pub fn visit_catalog_for_read_all_into_contents("));
+        assert!(!filtered.contains("pub fn item_survey_forward_with_journal("));
+        assert!(!filtered.contains("pub fn item_survey_reverse_with_journal("));
+        assert!(filtered.contains("pub fn item_survey_reserved_with_journal("));
         manifest.configuration.exclude_paths.clone_from(&previous_excludes);
         manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
             "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents"].map(str::to_owned));
@@ -3091,13 +3150,13 @@ impl Local {
             assert!(!filtered.contains(&format!("pub fn {name}(")));
         }
         manifest.configuration.exclude_paths = previous_excludes;
-        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all", "demo::Item::survey"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 212);
+        assert_eq!(generated.emitted, 214);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
-        for path in ["demo::Repo::catalog", "demo::Repo::catalog_for", "demo::Item::catalog", "demo::Shelf::backwards", "demo::Shelf::reverse_if", "demo::Shelf::select_mode", "demo::Shelf::omit"] {
+        for path in ["demo::Survey::forward", "demo::Survey::reverse", "demo::Repo::catalog", "demo::Repo::catalog_for", "demo::Item::catalog", "demo::Shelf::backwards", "demo::Shelf::reverse_if", "demo::Shelf::select_mode", "demo::Shelf::omit"] {
             assert!(manifest.items.iter().any(|i| i.path == path && i.status == Status::Unresolved));
         }
         for name in ["rows", "fragile", "unavailable", "matching"] {

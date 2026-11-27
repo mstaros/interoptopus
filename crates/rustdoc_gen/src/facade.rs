@@ -1153,6 +1153,37 @@ pub fn infer_from_factories(classifier: &mut Classifier<'_>, renderer: &Renderer
         .flat_map(|(_, group)| group).collect();
 }
 
+/// Materialize a call-local Default traversal delegate and return its owned records.
+pub fn infer_recorders(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+    let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
+    let allowed = |f: &&Function| !decided.contains(f.path.as_str()) && !classifier.excludes(&f.path)
+        && !f.owner.as_ref().is_some_and(|owner| classifier.excludes(&format!("{owner}::{}", f.name)));
+    let mut factories = BTreeMap::<_, Vec<_>>::new();
+    for f in functions.iter().filter(allowed) {
+        if let Some(platform) = classifier.recorder_platform(f) { factories.entry(platform).or_default().push(f); }
+    }
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    for method in functions.iter().filter(allowed) {
+        let Some(group) = method.owner.as_ref().and_then(|owner| factories.get(owner)) else { continue };
+        let Some(recorder) = classifier.default_recorder(method) else { continue };
+        if emitter.callable_member(method).is_some() { continue; }
+        for factory in group {
+            let visit = crate::classify::Visit::Recorded { factory: Box::new((*factory).clone()), recorder: recorder.clone() };
+            if let Ok(Planned::Member(member)) = emitter.visit_member(method, &visit) {
+                let name = pascal(&format!("{}_{}", native_service_prefix(&emitter.service), member.name));
+                candidates.entry(name).or_default().push((method.path.clone(), visit));
+            }
+        }
+    }
+    if candidates.is_empty() { return; }
+    let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+    for (path, visit) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, v)| v) {
+        classifier.platform_visits.entry(path).or_default().push(visit);
+    }
+}
+
 impl crate::classify::PlatformVisit {
     fn member_name(&self) -> String {
         let mut name = format!("visit_{}_{}", self.factory.trim_start_matches("r#"), self.listing.trim_start_matches("r#"));
@@ -1178,6 +1209,7 @@ fn service_name(classifier: &Classifier<'_>) -> String {
 enum Continuation<'a> {
     Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type, builder: Option<&'a Function> },
     Terminal(&'a Function),
+    Recorded { method: &'a Function, recorder: &'a crate::classify::Recorder },
 }
 
 struct Emitter<'a> {
@@ -1863,6 +1895,7 @@ impl Emitter<'_> {
     fn visit_member(&self, declared: &Function, visit: &crate::classify::Visit) -> Result<Planned, String> {
         match visit {
             crate::classify::Visit::Listing(listing) => self.platform_visit_member(declared, listing),
+            crate::classify::Visit::Recorded { factory, recorder } => self.plan_member(factory, Some(Continuation::Recorded { method: declared, recorder })),
             crate::classify::Visit::Projected { traversal, projection, payload, factory } => self.plan_member(factory.as_deref().unwrap_or(declared),
                 Some(Continuation::Visit { method: traversal, projection: Some(projection), payload, builder: factory.as_ref().map(|_| declared) })),
             crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some(Continuation::Visit { method, projection: None, payload, builder: None })),
@@ -1874,6 +1907,7 @@ impl Emitter<'_> {
         let reader = match continuation { Some(Continuation::Visit { method, projection, payload, .. }) => Some((method, projection, payload)), _ => None };
         let builder = match continuation { Some(Continuation::Visit { builder, .. }) => builder, _ => None };
         let terminal = match continuation { Some(Continuation::Terminal(method)) => Some(method), _ => None };
+        let recorded = match continuation { Some(Continuation::Recorded { method, recorder }) => Some((method, recorder)), _ => None };
         let function = &self.context.classifier.transparent(declared);
         self.reset();
         if let Some(path) = [&function.owner, &function.owner_public].into_iter().flatten().find(|path| {
@@ -2092,6 +2126,9 @@ impl Emitter<'_> {
                 if let Some(projection) = projection { name.push('_'); name.push_str(projection.trim_start_matches("r#")); }
                 name
             }
+                else if let Some((method, recorder)) = recorded {
+                    format!("{}_{}_with_{}", base.trim_start_matches("r#"), method.name.trim_start_matches("r#"), snake(last_segment(&recorder.public)))
+                }
                 else if let Some(end) = terminal { format!("{}_{}", base.trim_start_matches("r#"), end.name.trim_start_matches("r#")) }
                 else if visiting { format!("visit_{base}") } else { escaped(&base) };
             *self.current.borrow_mut() = (base, item_path(&function.path).to_owned());
@@ -2109,6 +2146,10 @@ impl Emitter<'_> {
                 let (callback, returns, value) = self.visitor_output(function, token, &payload, projection.is_none(), &traversal, &callback_param)?;
                 declarations.push(format!("{callback_param}: {callback}"));
                 (returns, value)
+            } else if let Some((method, recorder)) = recorded {
+                setup.push(format!("let mut recorder_ = <{} as std::default::Default>::default();", rust_path(&recorder.public)));
+                setup.push(format!("{call}.{}(&mut recorder_).map_err(runtime::error)?;", raw(&method.name)));
+                self.payload_out(&recorder.vector, &format!("recorder_.{}", raw(&recorder.field)))?
             } else if let Some(end) = terminal {
                 self.terminal_output(function, end, &call, &holder_prefix, &mut declarations, &mut setup)?
             } else if let Some((token, optional)) = visit {
@@ -2131,14 +2172,17 @@ impl Emitter<'_> {
         if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let path = &builder.or(terminal).unwrap_or(function).path;
+        let path = &builder.or(terminal).or_else(|| recorded.map(|(method, _)| method)).unwrap_or(function).path;
         let mut source = wrapper(place, path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
+        if let Some((_, recorder)) = recorded {
+            source.insert_str(0, &format!("    /// Returns `{}::{}` after a successful traversal with its default recorder.\n", recorder.public, recorder.field));
+        }
         if terminal.is_some() {
             source.insert_str(0, &format!("    /// Consumes the present value returned by `{}` in the same call.\n", function.path));
         }
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }

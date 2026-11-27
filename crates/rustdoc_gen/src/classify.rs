@@ -451,6 +451,8 @@ pub struct Implementations {
     byte_slice_traits: BTreeSet<String>,
     /// Concrete value types with a direct, unconditional standard `Clone` implementation.
     cloneable_types: BTreeSet<String>,
+    /// The sole public Vec field on a concrete, non-packed struct, including structs with private state.
+    recorder_vectors: BTreeMap<String, (String, Type)>,
     /// Concrete nominal values with an unconditional standard `Default` implementation.
     default_types: BTreeSet<String>,
     /// Opaque source values and their concrete `From` destinations, with public Rust paths.
@@ -746,6 +748,18 @@ impl Implementations {
 
     fn add_struct(&mut self, krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struct, canonical: String, public: &str) {
         let dependency = canonical.split("::").next() != self.root.as_deref();
+        if structure.generics.params.is_empty() && item.deprecation.is_none()
+            && !item.attrs.iter().any(|attr| matches!(attr, Attribute::Repr(repr) if repr.packed.is_some()))
+            && let StructKind::Plain { fields, .. } = &structure.kind
+        {
+            let mut vectors = fields.iter().filter_map(|id| krate.index.get(id)).filter_map(|field| {
+                if field.deprecation.is_some() || field.visibility != rustdoc_types::Visibility::Public { return None; }
+                let ItemEnum::StructField(ty @ Type::ResolvedPath(path)) = &field.inner else { return None };
+                if renderer.path(path) != "alloc::vec::Vec" || !matches!(plain_args(path), Some([GenericArg::Type(_)])) { return None; }
+                Some((field.name.clone()?, portable(ty, renderer)))
+            });
+            if let Some(field) = vectors.next() && vectors.next().is_none() { self.recorder_vectors.insert(canonical.clone(), field); }
+        }
         if dependency && item.deprecation.is_none() && !structure.generics.params.is_empty()
             && structure.generics.params.iter().all(|p| matches!(p.kind, GenericParamDefKind::Lifetime { .. })) {
             let mut readers = surface::dependency_methods(krate, renderer, &structure.impls, &canonical, public);
@@ -1141,6 +1155,15 @@ pub enum Visit {
     Reader { method: String, payload: Type },
     /// A configured visit is indexed by the builder method and retains its supplying factory.
     Projected { traversal: String, projection: String, payload: Type, factory: Option<Box<Function>> },
+    Recorded { factory: Box<Function>, recorder: Recorder },
+}
+
+/// The concrete Default visitor and its readable output.
+#[derive(Clone, Debug)]
+pub struct Recorder {
+    pub public: String,
+    pub field: String,
+    pub vector: Type,
 }
 
 /// Classifies surface functions against a type map and exclusion rules.
@@ -1287,8 +1310,7 @@ impl<'a> Classifier<'a> {
         if let Some(prefix) = self.exclude_paths.iter().find(|prefix| is_under(&function.path, prefix) || declared.as_ref().is_some_and(|p| is_under(p, prefix))) {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::ExcludedPath, prefix.clone())] };
         }
-        if self.from_factories.contains_key(&function.path) || self.terminal_factories.contains_key(&function.path)
-            || matches!(self.platform_visits.get(&function.path).and_then(|v| v.first()), Some(Visit::Projected { factory: Some(_), .. })) {
+        if self.from_factories.contains_key(&function.path) || self.terminal_factories.contains_key(&function.path) {
             // The full call, including the selected factory, passed the normal argument and output lowerers.
             return Verdict { class: Class::Automatic, reasons: Vec::new() };
         }
@@ -1296,6 +1318,7 @@ impl<'a> Classifier<'a> {
         let mut lowered = self.transparent(projected.as_ref().unwrap_or(function));
         if let Some(visit) = self.platform_visits.get(&function.path).and_then(|visits| visits.first()) {
             lowered.output = Some(match visit {
+                Visit::Recorded { .. } | Visit::Projected { factory: Some(_), .. } => return Verdict { class: Class::Automatic, reasons: Vec::new() },
                 Visit::Listing(listing) => {
                     lowered.owner = Some(listing.owner.clone());
                     lowered.receiver = Receiver::Shared;
@@ -1505,6 +1528,41 @@ impl<'a> Classifier<'a> {
         let path = self.renderer.path(&platform);
         (self.mapping(&path).is_none() && self.implementations.has_lifetime(&path)
             && matches!(plain_args(&platform), Some([GenericArg::Lifetime(lt)]) if lt != "'static")).then_some(path)
+    }
+
+    /// A shared zero-argument factory lends a platform through an ordinary, general receiver.
+    pub(crate) fn recorder_platform(&self, f: &Function) -> Option<String> {
+        if f.receiver != Receiver::Shared || !f.dependency_method() || f.deref_owner.is_some() || !f.params.is_empty()
+            || !matches!(self.owner_mapping(f), Some(Mapping::Handle | Mapping::Keyed(_))) { return None; }
+        let Type::ResolvedPath(platform) = self.resolve_type(f.output.as_ref()?) else { return None };
+        let target = self.renderer.path(&platform);
+        let args = plain_args(&platform)?;
+        (self.mapping(&target).is_none() && self.implementations.has_lifetime(&target) && !args.is_empty()
+            && args.iter().all(|arg| matches!(arg, GenericArg::Lifetime(lt) if lt != "'static"))).then_some(target)
+    }
+
+    /// Resolve the exact trait on a call-scoped mutable delegate and its one documented recorder.
+    pub(crate) fn default_recorder(&self, f: &Function) -> Option<Recorder> {
+        if f.receiver != Receiver::Shared || !f.scoped_receiver || f.deref_owner.is_some() || f.deprecated || f.header.is_unsafe
+            || f.header.is_async || f.has_other_bounds || !f.consts.is_empty() || f.generics.len() != 1 { return None; }
+        let [(_, Type::BorrowedRef { is_mutable: true, lifetime, type_ })] = f.params.as_slice() else { return None };
+        if lifetime.as_deref().is_some_and(|lt| lt != "'_" && !f.local_lifetimes.iter().any(|x| x == lt)) { return None; }
+        let Type::Generic(param) = type_.as_ref() else { return None };
+        let [GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params }] = f.generics.get(param)?.as_slice() else { return None };
+        if !generic_params.is_empty() || !matches!(plain_args(trait_), Some([])) { return None; }
+        let Type::ResolvedPath(result) = self.resolve_type(f.output.as_ref()?) else { return None };
+        let [GenericArg::Type(ok), GenericArg::Type(error)] = plain_args(&result)? else { return None };
+        if self.renderer.path(&result) != "core::result::Result" || !matches!(ok, Type::Tuple(items) if items.is_empty()) || !self.displayable_call_error(error) { return None; }
+        let required = self.renderer.path(trait_);
+        let facts = self.implementations;
+        let mut choices = facts.recorder_vectors.iter().filter_map(|(ty, (field, vector))| {
+            if !facts.default_types.contains(ty) || !facts.concrete_traits.get(ty)?.contains(&required) { return None; }
+            let public = facts.concrete_public_path(ty)?;
+            if [ty.as_str(), &public].iter().any(|p| self.excludes(&format!("{p}::{field}"))) { return None; }
+            Some(Recorder { public, field: field.clone(), vector: vector.clone() })
+        });
+        let choice = choices.next()?;
+        choices.next().is_none().then_some(choice)
     }
 
     /// A collection of native values can be fully materialized before entering managed code.
