@@ -189,11 +189,11 @@ pub fn dependency_methods(krate: &Crate, renderer: &Renderer, impls: &[Id], cano
 /// or extend lifetimes. The method must apply to any instantiation that expression returns.
 pub fn general_receiver(krate: &Crate, imp: &rustdoc_types::Impl, owner: &Path) -> bool {
     let Some(item) = krate.index.get(&owner.id) else { return false };
-    let params = match &item.inner {
-        ItemEnum::Struct(s) => &s.generics.params,
-        ItemEnum::Enum(e) => &e.generics.params,
-        ItemEnum::Union(u) => &u.generics.params,
-        ItemEnum::TypeAlias(a) => &a.generics.params,
+    let declaration = match &item.inner {
+        ItemEnum::Struct(s) => &s.generics,
+        ItemEnum::Enum(e) => &e.generics,
+        ItemEnum::Union(u) => &u.generics,
+        ItemEnum::TypeAlias(a) => &a.generics,
         _ => return false,
     };
     let args: &[GenericArg] = match owner.args.as_deref() {
@@ -201,15 +201,39 @@ pub fn general_receiver(krate: &Crate, imp: &rustdoc_types::Impl, owner: &Path) 
         Some(GenericArgs::AngleBracketed { args, constraints }) if constraints.is_empty() => args,
         _ => return false,
     };
-    let unbounded = imp.generics.params.iter().all(|p| match &p.kind {
+    // Bounds repeated on the impl already hold for every instantiation of the type.
+    let plain_trait_id = |bound: &GenericBound| match bound {
+        GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None }
+            if generic_params.is_empty() && matches!(plain_args(trait_), Some([])) => Some(trait_.id),
+        _ => None,
+    };
+    let implied_bounds = |name: &str, bounds: &[GenericBound]| {
+        if bounds.is_empty() { return true; }
+        let args = args.iter().filter(|a| !matches!(a, GenericArg::Lifetime(_)));
+        let params = declaration.params.iter().filter(|p| !matches!(p.kind, GenericParamDefKind::Lifetime { .. }));
+        let Some((_, param)) = args.zip(params).find(|(arg, _)| matches!(arg, GenericArg::Type(Type::Generic(n)) if n == name))
+            else { return false };
+        let GenericParamDefKind::Type { bounds: direct, .. } = &param.kind else { return false };
+        let predicates = declaration.where_predicates.iter().filter_map(|p| match p {
+            WherePredicate::BoundPredicate { type_: Type::Generic(n), bounds, generic_params }
+                if n == &param.name && generic_params.is_empty() => Some(bounds),
+            _ => None,
+        }).flatten();
+        bounds.iter().all(|bound| plain_trait_id(bound).is_some_and(|id|
+            direct.iter().chain(predicates.clone()).any(|declared| plain_trait_id(declared) == Some(id))))
+    };
+    let general_params = imp.generics.params.iter().all(|p| match &p.kind {
         GenericParamDefKind::Lifetime { outlives } => outlives.is_empty(),
-        GenericParamDefKind::Type { bounds, .. } => bounds.is_empty(),
+        GenericParamDefKind::Type { bounds, .. } => implied_bounds(&p.name, bounds),
         GenericParamDefKind::Const { .. } => false,
     });
+    let general_predicates = imp.generics.where_predicates.iter().all(|predicate| matches!(predicate,
+        WherePredicate::BoundPredicate { type_: Type::Generic(name), bounds, generic_params }
+            if generic_params.is_empty() && implied_bounds(name, bounds)));
     // Omitting a defaulted type argument specializes it. Elided lifetimes stay independent.
-    let arity = params.iter().filter(|p| !matches!(p.kind, GenericParamDefKind::Lifetime { .. })).count();
+    let arity = declaration.params.iter().filter(|p| !matches!(p.kind, GenericParamDefKind::Lifetime { .. })).count();
     let mut used = HashSet::new();
-    unbounded && imp.generics.where_predicates.is_empty()
+    general_params && general_predicates
         && args.iter().filter(|arg| !matches!(arg, GenericArg::Lifetime(_))).count() == arity
         && args.iter().all(|arg| match arg {
             GenericArg::Lifetime(name) if name == "'_" => true,

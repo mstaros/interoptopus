@@ -765,8 +765,8 @@ mod tests {
     fn extract_rejects_features_for_a_root_that_depends_on_itself() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        // gix's shape: a dev-dependency on the crate itself, for which cargo reads `demo/extra` as a
-        // feature of that dependency, and `cargo doc` drops it.
+        // A self dev-dependency makes Cargo interpret `demo/extra` as a dependency feature,
+        // which `cargo doc` then drops.
         let files = [
             ("Cargo.toml", "[workspace]\nmembers = [\"demo\"]\nresolver = \"3\"\n"),
             (
@@ -811,7 +811,7 @@ mod tests {
         lock.args(["generate-lockfile", "--offline", "--manifest-path"]).arg(&manifest);
         run(lock, "cargo generate-lockfile").unwrap();
 
-        // `demo` lies outside the workspace of `app`, as gix lies outside GixSharp's as a git dependency.
+        // The dependency is outside the application's workspace.
         let request = ExtractRequest { workspace_manifest: manifest, ..demo_request(root, &[]) };
         let result = extract(&request).unwrap();
         let names: Vec<&str> = result.crates.iter().map(|krate| krate.name.as_str()).collect();

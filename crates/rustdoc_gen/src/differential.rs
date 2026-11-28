@@ -196,6 +196,15 @@ fn main() {
         })();
         println!("peer-record={}/{}", result.map_or_else(|()| "error".into(), |v| v.to_string()), repo.worksheet_trace());
     }}}}
+    for key in [0, 2, 9] { for rounds in [0, 1, 2, 3, 4] { for mode in 0..4 {
+        let answer = repo.find(key).ok_or(()).and_then(|item| {
+            item.review_branch(rounds, &mut |builder| match mode {
+                0 => builder, 1 => builder.mark(7), 2 => builder.weigh(None),
+                _ => builder.weigh(Some(demo::PlainInspection { number: 5 })),
+            }).map(|b| b.value()).map_err(|_| ())
+        });
+        println!("branch-adjust={}/{}", answer.map_or_else(|()| "error".into(), |n| n.to_string()), repo.worksheet_trace());
+    }}}
     let captured = repo.config();
     let original = captured.serial();
     let fresh = repo.config();
@@ -919,6 +928,22 @@ static class Program
                 answer = record.number.ToString();
             } catch (EnumException<Error>) { answer = "error"; }
             Console.WriteLine($"peer-record={answer}/{repo.WorksheetTrace()}");
+        }
+        foreach (uint key in new uint[]{0, 2, 9}) foreach (byte rounds in new byte[]{0, 1, 2, 3, 4}) foreach (int setting in new[]{0,1,2,3}) {
+            string result;
+            try {
+                using var branch = setting switch {
+                    0 => Branch.ItemReviewBranch(repo, key, rounds),
+                    1 => Branch.ItemReviewBranchWithMark(repo, key, rounds, 7),
+                    2 => Branch.ItemReviewBranchWithWeigh(repo, key, rounds, OptionPlainInspection.None),
+                    _ => Branch.ItemReviewBranchWithWeigh(repo, key, rounds, OptionPlainInspection.Some(new PlainInspection { number = 5 })),
+                };
+                result = branch.Value().ToString();
+            } catch (EnumException<Error>) { result = "error"; }
+            Console.WriteLine($"branch-adjust={result}/{repo.WorksheetTrace()}");
+        }
+        using (var reserved = Branch.ItemReviewBranchWithReserved(repo, 2)) {
+            if (reserved.Value() != 95) throw new InvalidOperationException("callback setter name collision");
         }
         if (repo.WorksheetAdjustTallyThenReadPeer() != 94) throw new InvalidOperationException("configured peer read collision");
         if (repo.WorksheetReservedThenSeal() != 91) throw new InvalidOperationException("worksheet name collision");

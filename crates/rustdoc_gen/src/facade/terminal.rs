@@ -9,6 +9,7 @@ use super::{
 #[derive(Clone, Debug)]
 pub enum Route {
     Optional(Function),
+    BuilderCallback(Function),
     Mutable { factory: Function, view: Option<Box<Function>>, end: Box<Function> },
     Summary { factory: Function, setter: Option<Box<Function>>, end: Box<Function> },
 }
@@ -185,6 +186,7 @@ pub fn infer_mutable(classifier: &mut Classifier<'_>, renderer: &Renderer, funct
         }
     }
     infer_peer_summaries(classifier, renderer, functions, decisions, &methods);
+    infer_builder_callbacks(classifier, renderer, functions, decisions, &methods);
 }
 
 /// Checked reads of a shared peer return a complete record of owned scalars.
@@ -261,9 +263,66 @@ fn infer_peer_summaries(classifier: &mut Classifier<'_>, renderer: &Renderer, fu
     }
 }
 
+/// A native higher-ranked callback can move its builder through a setter on every invocation.
+fn callback_builder(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<String> {
+    use rustdoc_types::{GenericArgs, GenericParamDefKind};
+
+    if !f.dependency_method() || !classifier.rebuilt_factory_receiver(f) || f.deref_owner.is_some() { return None; }
+    let Type::ResolvedPath(result) = success(f, classifier, renderer)? else { return None };
+    let result = renderer.path(&result);
+    if classifier.excludes(&result) || !classifier.implementations().is_concrete_value(&result)
+        || classifier.mapping(&result) != Some(Mapping::Owned) { return None; }
+    let (_, Type::BorrowedRef { lifetime, is_mutable: true, type_ }) = f.params.last()? else { return None };
+    let Type::DynTrait(callback) = type_.as_ref() else { return None };
+    let [bound] = callback.traits.as_slice() else { return None };
+    let [binder] = bound.generic_params.as_slice() else { return None };
+    if lifetime.as_deref().is_some_and(|lt| lt != "'_") || callback.lifetime.as_deref().is_some_and(|lt| lt != "'_")
+        || !matches!(&binder.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty())
+        || renderer.path(&bound.trait_) != "core::ops::function::FnMut" { return None; }
+    let Some(GenericArgs::Parenthesized { inputs, output: Some(output) }) = bound.trait_.args.as_deref() else { return None };
+    let [input @ Type::ResolvedPath(builder)] = inputs.as_slice() else { return None };
+    let args = plain_args(builder)?;
+    let name = renderer.path(builder);
+    (input == output && !classifier.excludes(&name) && args.iter().any(|a| matches!(a, GenericArg::Lifetime(lt) if lt == &binder.name))
+        && args.iter().all(|a| match a {
+            GenericArg::Lifetime(lt) => lt == &binder.name,
+            GenericArg::Type(Type::ResolvedPath(p)) => matches!(plain_args(p), Some([])) && !classifier.excludes(&renderer.path(p)),
+            GenericArg::Type(Type::Primitive(_)) => true,
+            _ => false,
+        })).then_some(name)
+}
+
+fn infer_builder_callbacks(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision],
+    methods: &BTreeMap<&str, Vec<&Function>>) {
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    for factory in methods.values().flatten().copied() {
+        let Some(builder) = callback_builder(factory, classifier, renderer) else { continue };
+        let setters = methods.get(builder.as_str()).into_iter().flatten().copied().filter(|f|
+            f.dependency_builder_candidate() && f.deref_owner.is_none() && !f.has_other_bounds && f.generics.is_empty() && f.consts.is_empty()
+            && f.params.len() <= 1 && matches!(&f.output, Some(Type::Generic(n)) if n == "Self"));
+        for declared in std::iter::once(factory).chain(setters) {
+            if emitter.callable_member(declared).is_some() { continue; }
+            let route = Route::BuilderCallback(factory.clone());
+            if let Ok(Planned::Member(m)) = emitter.terminal_member(declared, &route)
+                && m.place == Place::Owned && m.path == declared.path && let Some((owner, _)) = &m.owned_type {
+                let name = pascal(&format!("{}_{}", native_service_prefix(owner), m.name));
+                candidates.entry(name).or_default().push((declared.path.clone(), route));
+            }
+        }
+    }
+    if candidates.is_empty() { return; }
+    let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+    for (path, route) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, v)| v) {
+        classifier.terminal_factories.entry(path).or_default().push(route);
+    }
+}
+
 impl Emitter<'_> {
     pub(super) fn terminal_member(&self, declared: &Function, route: &Route) -> Result<Planned, String> {
         match route {
+            Route::BuilderCallback(factory) => self.plan_member(factory, Some(Continuation::BuilderCallback((declared.path != factory.path).then_some(declared)))),
             Route::Optional(factory) => self.plan_member(factory, Some(Continuation::Terminal(declared))),
             Route::Summary { factory, setter, end } => self.plan_member(factory, Some(Continuation::Summary {
                 configure: setter.as_deref().map(|s| (declared, s)), end,
@@ -272,6 +331,26 @@ impl Emitter<'_> {
                 view: view.as_deref(), edit: (declared.path != end.path).then_some(declared), end,
             })),
         }
+    }
+
+    pub(super) fn builder_callback_argument(&self, factory: &Function, setter: Option<&Function>, capture: &str,
+        declarations: &mut Vec<String>, setup: &mut Vec<String>) -> Result<String, String> {
+        let Some(setter) = setter else { return Ok("&mut |builder| builder".to_owned()); };
+        let local = fresh_parameter(factory, "builder_".into(), &[]);
+        let lowered = self.context.classifier.transparent(setter);
+        let value = if let Some((_, ty)) = lowered.params.first() {
+            if !super::scoped::call_input(&setter.params[0].1) || !self.context.classifier.callback_value(ty) {
+                return Err("the callback setter requires an owned data argument".into());
+            }
+            let input = self.input(&lowered, ty)?;
+            let inner = if let Conv::Option(inner) = &input.conv { inner.as_ref() } else { &input.conv };
+            if !matches!(inner, Conv::Same | Conv::Mirror { borrowed: false, fallible: false, .. }) {
+                return Err("the callback must be able to rebuild its argument on every invocation".into());
+            }
+            declarations.push(format!("{capture}: {}", input.ffi));
+            argument(capture, &input.conv, "", "", setup)
+        } else { String::new() };
+        Ok(format!("&mut |{local}| {local}.{}({value})", raw(&setter.name)))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1276,6 +1276,7 @@ fn service_name(classifier: &Classifier<'_>) -> String {
 enum Continuation<'a> {
     Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type, builder: Option<&'a Function>, keys: Option<(WalkKeys, &'a Function)> },
     Terminal(&'a Function),
+    BuilderCallback(Option<&'a Function>),
     Summary { configure: Option<(&'a Function, &'a Function)>, end: &'a Function },
     MutableTerminal { view: Option<&'a Function>, edit: Option<&'a Function>, end: &'a Function },
     BuilderRead { builder: &'a Function, input: &'a Type },
@@ -1798,7 +1799,7 @@ impl Emitter<'_> {
         let mut members = Vec::new();
         let mut insert = |f: &Function, plan: Result<Planned, String>| -> Result<(), (String, String)> {
             if let Planned::Member(member) = plan.map_err(|why| (f.path.clone(), why))?
-                && reserved.insert(format!("{}_{}", native_service_prefix(&self.service), member.name)) {
+                && reserved.insert(format!("{}_{}", native_service_prefix(member.owned_type.as_ref().map_or(self.service.as_str(), |(n, _)| n.as_str())), member.name)) {
                 members.push(*member);
             }
             Ok(())
@@ -1988,6 +1989,7 @@ impl Emitter<'_> {
         let reader = match continuation { Some(Continuation::Visit { method, projection, payload, .. }) => Some((method, projection, payload)), _ => None };
         let builder = match continuation { Some(Continuation::Visit { builder, .. }) => builder, _ => None };
         let mutable_end = match continuation { Some(Continuation::MutableTerminal { view, edit, end }) => Some((view, edit, end)), _ => None };
+        let builder_callback = match continuation { Some(Continuation::BuilderCallback(setter)) => Some(setter), _ => None };
         let summary = match continuation { Some(Continuation::Summary { configure, end }) => Some((configure, end)), _ => None };
         let terminal = match continuation { Some(Continuation::Terminal(method)) => Some(method), _ => None };
         let builder_read = match continuation { Some(Continuation::BuilderRead { builder, input }) => Some((builder, input)), _ => None };
@@ -2082,6 +2084,13 @@ impl Emitter<'_> {
                 continue;
             }
             let name = parameter_name(param, index);
+            if let Some(setter) = builder_callback && index + 1 == function.params.len() {
+                arguments.push(self.builder_callback_argument(declared, setter, &name, &mut declarations, &mut setup)?);
+                continue;
+            }
+            if builder_callback.is_some() && !self.context.classifier.callback_value(ty) {
+                return Err("the callback factory requires independent data arguments".into());
+            }
             if declared.receiver == Receiver::None && self.context.classifier.can_choose_local_input(declared)
                 && declared.params.get(index).is_some_and(|(_, original)| original == ty) {
                 if let Some((path, def, service)) = self.context.classifier.service_record(ty) {
@@ -2147,12 +2156,16 @@ impl Emitter<'_> {
         if takes_keyed && persistent {
             return Err("takes a keyed handle, rebuilt from the handle `&mut self` changes".to_owned());
         }
-        let member_name = keyed_owner.as_ref().map_or_else(|| function.name.clone(), |(path, _)| {
+        let mut member_name = keyed_owner.as_ref().map_or_else(|| function.name.clone(), |(path, _)| {
             let prefix = self.keyed_prefix(path);
             if let Some((builder, _)) = builder_read {
                 format!("{prefix}_{}_then_{}", builder.name.trim_start_matches("r#"), function.name.trim_start_matches("r#"))
             } else { format!("{prefix}_{}", function.name) }
         });
+        if let Some(Some(setter)) = builder_callback {
+            member_name.push_str("_with_");
+            member_name.push_str(setter.name.trim_start_matches("r#"));
+        }
         let call = if let Some((path, keyed)) = &keyed_owner {
             let accessor = snake(last_segment(&keyed.handle));
             let prefix = self.keyed_prefix(path);
@@ -2297,8 +2310,12 @@ impl Emitter<'_> {
         if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let path = &summary.map(|(configure, end)| configure.map_or(end, |(method, _)| method)).or_else(|| mutable_end.map(|(_, edit, end)| edit.unwrap_or(end))).or_else(|| keys.map(|(_, getter)| getter)).or(builder).or(terminal).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
+        let path = &builder_callback.flatten().or_else(|| summary.map(|(configure, end)| configure.map_or(end, |(method, _)| method))).or_else(|| mutable_end.map(|(_, edit, end)| edit.unwrap_or(end))).or_else(|| keys.map(|(_, getter)| getter)).or(builder).or(terminal).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
         let mut source = wrapper(place, path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
+        if let Some(setter) = builder_callback {
+            let adjustment = setter.map_or_else(|| "the unchanged builder".to_owned(), |f| format!("the return value of `{}`", f.path));
+            source.insert_str(0, &format!("    /// Supplies {adjustment} whenever `{}` invokes its callback.\n", declared.path));
+        }
         if let Some((shape, _)) = keys {
             let keys = if shape == WalkKeys::Collect { "the ordered list of keys" } else { "an owned key" };
             let failure = if shape == WalkKeys::Fallible { " A getter error ends the call." } else { "" };
@@ -2324,7 +2341,7 @@ impl Emitter<'_> {
         }
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if summary.is_some() { 34 } else if mutable_end.is_some() { 33 } else if keys.is_some() { 32 } else if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if builder_callback.is_some() { 35 } else if summary.is_some() { 34 } else if mutable_end.is_some() { 33 } else if keys.is_some() { 32 } else if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }

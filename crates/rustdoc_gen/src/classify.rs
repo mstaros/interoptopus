@@ -2426,6 +2426,41 @@ impl<'a> Classifier<'a> {
         (!fields.is_empty()).then_some(fields)
     }
 
+    /// The data for a repeatable callback contains no borrowed or specialized value.
+    pub(crate) fn callback_value(&self, ty: &Type) -> bool {
+        let ty = self.resolve_type(ty);
+        match &ty {
+            Type::Primitive(n) => PRIMITIVES.contains(&n.as_str()),
+            Type::ResolvedPath(p) if self.renderer.path(p) == "core::option::Option" =>
+                matches!(plain_args(p), Some([GenericArg::Type(inner)]) if self.callback_value(inner)),
+            Type::ResolvedPath(p) if matches!(plain_args(p), Some([])) => {
+                let name = self.renderer.path(p);
+                let facts = self.implementations;
+                if self.mapping(&name).is_some() || facts.mirror(&name).is_none() || !facts.is_concrete_value(&name) { return false; }
+                let permitted = |public: &str, member: &str| {
+                    let root = facts.path_from_root(public);
+                    [Some(name.as_str()), Some(public), root.as_deref()].into_iter().flatten().all(|p|
+                        !self.excludes(p) && !self.excludes(&format!("{p}::{member}")))
+                };
+                if let Some(def) = facts.struct_def(&name) {
+                    !def.generic && !def.borrows && def.constructible && def.fields.iter().all(|(field, ty)|
+                        permitted(&def.public, field) && self.callback_value(ty))
+                } else {
+                    facts.enum_def(&name).is_some_and(|def| !def.open && !def.generic && def.variants.iter().all(|v| {
+                        let field = |n: &str, ty: &Type| permitted(&def.public, &format!("{}::{n}", v.name)) && self.callback_value(ty);
+                        v.constructible && permitted(&def.public, &v.name) && match &v.fields {
+                            VariantFields::Unit => true,
+                            VariantFields::Tuple(types) => types.iter().enumerate().all(|(i, ty)| field(&i.to_string(), ty)),
+                            VariantFields::Named(fields) => fields.iter().all(|(n, ty)| field(n, ty)),
+                            VariantFields::Hidden => false,
+                        }
+                    }))
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// A retained field must copy in full through a shared borrow, including every nested field.
     fn copyable_field(&self, ty: &Type, visiting: &mut BTreeSet<String>, enum_payloads: bool) -> bool {
         match ty {

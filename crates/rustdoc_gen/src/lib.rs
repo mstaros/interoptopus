@@ -2426,7 +2426,42 @@ pub struct ReadingLog<'repo, 'seed, T> {
     seed: Option<&'seed Level>,
     entries: Vec<T>,
 }
-pub struct EitherBuffer<'a, T>(&'a Repo, Vec<T>);
+pub struct EitherBuffer<'a, T: Clone>(&'a Repo, Vec<T>, u8);
+impl<U: std::clone::Clone> EitherBuffer<'_, U> {
+    pub fn mark(mut self, amount: u8) -> Self { sheet_step(2); self.2 = self.2.wrapping_add(amount); self }
+}
+impl<T> EitherBuffer<'_, T> where T: Clone {
+    pub fn weigh(mut self, extra: impl Into<Option<PlainInspection>>) -> Self {
+        sheet_step(3); self.2 = self.2.wrapping_mul(2).wrapping_add(extra.into().map_or(1, |v| v.number)); self
+    }
+    pub fn reserved(self) -> Self { self }
+    pub fn borrowed(self, _: &PlainInspection) -> Self { self }
+}
+impl<T: Clone + AsRef<[u8]>> EitherBuffer<'_, T> { pub fn restricted(self) -> Self { self } }
+impl EitherBuffer<'static, i16> { pub fn permanent(self) -> Self { self } }
+impl Item<'_> {
+    pub fn review_branch(&self, rounds: u8, apply: &mut dyn for<'a> FnMut(EitherBuffer<'a, i16>) -> EitherBuffer<'a, i16>) -> std::io::Result<Branch> {
+        sheet_step(1);
+        if rounds > 3 { return Err(std::io::Error::other("before adjustment")); }
+        let mut value = self.id.to_le_bytes()[0];
+        for _ in 0..rounds {
+            let local = Repo;
+            let returned = apply(EitherBuffer(&local, vec![1], value));
+            assert!(std::ptr::eq(&local, returned.0));
+            value = returned.2.wrapping_add(1);
+        }
+        sheet_step(4);
+        if rounds == 3 { return Err(std::io::Error::other("after adjustments")); }
+        Ok(Branch::new().with_value(value))
+    }
+    pub fn review_branch_with_reserved(&self) -> std::io::Result<Branch> { Ok(Branch::new().with_value(95)) }
+    pub fn mismatched_branch(&self, _: &mut dyn for<'a> FnMut(EitherBuffer<'a, i16>) -> EitherBuffer<'a, i64>) -> std::io::Result<Branch> {
+        unreachable!()
+    }
+    pub fn fixed_branch(&self, _: &mut dyn FnMut(EitherBuffer<'static, i16>) -> EitherBuffer<'static, i16>) -> std::io::Result<Branch> {
+        unreachable!()
+    }
+}
 impl Repo {
     pub fn reading_log<'seed, T>(&self, seed: Option<&'seed Level>) -> ReadingLog<'_, 'seed, T> {
         ReadingLog { repo: self, seed, entries: Vec::new() }
@@ -2443,7 +2478,7 @@ impl Repo {
     pub fn static_reading_input(&self, _: &mut ReadingLog<'_, '_, i32>, _: &'static str) {}
     pub fn unspecified_recording<T>(&self, _: &mut ReadingLog<'_, '_, i32>) {}
     pub fn permanent_readings(&self, _: &mut ReadingLog<'static, 'static, i32>) {}
-    pub fn either_ledger<T>(&self) -> EitherBuffer<'_, T> { EitherBuffer(self, Vec::new()) }
+    pub fn either_ledger<T: Clone>(&self) -> EitherBuffer<'_, T> { EitherBuffer(self, Vec::new(), 0) }
     pub fn either_short(&self, l: &mut EitherBuffer<'_, i16>) -> usize { assert!(std::ptr::eq(self,l.0)); l.1.len() }
     pub fn either_long(&self, l: &mut EitherBuffer<'_, i64>) -> usize { l.1.len() }
 }
@@ -3021,7 +3056,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (250, 207),
+            (254, 213),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3065,6 +3100,11 @@ impl Local {
                 assert!(!source.contains(&format!("pub fn {prefix}_{blocked}(")));
             }
         }
+        for name in ["item_review_branch", "item_review_branch_with_mark", "item_review_branch_with_weigh", "item_review_branch_with_reserved"] {
+            assert_eq!(source.matches(&format!("pub fn {name}(")).count(), 1, "{name}");
+        }
+        for name in ["item_review_branch_with_restricted", "item_review_branch_with_permanent", "item_review_branch_with_borrowed",
+            "item_mismatched_branch", "item_fixed_branch"] { assert!(!source.contains(&format!("pub fn {name}("))); }
         assert!(source.contains("marks_from_offset: u8, advance_offset: u8)"));
         for prefix in ["worksheet", "item_worksheet"] {
             for view in ["marks", "marks_from"] {
@@ -3304,7 +3344,7 @@ impl Local {
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
         manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
         manifest.configuration.exclude_paths.push("demo::Item::sample".into());
-        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from", "demo::Branch::select"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from", "demo::Branch::select", "demo::EitherBuffer::mark"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one walk builder");
         analyze(&analysis).expect("analyze the remaining builders");
         generate(&request).expect("emit the remaining builders");
@@ -3319,6 +3359,8 @@ impl Local {
         }
         assert!(filtered.contains("pub fn item_reserved_sample_then_sample("));
         assert!(filtered.contains("pub fn worksheet_adopt_then_seal("));
+        assert!(!filtered.contains("pub fn item_review_branch_with_mark("));
+        assert!(filtered.contains("pub fn item_review_branch_with_weigh("));
         assert!(filtered.contains("pub fn worksheet_read_peer("));
         assert!(!filtered.contains("pub fn worksheet_adjust_select_then_read_peer("));
         assert!(!filtered.contains("pub fn item_worksheet_read_peer("));
@@ -3347,6 +3389,8 @@ impl Local {
         assert!(!filtered.contains("pub fn visit_item_catalog_read_all_into_contents("));
         assert!(!filtered.contains("pub fn visit_catalog_for_read_all_checked_piece("));
         assert!(!filtered.contains("pub fn worksheet_adopt_then_seal("));
+        assert!(!filtered.contains("pub fn item_review_branch_with_weigh("));
+        assert!(filtered.contains("pub fn item_review_branch_with_mark("));
         assert!(!filtered.contains("pub fn worksheet_read_peer("));
         assert!(!filtered.contains("pub fn item_worksheet_adjust_tally_then_read_peer("));
         assert!(!filtered.contains("pub fn item_worksheet_marks_from_advance_then_read_mark("));
@@ -3359,11 +3403,14 @@ impl Local {
             assert!(!filtered.contains(&format!("pub fn {name}(")));
         }
         manifest.configuration.exclude_paths = previous_excludes;
-        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all", "demo::Item::survey", "demo::Repo::worksheet", "demo::Item::worksheet"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all", "demo::Item::survey", "demo::Repo::worksheet", "demo::Item::worksheet", "demo::Item::review_branch"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 224);
+        assert_eq!(generated.emitted, 225);
+        let filtered = fs::read_to_string(&generated.rust_module).unwrap();
+        assert!(!filtered.contains("pub fn item_review_branch_with_mark("));
+        assert!(filtered.contains("pub fn item_review_branch_with_reserved("));
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
         for step in ["choose", "adopt", "reserved", "seal"] {
             assert!(manifest.items.iter().any(|i| i.path == format!("demo::Worksheet::{step}") && i.status == Status::Unresolved));
