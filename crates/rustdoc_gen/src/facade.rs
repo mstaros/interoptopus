@@ -41,7 +41,8 @@
 //! keys, options, nested mirrors and `Cow`s of them); an open enum's unknown variant becomes
 //! `runtime::error(UnknownVariant(..))`. `from_<mirror>` turns a mirror back for parameters,
 //! building payloads as it builds record fields; variants that are `#[non_exhaustive]` cannot be
-//! built. A shared getter on a borrowing enum can reconstruct its active variant for the call.
+//! built. A shared query can borrow the reconstructed variant. A by-value query can move it when
+//! the enum implements `Copy` for every lifetime.
 //! The caller supplies an owner per keyed field of the active variant, including fields sharing a lifetime.
 //!
 //! A public struct whose named fields are all public crosses the same way, as a record: its mirror
@@ -2120,9 +2121,10 @@ impl Emitter<'_> {
                     continue;
                 }
             }
+            let native_receiver = || if index == 0 && declared.receiver == Receiver::Value { name.clone() } else { format!("&{name}") };
             if mirror_receiver && index == 0 {
                 enum_query = self.scoped_enum_receiver(declared, &name, &mut declarations, &mut setup)?;
-                if enum_query.is_some() { arguments.push(format!("&{name}")); continue; }
+                if enum_query.is_some() { arguments.push(native_receiver()); continue; }
             }
             let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter `{name}`: {why}"))?;
             if (mutable_end.is_some() || summary.is_some()) && !(terminal::factory_argument(&input.conv) && scoped::call_input(&declared.params[index].1) && scoped::call_input(ty)) {
@@ -2139,7 +2141,7 @@ impl Emitter<'_> {
                 // Keep the receiver and any other shared mirror inputs usable by the caller after this call.
                 declarations.push(format!("{name}: &{}", input.ffi));
                 setup.push(format!("let {name} = {rebuild}({name}){};", if *fallible { "?" } else { "" }));
-                arguments.push(format!("&{name}"));
+                arguments.push(native_receiver());
                 continue;
             }
             if is_keyed(&input.conv) {
@@ -2986,9 +2988,11 @@ impl Emitter<'_> {
         self.payload_in(ty, binding)
     }
 
-    /// Reconstruct the active variant and run its shared getter while all owners and fields are live.
+    /// Reconstruct the active variant and call the native method while its owners and fields are live.
     fn scoped_enum_receiver(&self, f: &Function, receiver: &str, declarations: &mut Vec<String>, setup: &mut Vec<String>) -> Result<Option<(String, String)>, String> {
-        if f.receiver != Receiver::Shared || !f.dependency_method() || !f.params.is_empty() { return Ok(None); }
+        if !f.params.is_empty() || !(f.receiver == Receiver::Shared && f.dependency_method() || f.dependency_builder_candidate()) {
+            return Ok(None);
+        }
         let Some(canonical) = f.owner.as_deref() else { return Ok(None) };
         let Some(def) = self.context.classifier.implementations().enum_def(canonical) else { return Ok(None) };
         let Some(owners) = self.enum_owners(def) else { return Ok(None) };

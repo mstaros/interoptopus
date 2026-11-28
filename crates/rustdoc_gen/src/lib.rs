@@ -923,6 +923,7 @@ pub struct Label<'a> {
     pub data: &'a [u8],
 }
 
+#[derive(Clone, Copy)]
 pub struct Bits(pub u32);
 
 pub struct Entry<'a> {
@@ -1008,6 +1009,7 @@ mod util {
 
 pub use util::version;
 
+#[derive(Clone, Copy)]
 pub struct Item<'a> {
     id: u32,
     repo: &'a Repo,
@@ -1869,6 +1871,7 @@ thread_local! { static PAIR_OWNER: std::cell::Cell<*const Repo> = const { std::c
 impl Repo {
     pub fn mark_pair_owner(&self) { PAIR_OWNER.set(std::ptr::from_ref(self)); }
 }
+#[derive(Clone, Copy)]
 pub enum PairView<'data, 'first, 'second> {
     Left(Item<'first>, &'data [u8]),
     Twins(Item<'first>, Item<'first>),
@@ -1876,6 +1879,14 @@ pub enum PairView<'data, 'first, 'second> {
     Empty,
 }
 impl PairView<'_, '_, '_> {
+    pub fn into_event(self) -> Event {
+        match self {
+            Self::Empty => Event::Closed,
+            Self::Both { caption, .. } => Event::Renamed { from: caption.to_owned(), to: self.score().to_string() },
+            _ => Event::Opened(self.score()),
+        }
+    }
+
     pub fn score(&self) -> u32 {
         let value = |item: &Item<'_>| item.id * 10 + u32::from(std::ptr::eq(item.repo, PAIR_OWNER.get()));
         match self {
@@ -2839,6 +2850,30 @@ impl Local {
         analyze(&analysis).expect("the surface is analyzed");
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
         let status = |path: &str| manifest.items.iter().find(|item| item.path == path).unwrap().status;
+        assert_eq!(status("demo::PairView::into_event"), Status::Ready);
+        // Rust permits Copy for a single lifetime specialization. Erasing that lifetime
+        // from the trait reference must not make the by-value method callable on local data.
+        {
+            use rustdoc_types::{GenericArg, GenericArgs, ItemEnum, Type};
+            let mut doc: Crate = serde_json::from_slice(&fs::read(&rustdoc_json).unwrap()).unwrap();
+            let id = |path: &str| *doc.paths.iter().find(|(_, item)| item.path.join("::") == path).unwrap().0;
+            let (pair, copy) = (id("demo::PairView"), id("core::marker::Copy"));
+            let args = doc.index.values_mut().find_map(|item| {
+                let ItemEnum::Impl(imp) = &mut item.inner else { return None };
+                let Type::ResolvedPath(target) = &mut imp.for_ else { return None };
+                if target.id != pair || imp.trait_.as_ref()?.id != copy { return None; }
+                let GenericArgs::AngleBracketed { args, .. } = target.args.as_deref_mut()? else { return None };
+                Some(args)
+            }).unwrap();
+            args[0] = GenericArg::Lifetime("'static".into());
+            let (facts, _) = dependencies(&doc, &deps).unwrap();
+            let renderer = render::Renderer::new(&doc);
+            let functions = surface::collect(&doc, &renderer, &facts);
+            let classifier = classifier_for(&doc, &manifest.configuration, &renderer, &facts, &functions, &[]).unwrap();
+            let method = |name: &str| functions.iter().find(|f| f.path == format!("demo::PairView::{name}")).unwrap();
+            assert!(classifier.mirror_owner(method("into_event")).is_none());
+            assert!(classifier.mirror_owner(method("score")).is_some());
+        }
         for path in ["demo::Repo::window", "demo::Repo::window_pair", "demo::Repo::config_window", "demo::Repo::small_value", "demo::Repo::small_pair"] {
             assert_eq!(status(path), Status::Ready, "{path}");
         }
@@ -3095,7 +3130,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (259, 215),
+            (260, 215),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3140,6 +3175,7 @@ impl Local {
             }
         }
         assert!(source.contains("pub fn demo_pair_view_score(receiver: &PairView, first_repo: &Repo, first_repo_2: &Repo, second_repo: &Repo)"));
+        assert!(source.contains("pub fn demo_pair_view_into_event(receiver: &PairView, first_repo: &Repo, first_repo_2: &Repo, second_repo: &Repo)"));
         assert!(!source.contains("pub fn demo_pair_view_static_score("));
         assert!(source.contains("/// `first_repo_2` supplies the owner for `Twins.1`."));
         for prefix in ["worksheet", "item_worksheet"] {
@@ -3380,7 +3416,7 @@ impl Local {
         let mut lending = manifest.clone();
         let Some(Mapping::Keyed(item)) = lending.configuration.type_map.get_mut("demo::Item") else { panic!("expected keyed item") };
         item.rebuild = "demo::schema::Key::borrowed_item({handle}, &{key}).ok_or(\"unknown item\")".into();
-        lending.configuration.exclude_paths.extend(manifest.items.iter().filter(|i| i.path != "demo::PairView::score" && i.path != "demo::open").map(|i| i.path.clone()));
+        lending.configuration.exclude_paths.extend(manifest.items.iter().filter(|i| !matches!(i.path.as_str(), "demo::PairView::score" | "demo::PairView::into_event" | "demo::open")).map(|i| i.path.clone()));
         lending.write(&manifest_path).unwrap();
         analyze(&analysis).unwrap();
         generate(&request).unwrap();
@@ -3403,7 +3439,7 @@ impl Local {
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
         manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
         manifest.configuration.exclude_paths.push("demo::Item::sample".into());
-        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from", "demo::Branch::select", "demo::EitherBuffer::mark", "demo::Worksheet::contains_mark", "demo::PairView::score"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from", "demo::Branch::select", "demo::EitherBuffer::mark", "demo::Worksheet::contains_mark", "demo::PairView::score", "demo::PairView::into_event"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one walk builder");
         analyze(&analysis).expect("analyze the remaining builders");
         generate(&request).expect("emit the remaining builders");
@@ -3422,6 +3458,7 @@ impl Local {
         assert!(filtered.contains("pub fn item_review_branch_with_weigh("));
         assert!(filtered.contains("pub fn worksheet_read_peer("));
         assert!(!filtered.contains("pub fn demo_pair_view_score("));
+        assert!(!filtered.contains("pub fn demo_pair_view_into_event("));
         assert!(!filtered.contains("pub fn worksheet_contains_mark("));
         assert!(filtered.contains("pub fn worksheet_remaining("));
         assert!(!filtered.contains("pub fn item_worksheet_remaining("));
@@ -3470,9 +3507,10 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 227);
+        assert_eq!(generated.emitted, 228);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(filtered.contains("pub fn demo_pair_view_score("));
+        assert!(filtered.contains("pub fn demo_pair_view_into_event("));
         assert!(!filtered.contains("pub fn item_review_branch_with_mark("));
         assert!(filtered.contains("pub fn item_review_branch_with_reserved("));
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");

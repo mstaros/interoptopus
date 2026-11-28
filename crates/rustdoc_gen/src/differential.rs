@@ -20,12 +20,19 @@ fn main() {
         let (first, last) = (&owners[first].0, &owners[last].0);
         for (left, right) in [(1, 2), (0, 2), (1, 0)] { for tag in 0..4 {
             let expected = (|| Some(match tag {
-                0 => demo::PairView::Left(first.find(left)?, &[0, 255]).score(),
-                1 => demo::PairView::Both { left: first.find(left)?, right: last.find(right)?, caption: "café", extra: Some(3) }.score(),
-                2 => demo::PairView::Twins(first.find(left)?, last.find(right)?).score(),
-                _ => demo::PairView::Empty.score(),
+                0 => demo::PairView::Left(first.find(left)?, &[0, 255]),
+                1 => demo::PairView::Both { left: first.find(left)?, right: last.find(right)?, caption: "café", extra: Some(3) },
+                2 => demo::PairView::Twins(first.find(left)?, last.find(right)?),
+                _ => demo::PairView::Empty,
             }))();
-            println!("pair-view={}", expected.map_or_else(|| "error".into(), |n| n.to_string()));
+            let event = expected.map_or_else(|| "error".into(), |view| match view.into_event() {
+                demo::Event::Opened(n) => n.to_string(),
+                demo::Event::Renamed { from, to } => format!("{from}/{to}"),
+                demo::Event::Closed => "closed".into(),
+                _ => unreachable!(),
+            });
+            println!("pair-event={event}");
+            println!("pair-view={}", expected.map_or_else(|| "error".into(), |view| view.score().to_string()));
         }}
     }
     for key in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
@@ -681,6 +688,18 @@ static class Program
                     2 => PairView.Twins(left, right),
                     _ => PairView.Empty,
                 };
+                try {
+                    using var result = Interop.demo_pair_view_into_event(view, first, last, last).AsOk();
+                    string resultText;
+                    if (result.IsRenamed) {
+                        var (before, after) = result.AsRenamed();
+                        resultText = before.String + "/" + after.String;
+                    } else {
+                        resultText = result.IsClosed ? "closed" : result.AsOpened().ToString();
+                    }
+                    Console.WriteLine("pair-event=" + resultText);
+                }
+                catch (EnumException<Error>) { Console.WriteLine("pair-event=error"); }
                 try { Console.WriteLine("pair-view=" + Interop.demo_pair_view_score(view, first, last, last).AsOk()); }
                 catch (EnumException<Error>) { Console.WriteLine("pair-view=error"); }
             }

@@ -445,8 +445,8 @@ pub struct Implementations {
     borrowed_iterator_items: BTreeMap<String, Type>,
     /// The Item and obligations for Iterator on Reader<'a, R>, independent of R.
     bounded_iterator_items: BTreeMap<String, (Type, Vec<String>)>,
-    /// Direct, unconditional trait implementations on concrete value types.
-    concrete_traits: BTreeMap<String, BTreeSet<String>>,
+    /// Direct trait implementations on concrete values, including `Copy` valid for every lifetime of an enum.
+    unconditional_traits: BTreeMap<String, BTreeSet<String>>,
     /// Exclusive readers on dependency platforms parameterized only by lifetimes.
     platform_readers: BTreeMap<String, Vec<Function>>,
     /// Unconditional, explicit implementations on the unsized `[u8]` type.
@@ -635,7 +635,7 @@ impl Implementations {
                 Type::Slice(element) if is_byte(element) => { self.byte_slice_traits.insert(trait_path.clone()); }
                 Type::ResolvedPath(path) if matches!(plain_args(path), Some([]))
                     && krate.paths.get(&path.id).is_some_and(|item| matches!(item.kind, ItemKind::Struct | ItemKind::Enum | ItemKind::Union)) => {
-                    self.concrete_traits.entry(renderer.path(path)).or_default().insert(trait_path.clone());
+                    self.unconditional_traits.entry(renderer.path(path)).or_default().insert(trait_path.clone());
                     match trait_path.as_str() {
                         "core::clone::Clone" => { self.cloneable_types.insert(renderer.path(path)); }
                         "core::default::Default" => { self.default_types.insert(renderer.path(path)); }
@@ -644,6 +644,16 @@ impl Implementations {
                 }
                 _ => {}
             }
+        }
+        // Trait rendering erases lifetimes. A specialized Copy impl cannot justify a move
+        // of a value rebuilt with arbitrary call-local borrows.
+        if trait_path == "core::marker::Copy" && !implementation.is_synthetic && implementation.blanket_impl.is_none()
+            && let Type::ResolvedPath(path) = &implementation.for_
+            && krate.index.get(&path.id).is_some_and(|item| matches!(item.inner, ItemEnum::Enum(_)))
+            && plain_args(path).is_some_and(|args| !args.is_empty() && args.iter().all(|arg| matches!(arg, GenericArg::Lifetime(_))))
+            && surface::general_receiver(krate, implementation, path)
+        {
+            self.unconditional_traits.entry(renderer.path(path)).or_default().insert(trait_path.clone());
         }
         let associated_type = |name: &str| {
             implementation.items.iter().filter_map(|id| krate.index.get(id)).find_map(|item| match &item.inner {
@@ -1375,6 +1385,9 @@ impl<'a> Classifier<'a> {
             let bindings = BTreeMap::from([("Self".to_owned(), Type::ResolvedPath(Path { path: owner.clone(), id: UNKNOWN_ID, args: None }))]);
             function.output = function.output.as_ref().map(|ty| substitute(ty, &bindings));
         } else if let Some(owner) = self.mirror_owner(&function) {
+            // A data enum's FFI mirror may own its payload, even when the native enum is Copy.
+            let borrow_mirror = function.receiver == Receiver::Shared || (function.receiver == Receiver::Value
+                && self.implementations.enum_def(owner).is_some_and(|def| !def.fieldless_input()));
             let owner = Type::ResolvedPath(Path { path: owner.to_owned(), id: UNKNOWN_ID, args: None });
             if function.receiver == Receiver::None {
                 function.output = Some(owner);
@@ -1388,7 +1401,7 @@ impl<'a> Classifier<'a> {
                 while function.params.iter().any(|(param, _)| *param == name) {
                     name.push('_');
                 }
-                let receiver = if function.receiver == Receiver::Shared {
+                let receiver = if borrow_mirror {
                     Type::BorrowedRef { lifetime: None, is_mutable: false, type_: Box::new(owner) }
                 } else {
                     owner
@@ -1599,7 +1612,7 @@ impl<'a> Classifier<'a> {
         let required = self.renderer.path(trait_);
         let facts = self.implementations;
         let mut choices = facts.recorder_vectors.iter().filter_map(|(ty, (field, vector))| {
-            if !facts.default_types.contains(ty) || !facts.concrete_traits.get(ty)?.contains(&required) { return None; }
+            if !facts.default_types.contains(ty) || !facts.unconditional_traits.get(ty)?.contains(&required) { return None; }
             let public = facts.concrete_public_path(ty)?;
             if [ty.as_str(), &public].iter().any(|p| self.excludes(&format!("{p}::{field}"))) { return None; }
             Some(Recorder { public, field: field.clone(), vector: vector.clone() })
@@ -1710,7 +1723,7 @@ impl<'a> Classifier<'a> {
                 let concrete = self.renderer.path(arg);
                 let (item, bounds) = self.implementations.bounded_iterator_items.get(&name)?;
                 // File has unconditional Read and Seek implementations; std rustdoc is optional.
-                let documented = self.implementations.concrete_traits.get(&concrete);
+                let documented = self.implementations.unconditional_traits.get(&concrete);
                 if !(concrete == "std::fs::File" || self.implementations.is_concrete_value(&concrete)) || !bounds.iter().all(|bound|
                     (concrete == "std::fs::File" && matches!(bound.as_str(), "std::io::Read" | "std::io::Seek" | "core::io::seek::Seek"))
                         || documented.is_some_and(|traits| traits.contains(bound))) { return None; }
@@ -1907,6 +1920,9 @@ impl<'a> Classifier<'a> {
             Receiver::Shared if record || enumeration.is_some() => {}
             Receiver::Value if enumeration.is_some_and(EnumDef::fieldless_input)
                 && self.implementations.implements_exactly(owner, "core::marker::Copy") => {}
+            Receiver::Value if consuming_no_args(function)
+                && enumeration.is_some_and(|def| !def.generic && !def.open && def.variants.iter().all(|v| v.constructible && v.fields != VariantFields::Hidden))
+                && self.implementations.unconditional_traits.get(owner).is_some_and(|traits| traits.contains("core::marker::Copy")) => {}
             _ => return None,
         }
         // The call's input types must determine every declared type parameter.
@@ -3737,7 +3753,7 @@ mod tests {
     }
 
     #[test]
-    fn consuming_mirror_methods_require_a_closed_fieldless_copy_enum() {
+    fn consuming_mirror_methods_require_a_closed_copy_enum() {
         let renderer = renderer();
         let owner = "demo::Mode";
         let overrides = BTreeMap::new();
@@ -3755,7 +3771,18 @@ mod tests {
         assert_eq!(classify(EnumDef { open: true, ..closed.clone() }, owner), Class::Decision);
         assert_eq!(classify(EnumDef { generic: true, ..closed }, owner), Class::Decision);
         let data = VariantDef { fields: VariantFields::Tuple(vec![Type::Primitive("u8".into())]), ..unit("Value") };
-        assert_eq!(classify(enum_def(owner, vec![data]), owner), Class::Decision);
+        let payload = enum_def(owner, vec![data]);
+        assert_eq!(classify(payload.clone(), owner), Class::Decision, "an erased trait reference alone cannot prove Copy");
+        let mut facts = Implementations::default().with_root("demo").with_enum(owner, payload);
+        facts.unconditional_traits.entry(owner.into()).or_default().insert("core::marker::Copy".into());
+        let types = BTreeMap::from([("demo::Repo".to_owned(), Mapping::Handle)]);
+        let classifier = Classifier::new(&renderer, &types, &[], &facts);
+        assert_eq!(classifier.classify(&function).class, Class::Automatic);
+        assert!(classifier.mirror_owner(&Function { scoped_receiver: false, ..function.clone() }).is_none());
+        assert!(classifier.mirror_owner(&Function { params: vec![("arg".into(), Type::Primitive("u8".into()))], ..function.clone() }).is_none());
+        let ctx = crate::facade::Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "", vector_helpers: crate::manifest::VectorHelpers::Manual };
+        let source = crate::facade::emit(&[&function], &ctx).unwrap().source;
+        assert!(source.contains("receiver: &Mode") && source.contains("from_mode(receiver)") && source.contains("demo::Mode::method(receiver)"));
     }
 
     #[test]
