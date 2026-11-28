@@ -1862,6 +1862,28 @@ impl Repo {
         }
     }
 }
+thread_local! { static PAIR_OWNER: std::cell::Cell<*const Repo> = const { std::cell::Cell::new(std::ptr::null()) }; }
+impl Repo {
+    pub fn mark_pair_owner(&self) { PAIR_OWNER.set(std::ptr::from_ref(self)); }
+}
+pub enum PairView<'data, 'first, 'second> {
+    Left(Item<'first>, &'data [u8]),
+    Twins(Item<'first>, Item<'first>),
+    Both { left: Item<'first>, right: Item<'second>, caption: &'data str, extra: Option<u32> },
+    Empty,
+}
+impl PairView<'_, '_, '_> {
+    pub fn score(&self) -> u32 {
+        let value = |item: &Item<'_>| item.id * 10 + u32::from(std::ptr::eq(item.repo, PAIR_OWNER.get()));
+        match self {
+            Self::Left(item, bytes) => value(item) + bytes.iter().map(|b| u32::from(*b)).sum::<u32>(),
+            Self::Twins(left, right) => 1000 * value(left) + value(right),
+            Self::Both { left, right, caption, extra } => 1000 * value(left) + value(right) + u32::try_from(caption.len()).unwrap() + extra.unwrap_or(0),
+            Self::Empty => 71,
+        }
+    }
+}
+impl PairView<'static, '_, '_> { pub fn static_score(&self) -> u32 { self.score() } }
 pub enum Measurement<'a> {
     Reading { id: &'a u32, text: &'a str },
     Bytes((&'a [u8], std::borrow::Cow<'a, [u8]>)),
@@ -3070,7 +3092,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (257, 214),
+            (259, 215),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3114,6 +3136,9 @@ impl Local {
                 assert!(!source.contains(&format!("pub fn {prefix}_{blocked}(")));
             }
         }
+        assert!(source.contains("pub fn demo_pair_view_score(receiver: &PairView, first_repo: &Repo, first_repo_2: &Repo, second_repo: &Repo)"));
+        assert!(!source.contains("pub fn demo_pair_view_static_score("));
+        assert!(source.contains("/// `first_repo_2` supplies the owner for `Twins.1`."));
         for prefix in ["worksheet", "item_worksheet"] {
             for reader in ["contains_mark", "remaining"] { assert!(source.contains(&format!("pub fn {prefix}_{reader}("))); }
             assert!(!source.contains(&format!("pub fn {prefix}_static_query(")));
@@ -3363,7 +3388,7 @@ impl Local {
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
         manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
         manifest.configuration.exclude_paths.push("demo::Item::sample".into());
-        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from", "demo::Branch::select", "demo::EitherBuffer::mark", "demo::Worksheet::contains_mark"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from", "demo::Branch::select", "demo::EitherBuffer::mark", "demo::Worksheet::contains_mark", "demo::PairView::score"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one walk builder");
         analyze(&analysis).expect("analyze the remaining builders");
         generate(&request).expect("emit the remaining builders");
@@ -3381,6 +3406,7 @@ impl Local {
         assert!(!filtered.contains("pub fn item_review_branch_with_mark("));
         assert!(filtered.contains("pub fn item_review_branch_with_weigh("));
         assert!(filtered.contains("pub fn worksheet_read_peer("));
+        assert!(!filtered.contains("pub fn demo_pair_view_score("));
         assert!(!filtered.contains("pub fn worksheet_contains_mark("));
         assert!(filtered.contains("pub fn worksheet_remaining("));
         assert!(!filtered.contains("pub fn item_worksheet_remaining("));
@@ -3429,8 +3455,9 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 225);
+        assert_eq!(generated.emitted, 227);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
+        assert!(filtered.contains("pub fn demo_pair_view_score("));
         assert!(!filtered.contains("pub fn item_review_branch_with_mark("));
         assert!(filtered.contains("pub fn item_review_branch_with_reserved("));
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");

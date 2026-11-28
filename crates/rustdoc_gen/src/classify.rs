@@ -318,6 +318,8 @@ pub struct EnumDef {
     pub public: String,
     /// Its variants, in declaration order.
     pub variants: Vec<VariantDef>,
+    /// Declared lifetimes in order when they are the enum's only parameters and have no bounds.
+    pub call_lifetimes: Vec<String>,
     /// Whether another crate must match it with a wildcard arm: it is `#[non_exhaustive]` or
     /// hides variants.
     pub open: bool,
@@ -405,7 +407,7 @@ pub struct StructDef {
 const UNNAMED: &str = "not nameable through the root crate, or another type claims its mirror name";
 
 /// An id no renderer knows: a path under it renders as its written, canonical text.
-const UNKNOWN_ID: Id = Id(u32::MAX);
+pub const UNKNOWN_ID: Id = Id(u32::MAX);
 
 /// A type alias: its type parameters with their defaults, and the type it stands for, written
 /// like `StructDef::fields`.
@@ -3221,6 +3223,10 @@ fn enum_def(krate: &Crate, renderer: &Renderer, item: &Item, enumeration: &Enum,
     EnumDef {
         public: public.to_owned(),
         variants,
+        call_lifetimes: if enumeration.generics.where_predicates.is_empty() && enumeration.generics.params.iter().all(|p|
+            matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty())) {
+            enumeration.generics.params.iter().map(|p| p.name.clone()).collect()
+        } else { Vec::new() },
         open: enumeration.has_stripped_variants || non_exhaustive(&item.attrs),
         generic: enumeration.generics.params.iter().any(|param| !matches!(param.kind, GenericParamDefKind::Lifetime { .. })),
     }
@@ -3697,7 +3703,7 @@ mod tests {
     }
 
     fn enum_def(public: &str, variants: Vec<VariantDef>) -> EnumDef {
-        EnumDef { public: public.to_owned(), variants, open: false, generic: false }
+        EnumDef { public: public.to_owned(), variants, call_lifetimes: Vec::new(), open: false, generic: false }
     }
 
     /// A fieldless enum, a data enum, a recursive one and a generic one, all under `demo`.

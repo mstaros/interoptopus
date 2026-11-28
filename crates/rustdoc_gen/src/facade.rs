@@ -41,7 +41,8 @@
 //! keys, options, nested mirrors and `Cow`s of them); an open enum's unknown variant becomes
 //! `runtime::error(UnknownVariant(..))`. `from_<mirror>` turns a mirror back for parameters,
 //! building payloads as it builds record fields; variants that are `#[non_exhaustive]` cannot be
-//! built.
+//! built. A shared getter on a borrowing enum can reconstruct its active variant for the call.
+//! The caller supplies an owner per keyed field of the active variant, including fields sharing a lifetime.
 //!
 //! A public struct whose named fields are all public crosses the same way, as a record: its mirror
 //! has the same fields, `to_<mirror>` copies them, and `from_<mirror>` builds an owned struct that
@@ -2079,6 +2080,7 @@ impl Emitter<'_> {
         let mut takes_keyed = false;
         let mut record_fields = Vec::<String>::new();
         let mut uses_record_input = false;
+        let mut enum_owner_docs = None;
         for (index, (param, ty)) in function.params.iter().enumerate() {
             if let Some((bound, handle)) = &factory_handle && *bound == index {
                 arguments.push(format!("&self.inner.{}()", snake(last_segment(handle))));
@@ -2117,6 +2119,10 @@ impl Emitter<'_> {
                     uses_record_input = true;
                     continue;
                 }
+            }
+            if mirror_receiver && index == 0 {
+                enum_owner_docs = self.scoped_enum_receiver(declared, &name, &mut declarations, &mut setup)?;
+                if enum_owner_docs.is_some() { arguments.push(format!("&{name}")); continue; }
             }
             let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter `{name}`: {why}"))?;
             if (mutable_end.is_some() || summary.is_some()) && !(terminal::factory_argument(&input.conv) && scoped::call_input(&declared.params[index].1) && scoped::call_input(ty)) {
@@ -2348,12 +2354,14 @@ impl Emitter<'_> {
         }
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if query { 36 } else if builder_callback.is_some() { 35 } else if summary.is_some() { 34 } else if mutable_end.is_some() { 33 } else if keys.is_some() { 32 } else if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if enum_owner_docs.is_some() { 37 } else if query { 36 } else if builder_callback.is_some() { 35 } else if summary.is_some() { 34 } else if mutable_end.is_some() { 33 } else if keys.is_some() { 32 } else if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }
             else { rank };
-        Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle: rebuilt_factory, name, rank, path: path.clone(), source, mirrors, requirements, tuples })))
+        let requires_handle = rebuilt_factory || enum_owner_docs.as_ref().is_some_and(|docs| !docs.is_empty());
+        if let Some(docs) = enum_owner_docs { source.insert_str(0, &docs); }
+        Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle, name, rank, path: path.clone(), source, mirrors, requirements, tuples })))
     }
 
     fn walk_builder_suffix(&self, factory: &Function, builder: &Function, callback: &str, holder_prefix: &str,
@@ -2919,6 +2927,116 @@ impl Emitter<'_> {
         Ok(name.to_owned())
     }
 
+    /// Reuse owner arguments across alternative variants. Coexisting fields can have distinct
+    /// owners even when their declared lifetimes and handle types are identical.
+    fn enum_owners(&self, def: &EnumDef) -> Option<Vec<(String, String)>> {
+        if def.call_lifetimes.is_empty() { return None; }
+        let mut owners = BTreeSet::new();
+        let mut borrows = false;
+        for variant in &def.variants {
+            let mut occurrences = BTreeMap::new();
+            for ty in variant.fields.types() {
+                borrows |= matches!(ty, Type::BorrowedRef { .. });
+                if let Type::ResolvedPath(p) = ty && let Some(Mapping::Keyed(keyed)) = self.mapping(&self.context.renderer.path(p)) {
+                    let [GenericArg::Lifetime(lt)] = plain_args(p)? else { return None };
+                    self.context.classifier.implementations().concrete_public_path(&keyed.handle)?;
+                    let index = def.call_lifetimes.iter().position(|name| name == lt)?;
+                    let occurrence = occurrences.entry((index, keyed.handle.clone())).or_insert(0usize);
+                    owners.insert((index, keyed.handle, *occurrence));
+                    *occurrence += 1;
+                }
+            }
+        }
+        (borrows || !owners.is_empty()).then(|| owners.into_iter().map(|(i, h, _)| (def.call_lifetimes[i].clone(), h)).collect())
+    }
+
+    fn enum_field_in(&self, def: &EnumDef, owners: Option<&[(String, String)]>, assigned: &mut Vec<usize>, ty: &Type, binding: &str) -> Result<(String, String), String> {
+        let Some(owners) = owners else { return self.payload_in(ty, binding) };
+        if let Type::BorrowedRef { lifetime: Some(lt), is_mutable: false, type_ } = ty
+            && def.call_lifetimes.contains(lt) {
+            return match type_.as_ref() {
+                Type::Primitive(p) if p == "str" => Ok(("ffi::String".into(), format!("{binding}.as_str()"))),
+                Type::Primitive(p) if PRIMITIVES.contains(&p.as_str()) => Ok((p.clone(), binding.into())),
+                Type::Slice(t) if is_byte(t) => Ok(("ffi::Vec<u8>".into(), format!("{binding}.as_slice()"))),
+                Type::ResolvedPath(p) if matches!(plain_args(p), Some([])) => {
+                    let name = self.context.renderer.path(p);
+                    if self.mapping(&name) == Some(Mapping::Bytes) && matches!(self.bytes_input(&name, true)?.conv, Conv::BytesInto) {
+                        Ok(("ffi::Vec<u8>".into(), format!("{binding}.as_slice().into()")))
+                    } else { Err(self.rendered(ty)) }
+                }
+                _ => Err(self.rendered(ty)),
+            };
+        }
+        if let Type::ResolvedPath(p) = ty && let Some(Mapping::Keyed(keyed)) = self.mapping(&self.context.renderer.path(p)) {
+            let Some([GenericArg::Lifetime(lt)]) = plain_args(p) else { return Err(self.rendered(ty)) };
+            let index = owners.iter().enumerate().find(|(i, (l, h))| l == lt && h == &keyed.handle && !assigned.contains(i))
+                .map(|(i, _)| i).ok_or("missing owner for enum field")?;
+            assigned.push(index);
+            let key = keyed.key.as_ref().ok_or("enum field has no key")?;
+            let key_ty = if PRIMITIVES.contains(&key.as_str()) { Type::Primitive(key.clone()) } else {
+                Type::ResolvedPath(Path { path: key.clone(), id: crate::classify::UNKNOWN_ID, args: None })
+            };
+            let (ffi, key) = self.payload_in(&key_ty, binding)?;
+            // A template may use the key as a method receiver. Bind its conversion once before substitution.
+            let native = keyed.rebuild.replace(HANDLE_PLACEHOLDER, &format!("owner{index}")).replace(KEY_PLACEHOLDER, "key_");
+            let suffix = if keyed.fallible { ".map_err(runtime::error)?" } else { "" };
+            return Ok((ffi, format!("{{ let key_ = {key}; {native}{suffix} }}")));
+        }
+        if !scoped::call_input(ty) || !scoped::call_input(&self.context.classifier.resolve_type(ty)) { return Err(self.rendered(ty)); }
+        self.payload_in(ty, binding)
+    }
+
+    /// Reconstruct the active variant and run its shared getter while all owners and fields are live.
+    fn scoped_enum_receiver(&self, f: &Function, receiver: &str, declarations: &mut Vec<String>, setup: &mut Vec<String>) -> Result<Option<String>, String> {
+        if f.receiver != Receiver::Shared || !f.dependency_method() || !f.params.is_empty() { return Ok(None); }
+        let Some(canonical) = f.owner.as_deref() else { return Ok(None) };
+        let Some(def) = self.context.classifier.implementations().enum_def(canonical) else { return Ok(None) };
+        let Some(owners) = self.enum_owners(def) else { return Ok(None) };
+        let mirror = self.mirror_name(canonical)?;
+        let mut fields = vec![Vec::new(); owners.len()];
+        let mut fallible = false;
+        for variant in &def.variants {
+            if !variant.constructible || variant.fields == VariantFields::Hidden {
+                return Err(format!("variant {} cannot be constructed", variant.name));
+            }
+            let mut assigned = Vec::new();
+            for (i, ty) in variant.fields.types().into_iter().enumerate() {
+                let prior = assigned.len();
+                let (carrier, convert) = self.enum_field_in(def, Some(&owners), &mut assigned, ty, "field")?;
+                if let Some(&slot) = assigned.get(prior) {
+                    let field = match &variant.fields { VariantFields::Named(names) => names[i].0.clone(), _ => i.to_string() };
+                    fields[slot].push(format!("`{}.{field}`", variant.name));
+                }
+                // Only the carrier is needed here. Keep the nested input conversions selected above.
+                let inputs = self.used.borrow().clone();
+                let (layout, _) = self.variant_payload(&mirror, &variant.name, i, ty, "field")?;
+                self.used.replace(inputs);
+                if carrier != layout { return Err(format!("incompatible carriers for {}", self.rendered(ty))); }
+                fallible |= convert.contains('?');
+            }
+        }
+        declarations.push(format!("{receiver}: &{mirror}"));
+        let mut args = vec![receiver.to_owned()];
+        for (i, (lt, handle)) in owners.iter().enumerate() {
+            let accessor = snake(last_segment(handle));
+            let base = format!("{}_{accessor}", snake(lt.trim_start_matches('\'')));
+            let occurrence = owners[..i].iter().filter(|owner| *owner == &owners[i]).count() + 1;
+            let base = if occurrence == 1 { base } else { format!("{base}_{occurrence}") };
+            let reserved = args.iter().map(String::as_str).collect::<Vec<_>>();
+            let name = fresh_parameter(f, base, &reserved);
+            declarations.push(format!("{name}: &{}", self.service));
+            setup.push(format!("let {name} = &{name}.inner.{accessor}();"));
+            args.push(name);
+        }
+        self.used.borrow_mut().insert((canonical.to_owned(), Flow::In));
+        setup.push(format!("let {receiver} = from_{}({}){};", snake(&mirror), args.join(", "), if fallible { "?" } else { "" }));
+        let mut docs = String::new();
+        for (arg, fields) in args[1..].iter().zip(fields) {
+            let _ = writeln!(docs, "/// `{arg}` supplies the owner for {}.", fields.join(", "));
+        }
+        Ok(Some(docs))
+    }
+
     /// A parameter crossing as its mirror: an enum turned back, or a record built from its fields,
     /// fallibly when a payload or field parses; `None` when `canonical` is neither a public enum
     /// nor a struct with public fields.
@@ -3472,8 +3590,10 @@ impl Emitter<'_> {
     /// `from_<mirror>`, which turns a mirror back into the enum, building payloads like record
     /// fields; it returns a `Result` when a payload parses.
     fn mirror_in(&self, out: &mut String, name: &str, def: &EnumDef, path: &str) -> Result<(), String> {
+        let owners = self.enum_owners(def);
         let mut arms = Vec::new();
         for variant in &def.variants {
+            let mut assigned = Vec::new();
             let source = format!("{name}::{}", escaped(&variant.name));
             let target = format!("{path}::{}", variant.name);
             arms.push(match &variant.fields {
@@ -3481,7 +3601,7 @@ impl Emitter<'_> {
                 VariantFields::Named(fields) if fields.is_empty() => format!("{source} => {target} {{}}"),
                 VariantFields::Tuple(types) => {
                     let bindings: Vec<String> = (0..types.len()).map(|index| format!("field{index}")).collect();
-                    let values = types.iter().zip(&bindings).map(|(ty, binding)| self.payload_in(ty, binding).map(|(_, value)| value)).collect::<Result<Vec<_>, _>>()?;
+                    let values = types.iter().zip(&bindings).map(|(ty, binding)| self.enum_field_in(def, owners.as_deref(), &mut assigned, ty, binding).map(|(_, value)| value)).collect::<Result<Vec<_>, _>>()?;
                     format!("{source}({}) => {target}({})", bindings.join(", "), values.join(", "))
                 }
                 VariantFields::Named(fields) => {
@@ -3489,7 +3609,7 @@ impl Emitter<'_> {
                     let values = fields
                         .iter()
                         .enumerate()
-                        .map(|(index, (field, ty))| self.payload_in(ty, &format!("field{index}")).map(|(_, value)| format!("{}: {value}", raw(field))))
+                        .map(|(index, (field, ty))| self.enum_field_in(def, owners.as_deref(), &mut assigned, ty, &format!("field{index}")).map(|(_, value)| format!("{}: {value}", raw(field))))
                         .collect::<Result<Vec<_>, _>>()?;
                     format!("{source} {{ {} }} => {target} {{ {} }}", patterns.join(", "), values.join(", "))
                 }
@@ -3499,11 +3619,21 @@ impl Emitter<'_> {
         let fallible = arms.iter().any(|arm| arm.contains('?'));
         let _ = writeln!(out);
         let _ = writeln!(out, "/// Turns the mirror back into a `{path}`.");
+        let (generic, inputs, result) = if let Some(owners) = owners {
+            let (generic, borrow, lifetime) = if owners.is_empty() { ("", "&", "'_") } else { ("<'call>", "&'call ", "'call") };
+            let mut inputs = vec![format!("value: {borrow}{name}")];
+            for (i, (_, handle)) in owners.iter().enumerate() {
+                let public = self.context.classifier.implementations().concrete_public_path(handle).ok_or("no public path for keyed owner")?;
+                inputs.push(format!("owner{i}: &'call {}", rust_path(&public)));
+            }
+            let lifetimes = vec![lifetime; def.call_lifetimes.len()].join(", ");
+            (generic, inputs.join(", "), format!("{path}<{lifetimes}>"))
+        } else { ("", format!("value: &{name}"), path.to_owned()) };
         if fallible {
-            let _ = writeln!(out, "fn from_{}(value: &{name}) -> Result<{path}, runtime::Error> {{", snake(name));
+            let _ = writeln!(out, "fn from_{}{generic}({inputs}) -> Result<{result}, runtime::Error> {{", snake(name));
             let _ = writeln!(out, "    Ok(match value {{");
         } else {
-            let _ = writeln!(out, "fn from_{}(value: &{name}) -> {path} {{", snake(name));
+            let _ = writeln!(out, "fn from_{}{generic}({inputs}) -> {result} {{", snake(name));
             let _ = writeln!(out, "    match value {{");
         }
         for arm in arms {
@@ -4296,12 +4426,14 @@ mod tests {
     fn enums() -> Implementations {
         let mode = EnumDef {
             public: "demo::Mode".to_owned(),
+            call_lifetimes: Vec::new(),
             variants: vec![unit("Read"), VariantDef { discriminant: Some("5".to_owned()), ..unit("Write") }, VariantDef { fields: VariantFields::Tuple(Vec::new()), ..unit("Admin") }],
             open: false,
             generic: false,
         };
         let event = EnumDef {
             public: "demo::Event".to_owned(),
+            call_lifetimes: Vec::new(),
             variants: vec![
                 VariantDef { fields: VariantFields::Tuple(vec![Type::Primitive("u32".to_owned()), ty(11)]), ..unit("Opened") },
                 VariantDef { fields: VariantFields::Named(vec![("from".to_owned(), ty(1)), ("type".to_owned(), ty(16))]), ..unit("Renamed") },
@@ -4310,7 +4442,7 @@ mod tests {
             open: true,
             generic: false,
         };
-        let shape = EnumDef { public: "demo::Shape".to_owned(), variants: vec![VariantDef { fields: VariantFields::Tuple(vec![generic(15, vec![ty(1)])]), ..unit("Maybe") }], open: false, generic: false };
+        let shape = EnumDef { public: "demo::Shape".to_owned(), call_lifetimes: Vec::new(), variants: vec![VariantDef { fields: VariantFields::Tuple(vec![generic(15, vec![ty(1)])]), ..unit("Maybe") }], open: false, generic: false };
         Implementations::default().with_root("demo").with_enum("demo::Mode", mode).with_enum("demo::inner::Event", event).with_enum("demo::Shape", shape)
     }
 
@@ -4347,6 +4479,34 @@ mod tests {
         let context = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
         let functions: Vec<&Function> = functions.iter().collect();
         emit(&functions, &context).expect("the functions lower")
+    }
+
+    #[test]
+    fn borrowed_enum_getters_require_constructible_call_local_fields() {
+        let renderer = renderer();
+        let types = types();
+        let getter = function("demo::Event::size", Some("demo::Event"), Receiver::Shared, vec![], Some(Type::Primitive("u32".into())));
+        for (lifetime, mutable, constructible, general, accepted) in [
+            ("'data", false, true, true, true),
+            ("'static", false, true, true, false),
+            ("'data", true, true, true, false),
+            ("'data", false, false, true, false),
+            ("'data", false, true, false, false),
+        ] {
+            let ty = Type::BorrowedRef { lifetime: Some(lifetime.into()), is_mutable: mutable, type_: Box::new(Type::Primitive("str".into())) };
+            let def = EnumDef { public: "demo::Event".into(), call_lifetimes: vec!["'data".into()], generic: false, open: false,
+                variants: vec![VariantDef { fields: VariantFields::Tuple(vec![ty]), constructible, ..unit("Text") }] };
+            let facts = Implementations::default().with_root("demo").with_enum("demo::Event", def);
+            let classifier = Classifier::new(&renderer, &types, &[], &facts);
+            let ctx = Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "test", vector_helpers: VectorHelpers::Manual };
+            let f = Function { scoped_receiver: general, ..getter.clone() };
+            let result = emit(&[&f], &ctx);
+            assert_eq!(result.is_ok(), accepted);
+            if let Ok(facade) = result {
+                assert!(facade.source.contains("fn from_event(value: &Event) -> demo::Event<'_>"));
+                assert!(facade.source.contains("field0.as_str()"));
+            }
+        }
     }
 
     #[test]
@@ -4618,6 +4778,7 @@ mod tests {
     fn cow_payloads_convert_like_what_they_borrow() {
         let name = EnumDef {
             public: "demo::Name".to_owned(),
+            call_lifetimes: Vec::new(),
             variants: vec![
                 VariantDef { fields: VariantFields::Tuple(vec![generic(14, vec![ty(7)])]), ..unit("Symbol") },
                 VariantDef { fields: VariantFields::Tuple(vec![generic(14, vec![Type::Primitive("str".to_owned())])]), ..unit("Url") },

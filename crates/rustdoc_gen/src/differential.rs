@@ -13,6 +13,21 @@ fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
 }
 fn main() {
     let mut repo = demo::open(".").expect("native Repo");
+    // Distinct array elements provide stable, distinct addresses even for the zero-sized fixture handle.
+    let owners = [(demo::open(".").unwrap(), 0u32), (demo::open("second").unwrap(), 1u32)];
+    owners[0].0.mark_pair_owner();
+    for (first, last) in [(0, 1), (1, 0), (0, 0)] {
+        let (first, last) = (&owners[first].0, &owners[last].0);
+        for (left, right) in [(1, 2), (0, 2), (1, 0)] { for tag in 0..4 {
+            let expected = (|| Some(match tag {
+                0 => demo::PairView::Left(first.find(left)?, &[0, 255]).score(),
+                1 => demo::PairView::Both { left: first.find(left)?, right: last.find(right)?, caption: "café", extra: Some(3) }.score(),
+                2 => demo::PairView::Twins(first.find(left)?, last.find(right)?).score(),
+                _ => demo::PairView::Empty.score(),
+            }))();
+            println!("pair-view={}", expected.map_or_else(|| "error".into(), |n| n.to_string()));
+        }}
+    }
     for key in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
         for back in [false, true] { for stop in [false, true] {
             let item = key.and_then(|k| repo.find(k));
@@ -652,6 +667,24 @@ static class Program
     {
         using var path = Encoding.UTF8.GetBytes(".").Slice();
         using var repo = Repo.Open(path);
+        repo.MarkPairOwner();
+        using (var otherPath = Encoding.UTF8.GetBytes("second").Slice())
+        using (var second = Repo.Open(otherPath))
+        foreach (var (first, last) in new[] { (repo, second), (second, repo), (repo, repo) })
+        {
+            foreach (var (left, right) in new[] { (1u, 2u), (0u, 2u), (1u, 0u) })
+            for (int tag = 0; tag < 4; tag++)
+            {
+                using var view = tag switch {
+                    0 => PairView.Left(left, VecByte.From(new byte[] { 0, 255 }.AsSpan())),
+                    1 => PairView.Both(left, right, "café".Utf8(), OptionUint.Some(3)),
+                    2 => PairView.Twins(left, right),
+                    _ => PairView.Empty,
+                };
+                try { Console.WriteLine("pair-view=" + Interop.demo_pair_view_score(view, first, last, last).AsOk()); }
+                catch (EnumException<Error>) { Console.WriteLine("pair-view=error"); }
+            }
+        }
         foreach (uint? key in new uint?[] { null, 0, 1, 2, 3, 4 })
         foreach (bool back in new[] { false, true })
         foreach (bool stop in new[] { false, true })
