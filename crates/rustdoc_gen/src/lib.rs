@@ -1862,6 +1862,9 @@ impl Repo {
         }
     }
 }
+impl crate::schema::Key {
+    pub fn borrowed_item<'a>(owner: &'a crate::Repo, key: &'a u32) -> Option<crate::Item<'a>> { owner.find(*key) }
+}
 thread_local! { static PAIR_OWNER: std::cell::Cell<*const Repo> = const { std::cell::Cell::new(std::ptr::null()) }; }
 impl Repo {
     pub fn mark_pair_owner(&self) { PAIR_OWNER.set(std::ptr::from_ref(self)); }
@@ -3373,6 +3376,18 @@ impl Local {
         crate::differential::verify(root);
 
         let mut manifest = Manifest::read(&manifest_path).expect("the manifest reads back");
+        // This rebuild ties its result to the converted key as well as to the handle.
+        let mut lending = manifest.clone();
+        let Some(Mapping::Keyed(item)) = lending.configuration.type_map.get_mut("demo::Item") else { panic!("expected keyed item") };
+        item.rebuild = "demo::schema::Key::borrowed_item({handle}, &{key}).ok_or(\"unknown item\")".into();
+        lending.configuration.exclude_paths.extend(manifest.items.iter().filter(|i| i.path != "demo::PairView::score" && i.path != "demo::open").map(|i| i.path.clone()));
+        lending.write(&manifest_path).unwrap();
+        analyze(&analysis).unwrap();
+        generate(&request).unwrap();
+        let source = fs::read_to_string(&generated.rust_module).unwrap();
+        assert!(source.contains("demo::schema::Key::borrowed_item(owner0, &key0)"));
+        assert!(cargo(&["check", "--offline", "-p", "facade", "--lib"]));
+
         let previous_excludes = manifest.configuration.exclude_paths.clone();
         manifest.configuration.exclude_paths.retain(|p| p != "demo::Item::default_sample");
         manifest.write(&manifest_path).unwrap();

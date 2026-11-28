@@ -2080,7 +2080,7 @@ impl Emitter<'_> {
         let mut takes_keyed = false;
         let mut record_fields = Vec::<String>::new();
         let mut uses_record_input = false;
-        let mut enum_owner_docs = None;
+        let mut enum_query = None;
         for (index, (param, ty)) in function.params.iter().enumerate() {
             if let Some((bound, handle)) = &factory_handle && *bound == index {
                 arguments.push(format!("&self.inner.{}()", snake(last_segment(handle))));
@@ -2121,8 +2121,8 @@ impl Emitter<'_> {
                 }
             }
             if mirror_receiver && index == 0 {
-                enum_owner_docs = self.scoped_enum_receiver(declared, &name, &mut declarations, &mut setup)?;
-                if enum_owner_docs.is_some() { arguments.push(format!("&{name}")); continue; }
+                enum_query = self.scoped_enum_receiver(declared, &name, &mut declarations, &mut setup)?;
+                if enum_query.is_some() { arguments.push(format!("&{name}")); continue; }
             }
             let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter `{name}`: {why}"))?;
             if (mutable_end.is_some() || summary.is_some()) && !(terminal::factory_argument(&input.conv) && scoped::call_input(&declared.params[index].1) && scoped::call_input(ty)) {
@@ -2322,6 +2322,7 @@ impl Emitter<'_> {
             parameters.insert(0, receiver.to_owned());
         }
         let path = &builder_callback.flatten().or_else(|| summary.map(|(configure, end)| configure.map_or(end, |(method, _)| method))).or_else(|| mutable_end.map(|(_, edit, end)| edit.unwrap_or(end))).or_else(|| keys.map(|(_, getter)| getter)).or(builder).or(terminal).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
+        let value = if let Some((call, _)) = &enum_query { format!("{call} Ok({value}))?") } else { value };
         let mut source = wrapper(place, path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         if let Some(setter) = builder_callback {
             let adjustment = setter.map_or_else(|| "the unchanged builder".to_owned(), |f| format!("the return value of `{}`", f.path));
@@ -2354,13 +2355,13 @@ impl Emitter<'_> {
         }
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if enum_owner_docs.is_some() { 37 } else if query { 36 } else if builder_callback.is_some() { 35 } else if summary.is_some() { 34 } else if mutable_end.is_some() { 33 } else if keys.is_some() { 32 } else if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if enum_query.is_some() { 37 } else if query { 36 } else if builder_callback.is_some() { 35 } else if summary.is_some() { 34 } else if mutable_end.is_some() { 33 } else if keys.is_some() { 32 } else if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }
             else { rank };
-        let requires_handle = rebuilt_factory || enum_owner_docs.as_ref().is_some_and(|docs| !docs.is_empty());
-        if let Some(docs) = enum_owner_docs { source.insert_str(0, &docs); }
+        let requires_handle = rebuilt_factory || enum_query.as_ref().is_some_and(|(_, docs)| !docs.is_empty());
+        if let Some((_, docs)) = enum_query { source.insert_str(0, &docs); }
         Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle, name, rank, path: path.clone(), source, mirrors, requirements, tuples })))
     }
 
@@ -2950,7 +2951,7 @@ impl Emitter<'_> {
         (borrows || !owners.is_empty()).then(|| owners.into_iter().map(|(i, h, _)| (def.call_lifetimes[i].clone(), h)).collect())
     }
 
-    fn enum_field_in(&self, def: &EnumDef, owners: Option<&[(String, String)]>, assigned: &mut Vec<usize>, ty: &Type, binding: &str) -> Result<(String, String), String> {
+    fn enum_field_in(&self, def: &EnumDef, owners: Option<&[(String, String)]>, assigned: &mut Vec<(usize, String)>, ty: &Type, binding: &str) -> Result<(String, String), String> {
         let Some(owners) = owners else { return self.payload_in(ty, binding) };
         if let Type::BorrowedRef { lifetime: Some(lt), is_mutable: false, type_ } = ty
             && def.call_lifetimes.contains(lt) {
@@ -2969,32 +2970,30 @@ impl Emitter<'_> {
         }
         if let Type::ResolvedPath(p) = ty && let Some(Mapping::Keyed(keyed)) = self.mapping(&self.context.renderer.path(p)) {
             let Some([GenericArg::Lifetime(lt)]) = plain_args(p) else { return Err(self.rendered(ty)) };
-            let index = owners.iter().enumerate().find(|(i, (l, h))| l == lt && h == &keyed.handle && !assigned.contains(i))
+            let index = owners.iter().enumerate().find(|(i, (l, h))| l == lt && h == &keyed.handle && !assigned.iter().any(|(slot, _)| slot == i))
                 .map(|(i, _)| i).ok_or("missing owner for enum field")?;
-            assigned.push(index);
             let key = keyed.key.as_ref().ok_or("enum field has no key")?;
             let key_ty = if PRIMITIVES.contains(&key.as_str()) { Type::Primitive(key.clone()) } else {
                 Type::ResolvedPath(Path { path: key.clone(), id: crate::classify::UNKNOWN_ID, args: None })
             };
             let (ffi, key) = self.payload_in(&key_ty, binding)?;
-            // A template may use the key as a method receiver. Bind its conversion once before substitution.
-            let native = keyed.rebuild.replace(HANDLE_PLACEHOLDER, &format!("owner{index}")).replace(KEY_PLACEHOLDER, "key_");
-            let suffix = if keyed.fallible { ".map_err(runtime::error)?" } else { "" };
-            return Ok((ffi, format!("{{ let key_ = {key}; {native}{suffix} }}")));
+            // Keep the converted key in the active arm. The native value may borrow it as well as the handle.
+            assigned.push((index, key));
+            let native = keyed.rebuild.replace(HANDLE_PLACEHOLDER, &format!("owner{index}")).replace(KEY_PLACEHOLDER, &format!("key{index}"));
+            return Ok((ffi, if keyed.fallible { format!("{native}.map_err(runtime::error)?") } else { native }));
         }
         if !scoped::call_input(ty) || !scoped::call_input(&self.context.classifier.resolve_type(ty)) { return Err(self.rendered(ty)); }
         self.payload_in(ty, binding)
     }
 
     /// Reconstruct the active variant and run its shared getter while all owners and fields are live.
-    fn scoped_enum_receiver(&self, f: &Function, receiver: &str, declarations: &mut Vec<String>, setup: &mut Vec<String>) -> Result<Option<String>, String> {
+    fn scoped_enum_receiver(&self, f: &Function, receiver: &str, declarations: &mut Vec<String>, setup: &mut Vec<String>) -> Result<Option<(String, String)>, String> {
         if f.receiver != Receiver::Shared || !f.dependency_method() || !f.params.is_empty() { return Ok(None); }
         let Some(canonical) = f.owner.as_deref() else { return Ok(None) };
         let Some(def) = self.context.classifier.implementations().enum_def(canonical) else { return Ok(None) };
         let Some(owners) = self.enum_owners(def) else { return Ok(None) };
         let mirror = self.mirror_name(canonical)?;
         let mut fields = vec![Vec::new(); owners.len()];
-        let mut fallible = false;
         for variant in &def.variants {
             if !variant.constructible || variant.fields == VariantFields::Hidden {
                 return Err(format!("variant {} cannot be constructed", variant.name));
@@ -3002,17 +3001,16 @@ impl Emitter<'_> {
             let mut assigned = Vec::new();
             for (i, ty) in variant.fields.types().into_iter().enumerate() {
                 let prior = assigned.len();
-                let (carrier, convert) = self.enum_field_in(def, Some(&owners), &mut assigned, ty, "field")?;
-                if let Some(&slot) = assigned.get(prior) {
+                let (carrier, _) = self.enum_field_in(def, Some(&owners), &mut assigned, ty, "field")?;
+                if let Some((slot, _)) = assigned.get(prior) {
                     let field = match &variant.fields { VariantFields::Named(names) => names[i].0.clone(), _ => i.to_string() };
-                    fields[slot].push(format!("`{}.{field}`", variant.name));
+                    fields[*slot].push(format!("`{}.{field}`", variant.name));
                 }
                 // Only the carrier is needed here. Keep the nested input conversions selected above.
                 let inputs = self.used.borrow().clone();
                 let (layout, _) = self.variant_payload(&mirror, &variant.name, i, ty, "field")?;
                 self.used.replace(inputs);
                 if carrier != layout { return Err(format!("incompatible carriers for {}", self.rendered(ty))); }
-                fallible |= convert.contains('?');
             }
         }
         declarations.push(format!("{receiver}: &{mirror}"));
@@ -3029,12 +3027,12 @@ impl Emitter<'_> {
             args.push(name);
         }
         self.used.borrow_mut().insert((canonical.to_owned(), Flow::In));
-        setup.push(format!("let {receiver} = from_{}({}){};", snake(&mirror), args.join(", "), if fallible { "?" } else { "" }));
+        let call = format!("with_{}({}, |{receiver}|", snake(&mirror), args.join(", "));
         let mut docs = String::new();
         for (arg, fields) in args[1..].iter().zip(fields) {
             let _ = writeln!(docs, "/// `{arg}` supplies the owner for {}.", fields.join(", "));
         }
-        Ok(Some(docs))
+        Ok(Some((call, docs)))
     }
 
     /// A parameter crossing as its mirror: an enum turned back, or a record built from its fields,
@@ -3593,52 +3591,58 @@ impl Emitter<'_> {
         let owners = self.enum_owners(def);
         let mut arms = Vec::new();
         for variant in &def.variants {
-            let mut assigned = Vec::new();
             let source = format!("{name}::{}", escaped(&variant.name));
             let target = format!("{path}::{}", variant.name);
-            arms.push(match &variant.fields {
-                VariantFields::Tuple(types) if types.is_empty() => format!("{source} => {target}()"),
-                VariantFields::Named(fields) if fields.is_empty() => format!("{source} => {target} {{}}"),
-                VariantFields::Tuple(types) => {
-                    let bindings: Vec<String> = (0..types.len()).map(|index| format!("field{index}")).collect();
-                    let values = types.iter().zip(&bindings).map(|(ty, binding)| self.enum_field_in(def, owners.as_deref(), &mut assigned, ty, binding).map(|(_, value)| value)).collect::<Result<Vec<_>, _>>()?;
-                    format!("{source}({}) => {target}({})", bindings.join(", "), values.join(", "))
-                }
+            let mut assigned = Vec::new();
+            let mut setup = String::new();
+            let mut bindings = Vec::new();
+            let mut values = Vec::new();
+            for (i, ty) in variant.fields.types().into_iter().enumerate() {
+                let field = format!("field{i}");
+                let prior = assigned.len();
+                let (_, value) = self.enum_field_in(def, owners.as_deref(), &mut assigned, ty, &field)?;
+                bindings.push(field);
+                if owners.is_some() {
+                    if let Some((slot, key)) = assigned.get(prior) { let _ = writeln!(setup, "            let key{slot} = {key};"); }
+                    let _ = writeln!(setup, "            let value{i} = {value};");
+                    values.push(format!("value{i}"));
+                } else { values.push(value); }
+            }
+            let (pattern, value) = match &variant.fields {
+                VariantFields::Tuple(types) if types.is_empty() => (source, format!("{target}()")),
+                VariantFields::Named(fields) if fields.is_empty() => (source, format!("{target} {{}}")),
+                VariantFields::Tuple(_) => (format!("{source}({})", bindings.join(", ")), format!("{target}({})", values.join(", "))),
                 VariantFields::Named(fields) => {
-                    let patterns: Vec<String> = fields.iter().enumerate().map(|(index, (field, _))| format!("{}: field{index}", mirror_field(field))).collect();
-                    let values = fields
-                        .iter()
-                        .enumerate()
-                        .map(|(index, (field, ty))| self.enum_field_in(def, owners.as_deref(), &mut assigned, ty, &format!("field{index}")).map(|(_, value)| format!("{}: {value}", raw(field))))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    format!("{source} {{ {} }} => {target} {{ {} }}", patterns.join(", "), values.join(", "))
+                    let patterns = fields.iter().zip(bindings).map(|((f, _), b)| format!("{}: {b}", mirror_field(f))).collect::<Vec<_>>();
+                    let values = fields.iter().zip(values).map(|((f, _), v)| format!("{}: {v}", raw(f))).collect::<Vec<_>>();
+                    (format!("{source} {{ {} }}", patterns.join(", ")), format!("{target} {{ {} }}", values.join(", ")))
                 }
-                VariantFields::Unit | VariantFields::Hidden => format!("{source} => {target}"),
-            });
+                VariantFields::Unit | VariantFields::Hidden => (source, target),
+            };
+            arms.push(if owners.is_some() {
+                if setup.is_empty() { format!("{pattern} => read({value})") }
+                else { format!("{pattern} => {{\n{setup}            read({value})\n        }}") }
+            } else { format!("{pattern} => {value}") });
         }
-        let fallible = arms.iter().any(|arm| arm.contains('?'));
+        let fallible = owners.is_none() && arms.iter().any(|arm| arm.contains('?'));
         let _ = writeln!(out);
-        let _ = writeln!(out, "/// Turns the mirror back into a `{path}`.");
-        let (generic, inputs, result) = if let Some(owners) = owners {
-            let (generic, borrow, lifetime) = if owners.is_empty() { ("", "&", "'_") } else { ("<'call>", "&'call ", "'call") };
-            let mut inputs = vec![format!("value: {borrow}{name}")];
+        if let Some(owners) = owners {
+            let _ = writeln!(out, "/// Reads a reconstructed variant while its keys and fields are live.");
+            let mut inputs = vec![format!("value: &{name}")];
             for (i, (_, handle)) in owners.iter().enumerate() {
                 let public = self.context.classifier.implementations().concrete_public_path(handle).ok_or("no public path for keyed owner")?;
-                inputs.push(format!("owner{i}: &'call {}", rust_path(&public)));
+                inputs.push(format!("owner{i}: &{}", rust_path(&public)));
             }
-            let lifetimes = vec![lifetime; def.call_lifetimes.len()].join(", ");
-            (generic, inputs.join(", "), format!("{path}<{lifetimes}>"))
-        } else { ("", format!("value: &{name}"), path.to_owned()) };
-        if fallible {
-            let _ = writeln!(out, "fn from_{}{generic}({inputs}) -> Result<{result}, runtime::Error> {{", snake(name));
-            let _ = writeln!(out, "    Ok(match value {{");
+            let lifetimes = vec!["'_"; def.call_lifetimes.len()].join(", ");
+            inputs.push(format!("read: impl FnOnce({path}<{lifetimes}>) -> Result<T, runtime::Error>"));
+            let _ = writeln!(out, "fn with_{}<T>({}) -> Result<T, runtime::Error> {{", snake(name), inputs.join(", "));
         } else {
-            let _ = writeln!(out, "fn from_{}{generic}({inputs}) -> {result} {{", snake(name));
-            let _ = writeln!(out, "    match value {{");
+            let _ = writeln!(out, "/// Turns the mirror back into a `{path}`.");
+            let result = if fallible { format!("Result<{path}, runtime::Error>") } else { path.to_owned() };
+            let _ = writeln!(out, "fn from_{}(value: &{name}) -> {result} {{", snake(name));
         }
-        for arm in arms {
-            let _ = writeln!(out, "        {arm},");
-        }
+        let _ = writeln!(out, "    {}match value {{", if fallible { "Ok(" } else { "" });
+        for arm in arms { let _ = writeln!(out, "        {arm},"); }
         let _ = writeln!(out, "    }}{}", if fallible { ")" } else { "" });
         let _ = writeln!(out, "}}");
         Ok(())
@@ -4503,7 +4507,7 @@ mod tests {
             let result = emit(&[&f], &ctx);
             assert_eq!(result.is_ok(), accepted);
             if let Ok(facade) = result {
-                assert!(facade.source.contains("fn from_event(value: &Event) -> demo::Event<'_>"));
+                assert!(facade.source.contains("fn with_event<T>(value: &Event, read: impl FnOnce(demo::Event<'_>)"));
                 assert!(facade.source.contains("field0.as_str()"));
             }
         }
