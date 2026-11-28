@@ -196,6 +196,19 @@ fn main() {
         })();
         println!("peer-record={}/{}", result.map_or_else(|()| "error".into(), |v| v.to_string()), repo.worksheet_trace());
     }}}}
+    for keyed in [false, true] { for seed in [0, 2, 5, 99] { for mode in 0..6 {
+        let result = (|| {
+            let parent = if keyed { Some(repo.find(seed).ok_or(())?) } else { None };
+            let mut sheet = if let Some(item) = &parent { item.worksheet() } else { repo.worksheet(seed) }.map_err(|_| ())?;
+            if mode < 3 {
+                let enabled = [None, Some(false), Some(true)][mode];
+                Ok(if sheet.contains_mark(&[1, 3, 255], enabled) { "yes" } else { "no" }.into())
+            } else {
+                sheet.remaining([0, 4, 7][mode-3]).map(|v| v.map_or_else(|| "none".into(), |n| n.to_string())).map_err(|_| ())
+            }
+        })();
+        println!("scalar-query={}/{}", result.unwrap_or_else(|()| "error".into()), repo.worksheet_trace());
+    }}}
     for key in [0, 2, 9] { for rounds in [0, 1, 2, 3, 4] { for mode in 0..4 {
         let answer = repo.find(key).ok_or(()).and_then(|item| {
             item.review_branch(rounds, &mut |builder| match mode {
@@ -929,6 +942,23 @@ static class Program
             } catch (EnumException<Error>) { answer = "error"; }
             Console.WriteLine($"peer-record={answer}/{repo.WorksheetTrace()}");
         }
+        foreach (bool keyed in new[]{false, true}) foreach (uint seed in new uint[]{0, 2, 5, 99}) foreach (int mode in new[]{0,1,2,3,4,5}) {
+            string result;
+            try {
+                if (mode < 3) {
+                    using var data = new byte[]{1, 3, 255}.Slice();
+                    var enabled = mode == 0 ? OptionBool.None : OptionBool.Some(mode == 2);
+                    bool matches = keyed ? repo.ItemWorksheetContainsMark(seed, data, enabled) : repo.WorksheetContainsMark(seed, data, enabled);
+                    result = matches ? "yes" : "no";
+                } else {
+                    uint arg = mode == 3 ? 0u : mode == 4 ? 4u : 7u;
+                    var count = keyed ? repo.ItemWorksheetRemaining(seed, arg) : repo.WorksheetRemaining(seed, arg);
+                    result = count.IsNone ? "none" : count.AsSome().ToString();
+                }
+            } catch (EnumException<Error>) { result = "error"; }
+            Console.WriteLine($"scalar-query={result}/{repo.WorksheetTrace()}");
+        }
+        if (repo.ItemWorksheetTrace(2) != 2 || repo.WorksheetTrace() != 1) throw new InvalidOperationException("alternate scalar reader");
         foreach (uint key in new uint[]{0, 2, 9}) foreach (byte rounds in new byte[]{0, 1, 2, 3, 4}) foreach (int setting in new[]{0,1,2,3}) {
             string result;
             try {

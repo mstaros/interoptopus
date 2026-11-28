@@ -8,7 +8,7 @@ use super::{
 
 #[derive(Clone, Debug)]
 pub enum Route {
-    Optional(Function),
+    Terminal(Function),
     BuilderCallback(Function),
     Mutable { factory: Function, view: Option<Box<Function>>, end: Box<Function> },
     Summary { factory: Function, setter: Option<Box<Function>>, end: Box<Function> },
@@ -74,7 +74,7 @@ pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[
     }
     let mut selected = BTreeMap::<_, Vec<_>>::new();
     for (end, factory) in candidates.into_values().filter(|group| group.len() == 1).flatten() {
-        selected.entry(end.path.clone()).or_default().push(Route::Optional(factory.clone()));
+        selected.entry(end.path.clone()).or_default().push(Route::Terminal(factory.clone()));
     }
     classifier.terminal_factories = selected;
 }
@@ -187,6 +187,7 @@ pub fn infer_mutable(classifier: &mut Classifier<'_>, renderer: &Renderer, funct
     }
     infer_peer_summaries(classifier, renderer, functions, decisions, &methods);
     infer_builder_callbacks(classifier, renderer, functions, decisions, &methods);
+    infer_scalar_queries(classifier, renderer, functions, decisions, &methods);
 }
 
 /// Checked reads of a shared peer return a complete record of owned scalars.
@@ -319,11 +320,51 @@ fn infer_builder_callbacks(classifier: &mut Classifier<'_>, renderer: &Renderer,
     }
 }
 
+/// Pair each checked factory with scalar readers on its returned value.
+fn infer_scalar_queries(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision],
+    methods: &BTreeMap<&str, Vec<&Function>>) {
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    for factory in methods.values().flatten().copied() {
+        let Some(platform) = live_platform(factory, classifier) else { continue };
+        for &read in methods.get(platform.as_str()).into_iter().flatten() {
+            if !(mutable_step(read) || (read.receiver == Receiver::Shared && read.dependency_method() && read.deref_owner.is_none()))
+                || !read.params.iter().all(|(_, ty)| super::scoped::call_input_with(ty, &read.local_lifetimes))
+                || emitter.callable_member(read).is_some() { continue; }
+            let Some(output) = &read.output else { continue };
+            let value = success(read, classifier, renderer).unwrap_or_else(|| classifier.resolve_type(output));
+            let scalar = matches!(value, Type::Primitive(_)) || matches!(&value, Type::ResolvedPath(p)
+                if renderer.path(p) == "core::option::Option" && matches!(plain_args(p), Some([GenericArg::Type(Type::Primitive(_))])));
+            if !scalar { continue; }
+            let route = Route::Terminal(factory.clone());
+            if let Ok(Planned::Member(member)) = emitter.terminal_member(read, &route)
+                && member.place == Place::Service && member.path == read.path {
+                let name = pascal(&format!("{}_{}", native_service_prefix(&emitter.service), member.name));
+                candidates.entry(name).or_default().push((read.path.clone(), route));
+            }
+        }
+    }
+    if candidates.is_empty() { return; }
+    let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+    for (path, route) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, v)| v) {
+        classifier.terminal_factories.entry(path).or_default().push(route);
+    }
+}
+
+/// Ordinary values and slices whose storage lasts through the factory and its reader.
+pub(super) fn query_argument(conv: &Conv) -> bool {
+    match conv {
+        Conv::Option(inner) | Conv::Slice { element: inner, borrowed: false } => query_argument(inner),
+        _ => factory_argument(conv) || matches!(conv, Conv::Str | Conv::Bytes | Conv::BytesInto),
+    }
+}
+
 impl Emitter<'_> {
     pub(super) fn terminal_member(&self, declared: &Function, route: &Route) -> Result<Planned, String> {
         match route {
             Route::BuilderCallback(factory) => self.plan_member(factory, Some(Continuation::BuilderCallback((declared.path != factory.path).then_some(declared)))),
-            Route::Optional(factory) => self.plan_member(factory, Some(Continuation::Terminal(declared))),
+            Route::Terminal(factory) => self.plan_member(factory, Some(Continuation::Terminal(declared))),
             Route::Summary { factory, setter, end } => self.plan_member(factory, Some(Continuation::Summary {
                 configure: setter.as_deref().map(|s| (declared, s)), end,
             })),
@@ -455,16 +496,28 @@ impl Emitter<'_> {
 
     pub(super) fn terminal_output(&self, factory: &Function, end: &Function, call: &str, holder_prefix: &str, declarations: &mut Vec<String>, setup: &mut Vec<String>) -> Result<(String, String), String> {
         let classifier = self.context.classifier;
-        let result = payload(end, classifier, self.context.renderer).ok_or("unsupported consuming result")?;
+        let query = end.receiver != Receiver::Value;
+        let result = if query { classifier.resolve_type(end.output.as_ref().ok_or("a scoped query requires a scalar result")?) }
+            else { payload(end, classifier, self.context.renderer).ok_or("unsupported consuming result")? };
         let end = classifier.transparent(end);
         let mut arguments = Vec::new();
         let handles: Vec<_> = classifier.handles().map(|h| format!("{holder_prefix}{}", snake(last_segment(h)))).collect();
+        let reserved: Vec<_> = declarations.iter().filter_map(|d| d.split_once(':').map(|(n, _)| n)).chain(handles.iter().map(String::as_str)).collect();
+        let state = fresh_parameter(factory, "state_".into(), &reserved);
+        if query {
+            let mutable = if end.receiver == Receiver::Exclusive { "mut " } else { "" };
+            setup.push(format!("let {mutable}{state} = {call}.map_err(runtime::error)?;"));
+        }
         for (i, (param, ty)) in end.params.iter().enumerate() {
             let reserved: Vec<_> = declarations.iter().filter_map(|d| d.split_once(':').map(|(n, _)| n))
-                .chain(handles.iter().map(String::as_str)).chain(["resolved"]).collect();
+                .chain(handles.iter().map(String::as_str)).chain(["resolved"]).chain(query.then_some(state.as_str())).collect();
             let name = fresh_parameter(factory, parameter_name(param, i), &reserved);
             let input = self.input(&end, ty)?;
-            if !matches!(input.conv, Conv::Same)
+            if query {
+                if !super::scoped::call_input_with(ty, &end.local_lifetimes) || !query_argument(&input.conv) {
+                    return Err("a scoped query requires call-local data arguments".into());
+                }
+            } else if !matches!(input.conv, Conv::Same)
                 && !matches!(&input.conv, Conv::Option(inner) if matches!(**inner, Conv::Text | Conv::Same)) {
                 return Err("consuming method requires a scalar or optional owned argument".to_owned());
             }
@@ -473,6 +526,9 @@ impl Emitter<'_> {
         }
         let method = raw(&end.name);
         let args = arguments.join(", ");
+        if query {
+            return self.output(&end, &result, &format!("{state}.{method}({args})"));
+        }
         let value = format!("{call}.map_err(runtime::error)?.map(|resolved| resolved.{method}({args})).transpose().map_err(runtime::error)?");
         let (carrier, converted) = self.option_output(&end, &result, &value)?;
         self.requirements.borrow_mut().note_carrier(&carrier);

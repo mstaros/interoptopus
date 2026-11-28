@@ -60,22 +60,27 @@ fn closed(ty: &Type) -> bool {
 
 /// Only the workspace borrows across calls. Every ordinary argument must be constructible for this call.
 pub(super) fn call_input(ty: &Type) -> bool {
+    call_input_with(ty, &[])
+}
+
+pub(super) fn call_input_with(ty: &Type, local: &[String]) -> bool {
     match ty {
         Type::Primitive(_) => true,
-        Type::ResolvedPath(path) => call_path(path),
-        Type::BorrowedRef { lifetime, is_mutable: false, type_ } => lifetime.as_deref().is_none_or(|lt| lt == "'_") && call_input(type_),
-        Type::Slice(ty) => call_input(ty),
+        Type::ResolvedPath(path) => call_path(path, local),
+        Type::BorrowedRef { lifetime, is_mutable: false, type_ } => lifetime.as_deref().is_none_or(|lt| lt == "'_" || local.iter().any(|name| name == lt))
+            && call_input_with(type_, local),
+        Type::Slice(ty) => call_input_with(ty, local),
         Type::ImplTrait(bounds) => bounds.iter().all(|b| matches!(b,
-            GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params } if generic_params.is_empty() && call_path(trait_))),
+            GenericBound::TraitBound { trait_, modifier: TraitBoundModifier::None, generic_params } if generic_params.is_empty() && call_path(trait_, local))),
         _ => false,
     }
 }
 
-fn call_path(path: &Path) -> bool {
+fn call_path(path: &Path, local: &[String]) -> bool {
     match path.args.as_deref() {
         None => true,
-        Some(GenericArgs::AngleBracketed { args, constraints }) => args.iter().all(|arg| matches!(arg, GenericArg::Type(ty) if call_input(ty)))
-            && constraints.iter().all(|c| c.args.is_none() && matches!(&c.binding, AssocItemConstraintKind::Equality(Term::Type(ty)) if call_input(ty))),
+        Some(GenericArgs::AngleBracketed { args, constraints }) => args.iter().all(|arg| matches!(arg, GenericArg::Type(ty) if call_input_with(ty, local)))
+            && constraints.iter().all(|c| c.args.is_none() && matches!(&c.binding, AssocItemConstraintKind::Equality(Term::Type(ty)) if call_input_with(ty, local))),
         _ => false,
     }
 }

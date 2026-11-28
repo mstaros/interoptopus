@@ -2213,6 +2213,20 @@ impl Item<'_> {
     pub fn worksheet(&self) -> std::io::Result<Worksheet<'_>> { self.repo.worksheet(self.id) }
 }
 impl<'r> Worksheet<'r> {
+    // Keep the method-local lifetime visible in rustdoc for the scoped input test.
+    #[allow(clippy::needless_lifetimes)]
+    pub fn contains_mark<'a>(&mut self, state_: &'a [u8], enabled: Option<bool>) -> bool {
+        sheet_step(7);
+        self.marks[0] = self.marks[0].wrapping_add(1);
+        enabled.unwrap_or(true) && state_.contains(&self.marks[0])
+    }
+    pub fn remaining(&self, seed: u32) -> std::io::Result<Option<u32>> {
+        sheet_step(6);
+        if seed == 7 { return Err(std::io::Error::other("reading")); }
+        Ok(self.value.checked_sub(seed))
+    }
+    pub fn trace(&self) -> u32 { self.value }
+    pub fn static_query(&self, _: &'static [u8]) -> bool { true }
     pub fn adjust(&mut self, apply: impl FnOnce(&mut Branch)) -> &mut Self {
         sheet_step(5);
         let mut options = Branch::new().with_value(self.value.to_le_bytes()[0]);
@@ -3056,7 +3070,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (254, 213),
+            (257, 214),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3100,6 +3114,11 @@ impl Local {
                 assert!(!source.contains(&format!("pub fn {prefix}_{blocked}(")));
             }
         }
+        for prefix in ["worksheet", "item_worksheet"] {
+            for reader in ["contains_mark", "remaining"] { assert!(source.contains(&format!("pub fn {prefix}_{reader}("))); }
+            assert!(!source.contains(&format!("pub fn {prefix}_static_query(")));
+        }
+        assert_eq!(source.matches("pub fn worksheet_trace(").count(), 1);
         for name in ["item_review_branch", "item_review_branch_with_mark", "item_review_branch_with_weigh", "item_review_branch_with_reserved"] {
             assert_eq!(source.matches(&format!("pub fn {name}(")).count(), 1, "{name}");
         }
@@ -3344,7 +3363,7 @@ impl Local {
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
         manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
         manifest.configuration.exclude_paths.push("demo::Item::sample".into());
-        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from", "demo::Branch::select", "demo::EitherBuffer::mark"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from", "demo::Branch::select", "demo::EitherBuffer::mark", "demo::Worksheet::contains_mark"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one walk builder");
         analyze(&analysis).expect("analyze the remaining builders");
         generate(&request).expect("emit the remaining builders");
@@ -3362,6 +3381,9 @@ impl Local {
         assert!(!filtered.contains("pub fn item_review_branch_with_mark("));
         assert!(filtered.contains("pub fn item_review_branch_with_weigh("));
         assert!(filtered.contains("pub fn worksheet_read_peer("));
+        assert!(!filtered.contains("pub fn worksheet_contains_mark("));
+        assert!(filtered.contains("pub fn worksheet_remaining("));
+        assert!(!filtered.contains("pub fn item_worksheet_remaining("));
         assert!(!filtered.contains("pub fn worksheet_adjust_select_then_read_peer("));
         assert!(!filtered.contains("pub fn item_worksheet_read_peer("));
         assert!(filtered.contains("pub fn worksheet_marks_advance_then_read_mark("));
@@ -3412,7 +3434,7 @@ impl Local {
         assert!(!filtered.contains("pub fn item_review_branch_with_mark("));
         assert!(filtered.contains("pub fn item_review_branch_with_reserved("));
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
-        for step in ["choose", "adopt", "reserved", "seal"] {
+        for step in ["choose", "adopt", "reserved", "seal", "contains_mark", "remaining", "trace"] {
             assert!(manifest.items.iter().any(|i| i.path == format!("demo::Worksheet::{step}") && i.status == Status::Unresolved));
         }
         for path in ["demo::Survey::forward", "demo::Survey::reverse", "demo::Repo::catalog", "demo::Repo::catalog_for", "demo::Item::catalog", "demo::Shelf::backwards", "demo::Shelf::reverse_if", "demo::Shelf::select_mode", "demo::Shelf::omit"] {
