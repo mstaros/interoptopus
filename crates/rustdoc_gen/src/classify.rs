@@ -1022,7 +1022,7 @@ impl Implementations {
         self.path_from_root(self.concrete_types.get(canonical)?.as_deref()?)
     }
 
-    fn path_from_root(&self, public: &str) -> Option<String> {
+    pub(crate) fn path_from_root(&self, public: &str) -> Option<String> {
         let (krate, rest) = public.split_once("::")?;
         if Some(krate) == self.root.as_deref() {
             return Some(public.to_owned());

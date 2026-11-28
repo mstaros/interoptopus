@@ -2101,6 +2101,9 @@ impl Branch {
     }
     pub fn retained(&'static mut self) -> &'static mut Self { self }
     pub fn with_peer(&mut self, _: &Self) -> &mut Self { self }
+    pub fn tally(&mut self, bonus: Option<bool>) -> &mut Self {
+        sheet_step(6); self.value = self.value.wrapping_add(match bonus { Some(true) => 9, Some(false) => 0, None => 2 }); self
+    }
 }
 
 mod produced {
@@ -2204,11 +2207,31 @@ impl Repo {
     pub fn worksheet_trace(&self) -> u32 { SHEET_TRACE.replace(0) }
     pub fn worksheet_reserved_then_seal(&self) -> u32 { 91 }
     pub fn worksheet_marks_from_read_mark(&self) -> u32 { 93 }
+    pub fn worksheet_adjust_tally_then_read_peer(&self) -> u8 { 94 }
 }
 impl Item<'_> {
     pub fn worksheet(&self) -> std::io::Result<Worksheet<'_>> { self.repo.worksheet(self.id) }
 }
 impl<'r> Worksheet<'r> {
+    pub fn adjust(&mut self, apply: impl FnOnce(&mut Branch)) -> &mut Self {
+        sheet_step(5);
+        let mut options = Branch::new().with_value(self.value.to_le_bytes()[0]);
+        if self.value != 4 { apply(&mut options); }
+        let value = u32::from(options.value());
+        if self.value == 3 {
+            self.child.insert(Box::new(Self { owner: self.owner, value: value + 20, marks: self.marks, child: None }))
+        } else { self.value = value; self }
+    }
+    pub fn repeat(&mut self, mut apply: impl FnMut(&mut Branch)) -> &mut Self {
+        let mut options = Branch::new();
+        apply(&mut options); apply(&mut options); self
+    }
+    pub fn read_peer(&mut self, peer: &Item<'_>) -> std::io::Result<PlainInspection> {
+        sheet_step(8);
+        if peer.id() == 7 { return Err(std::io::Error::other("peer read")); }
+        Ok(PlainInspection { number: self.value.wrapping_add(peer.id()).to_le_bytes()[0] })
+    }
+    pub fn read_static_peer(&mut self, peer: &'static Item<'static>) -> std::io::Result<PlainInspection> { self.read_peer(peer) }
     pub fn marks(&mut self) -> ShelfMatches<'r, '_> {
         sheet_step(5); ShelfMatches { host: self.owner, bytes: self.marks.iter() }
     }
@@ -2998,7 +3021,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (246, 205),
+            (250, 207),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3034,6 +3057,14 @@ impl Local {
         }
         assert_eq!(source.matches("pub fn worksheet_reserved_then_seal(").count(), 1);
         assert!(source.contains("pub fn item_worksheet_reserved_then_seal("));
+        for prefix in ["worksheet", "item_worksheet"] {
+            assert!(source.contains(&format!("pub fn {prefix}_read_peer(")));
+            assert!(source.contains(&format!("pub fn {prefix}_adjust_select_then_read_peer(")));
+            assert_eq!(source.matches(&format!("pub fn {prefix}_adjust_tally_then_read_peer(")).count(), 1);
+            for blocked in ["read_static_peer", "repeat_select_then_read_peer", "adjust_retained_then_read_peer", "adjust_with_peer_then_read_peer"] {
+                assert!(!source.contains(&format!("pub fn {prefix}_{blocked}(")));
+            }
+        }
         assert!(source.contains("marks_from_offset: u8, advance_offset: u8)"));
         for prefix in ["worksheet", "item_worksheet"] {
             for view in ["marks", "marks_from"] {
@@ -3273,7 +3304,7 @@ impl Local {
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
         manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
         manifest.configuration.exclude_paths.push("demo::Item::sample".into());
-        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from", "demo::Branch::select"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one walk builder");
         analyze(&analysis).expect("analyze the remaining builders");
         generate(&request).expect("emit the remaining builders");
@@ -3288,6 +3319,9 @@ impl Local {
         }
         assert!(filtered.contains("pub fn item_reserved_sample_then_sample("));
         assert!(filtered.contains("pub fn worksheet_adopt_then_seal("));
+        assert!(filtered.contains("pub fn worksheet_read_peer("));
+        assert!(!filtered.contains("pub fn worksheet_adjust_select_then_read_peer("));
+        assert!(!filtered.contains("pub fn item_worksheet_read_peer("));
         assert!(filtered.contains("pub fn worksheet_marks_advance_then_read_mark("));
         assert!(!filtered.contains("pub fn worksheet_marks_from_advance_then_read_mark("));
         assert!(!filtered.contains("pub fn item_worksheet_marks_read_mark("));
@@ -3298,7 +3332,7 @@ impl Local {
         assert!(filtered.contains("pub fn item_survey_reserved_with_journal("));
         manifest.configuration.exclude_paths.clone_from(&previous_excludes);
         manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
-            "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark"].map(str::to_owned));
+            "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark", "demo::PlainInspection::number"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
         analyze(&analysis).expect("recheck adapted visitors");
         generate(&request).expect("generate the remaining visits");
@@ -3313,6 +3347,8 @@ impl Local {
         assert!(!filtered.contains("pub fn visit_item_catalog_read_all_into_contents("));
         assert!(!filtered.contains("pub fn visit_catalog_for_read_all_checked_piece("));
         assert!(!filtered.contains("pub fn worksheet_adopt_then_seal("));
+        assert!(!filtered.contains("pub fn worksheet_read_peer("));
+        assert!(!filtered.contains("pub fn item_worksheet_adjust_tally_then_read_peer("));
         assert!(!filtered.contains("pub fn item_worksheet_marks_from_advance_then_read_mark("));
         assert!(!filtered.contains("pub fn item_worksheet_choose_then_seal("));
         for suffix in ["piece", "collect_pieces"] {
@@ -3327,7 +3363,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 222);
+        assert_eq!(generated.emitted, 224);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
         for step in ["choose", "adopt", "reserved", "seal"] {
             assert!(manifest.items.iter().any(|i| i.path == format!("demo::Worksheet::{step}") && i.status == Status::Unresolved));

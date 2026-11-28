@@ -1276,6 +1276,7 @@ fn service_name(classifier: &Classifier<'_>) -> String {
 enum Continuation<'a> {
     Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type, builder: Option<&'a Function>, keys: Option<(WalkKeys, &'a Function)> },
     Terminal(&'a Function),
+    Summary { configure: Option<(&'a Function, &'a Function)>, end: &'a Function },
     MutableTerminal { view: Option<&'a Function>, edit: Option<&'a Function>, end: &'a Function },
     BuilderRead { builder: &'a Function, input: &'a Type },
     Recorded { method: &'a Function, recorder: &'a crate::classify::Recorder },
@@ -1987,6 +1988,7 @@ impl Emitter<'_> {
         let reader = match continuation { Some(Continuation::Visit { method, projection, payload, .. }) => Some((method, projection, payload)), _ => None };
         let builder = match continuation { Some(Continuation::Visit { builder, .. }) => builder, _ => None };
         let mutable_end = match continuation { Some(Continuation::MutableTerminal { view, edit, end }) => Some((view, edit, end)), _ => None };
+        let summary = match continuation { Some(Continuation::Summary { configure, end }) => Some((configure, end)), _ => None };
         let terminal = match continuation { Some(Continuation::Terminal(method)) => Some(method), _ => None };
         let builder_read = match continuation { Some(Continuation::BuilderRead { builder, input }) => Some((builder, input)), _ => None };
         let recorded = match continuation { Some(Continuation::Recorded { method, recorder }) => Some((method, recorder)), _ => None };
@@ -2107,7 +2109,7 @@ impl Emitter<'_> {
                 }
             }
             let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter `{name}`: {why}"))?;
-            if mutable_end.is_some() && !(terminal::factory_argument(&input.conv) && scoped::call_input(&declared.params[index].1) && scoped::call_input(ty)) {
+            if (mutable_end.is_some() || summary.is_some()) && !(terminal::factory_argument(&input.conv) && scoped::call_input(&declared.params[index].1) && scoped::call_input(ty)) {
                 return Err("a mutable platform factory requires owned arguments".into());
             }
             if projected && !owned_walk_sequence(&input.conv) {
@@ -2195,7 +2197,7 @@ impl Emitter<'_> {
             (true, Some(accessor)) => {
                 let binding = format!("{holder_prefix}{accessor}");
                 let holder = format!("let {binding} = &self.inner.{accessor}();");
-                if mutable_end.is_some() && !setup.contains(&holder) { setup.push(holder.clone()); }
+                if (mutable_end.is_some() || summary.is_some()) && !setup.contains(&holder) { setup.push(holder.clone()); }
                 let receiver = if setup.contains(&holder) { binding } else { format!("self.inner.{accessor}()") };
                 format!("{receiver}.{}({})", function.name, arguments.join(", "))
             }
@@ -2234,6 +2236,12 @@ impl Emitter<'_> {
                 else if let Some((method, recorder)) = recorded {
                     format!("{}_{}_with_{}", base.trim_start_matches("r#"), method.name.trim_start_matches("r#"), snake(last_segment(&recorder.public)))
                 }
+                else if let Some((configure, end)) = summary {
+                    let base = base.trim_start_matches("r#");
+                    let end = end.name.trim_start_matches("r#");
+                    configure.map_or_else(|| format!("{base}_{end}"), |(method, setter)| format!("{base}_{}_{}_then_{end}",
+                        method.name.trim_start_matches("r#"), setter.name.trim_start_matches("r#")))
+                }
                 else if let Some((view, edit, end)) = mutable_end {
                     let mut base = base.trim_start_matches("r#").to_owned();
                     if let Some(view) = view { base.push('_'); base.push_str(view.name.trim_start_matches("r#")); }
@@ -2263,6 +2271,8 @@ impl Emitter<'_> {
                 setup.push(format!("let mut recorder_ = <{} as std::default::Default>::default();", rust_path(&recorder.public)));
                 setup.push(format!("{call}.{}(&mut recorder_).map_err(runtime::error)?;", raw(&method.name)));
                 self.payload_out(&recorder.vector, &format!("recorder_.{}", raw(&recorder.field)))?
+            } else if let Some((configure, end)) = summary {
+                self.summary_output(function, configure, end, &call, &holder_prefix, &mut declarations, &mut setup)?
             } else if let Some(stages) = mutable_end {
                 self.mutable_terminal_output(function, stages, &call, &holder_prefix, &mut declarations, &mut setup)?
             } else if let Some(end) = terminal {
@@ -2287,7 +2297,7 @@ impl Emitter<'_> {
         if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let path = &mutable_end.map(|(_, edit, end)| edit.unwrap_or(end)).or_else(|| keys.map(|(_, getter)| getter)).or(builder).or(terminal).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
+        let path = &summary.map(|(configure, end)| configure.map_or(end, |(method, _)| method)).or_else(|| mutable_end.map(|(_, edit, end)| edit.unwrap_or(end))).or_else(|| keys.map(|(_, getter)| getter)).or(builder).or(terminal).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
         let mut source = wrapper(place, path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         if let Some((shape, _)) = keys {
             let keys = if shape == WalkKeys::Collect { "the ordered list of keys" } else { "an owned key" };
@@ -2300,6 +2310,9 @@ impl Emitter<'_> {
         if let Some((_, recorder)) = recorded {
             source.insert_str(0, &format!("    /// Returns `{}::{}` after a successful traversal with its default recorder.\n", recorder.public, recorder.field));
         }
+        if let Some((Some((_, setter)), end)) = summary {
+            source.insert_str(0, &format!("    /// Applies `{}` inside the options callback and reads `{}` on its returned receiver.\n", setter.path, end.path));
+        }
         if let Some((Some(view), _, _)) = mutable_end {
             source.insert_str(0, &format!("    /// Operates on the view returned by `{}` inside this call.\n", view.path));
         }
@@ -2311,7 +2324,7 @@ impl Emitter<'_> {
         }
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if mutable_end.is_some() { 33 } else if keys.is_some() { 32 } else if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if summary.is_some() { 34 } else if mutable_end.is_some() { 33 } else if keys.is_some() { 32 } else if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }

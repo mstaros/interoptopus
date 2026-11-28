@@ -181,6 +181,21 @@ fn main() {
             println!("marks={shown}/{}", repo.worksheet_trace());
         }}
     }}}
+    for keyed in [false, true] { for seed in [0, 3, 4, 99] { for peer in [0, 2, 7] { for setting in 0..5 {
+        if !keyed && setting >= 3 { continue; } // The ordinary repository method has precedence.
+        let result = (|| {
+            let parent = if keyed { Some(repo.find(seed).ok_or(())?) } else { None };
+            let mut sheet = if let Some(item) = &parent { item.worksheet() } else { repo.worksheet(seed) }.map_err(|_| ())?;
+            let selected = match setting {
+                0 => &mut sheet,
+                1 | 2 => sheet.adjust(|b| { b.select(setting == 2); }),
+                _ => sheet.adjust(|b| { b.tally((setting == 4).then_some(true)); }),
+            };
+            let other = repo.find(peer).ok_or(())?;
+            selected.read_peer(&other).map(|v| v.number).map_err(|_| ())
+        })();
+        println!("peer-record={}/{}", result.map_or_else(|()| "error".into(), |v| v.to_string()), repo.worksheet_trace());
+    }}}}
     let captured = repo.config();
     let original = captured.serial();
     let fresh = repo.config();
@@ -889,6 +904,23 @@ static class Program
             Console.WriteLine($"marks={mark}/{repo.WorksheetTrace()}");
         }
         if (repo.WorksheetMarksFromReadMark() != 93) throw new InvalidOperationException("nested view name collision");
+        foreach (bool keyed in new[]{false, true}) foreach (uint seed in new uint[]{0, 3, 4, 99})
+        foreach (uint peer in new uint[]{0, 2, 7}) foreach (int mode in new[]{0, 1, 2, 3, 4}) {
+            if (!keyed && mode >= 3) continue;
+            string answer;
+            try {
+                var record = (keyed, mode) switch {
+                    (false,0) => repo.WorksheetReadPeer(seed, peer),
+                    (true,0) => repo.ItemWorksheetReadPeer(seed, peer),
+                    (false,1 or 2) => repo.WorksheetAdjustSelectThenReadPeer(seed, mode == 2, peer),
+                    (true,1 or 2) => repo.ItemWorksheetAdjustSelectThenReadPeer(seed, mode == 2, peer),
+                    _ => repo.ItemWorksheetAdjustTallyThenReadPeer(seed, mode == 4 ? OptionBool.Some(true) : OptionBool.None, peer),
+                };
+                answer = record.number.ToString();
+            } catch (EnumException<Error>) { answer = "error"; }
+            Console.WriteLine($"peer-record={answer}/{repo.WorksheetTrace()}");
+        }
+        if (repo.WorksheetAdjustTallyThenReadPeer() != 94) throw new InvalidOperationException("configured peer read collision");
         if (repo.WorksheetReservedThenSeal() != 91) throw new InvalidOperationException("worksheet name collision");
         if (repo.VisitReservedCatalogReadAllIntoContents() != 41) throw new InvalidOperationException("catalog name collision");
         if (repo.VisitCatalogBackwardsReadAllIntoContents() != 37) throw new InvalidOperationException("configured catalog name collision");

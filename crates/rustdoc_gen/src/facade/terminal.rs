@@ -10,6 +10,7 @@ use super::{
 pub enum Route {
     Optional(Function),
     Mutable { factory: Function, view: Option<Box<Function>>, end: Box<Function> },
+    Summary { factory: Function, setter: Option<Box<Function>>, end: Box<Function> },
 }
 
 fn success(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<Type> {
@@ -83,10 +84,13 @@ fn mutable_step(f: &Function) -> bool {
         && f.generics.is_empty() && f.consts.is_empty()
 }
 
+fn mut_self(ty: &Type) -> bool {
+    matches!(ty, Type::BorrowedRef { lifetime, is_mutable: true, type_ } if lifetime.as_deref().is_none_or(|lt| lt == "'_")
+        && matches!(type_.as_ref(), Type::Generic(name) if name == "Self"))
+}
+
 fn returns_mut_self(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> bool {
-    mutable_step(f) && matches!(success(f, classifier, renderer),
-        Some(Type::BorrowedRef { lifetime, is_mutable: true, type_ }) if lifetime.as_deref().is_none_or(|lt| lt == "'_")
-            && matches!(type_.as_ref(), Type::Generic(name) if name == "Self"))
+    mutable_step(f) && success(f, classifier, renderer).as_ref().is_some_and(mut_self)
 }
 
 /// A live mutable receiver may lend a second value directly or through Result.
@@ -119,6 +123,21 @@ pub(super) fn factory_argument(conv: &Conv) -> bool {
     matches!(conv, Conv::Same | Conv::Text | Conv::BytesOwned | Conv::Custom { borrowed: false, .. } | Conv::Mirror { borrowed: false, .. })
 }
 
+fn factory_handle(factory: &Function, classifier: &Classifier<'_>) -> Option<String> {
+    let owner = factory.owner.as_deref()?;
+    match classifier.mapping(owner)? {
+        Mapping::Handle => Some(owner.to_owned()),
+        Mapping::Keyed(key) => Some(key.handle),
+        _ => None,
+    }
+}
+
+fn live_platform(factory: &Function, classifier: &Classifier<'_>) -> Option<String> {
+    if !factory.dependency_method() || factory.receiver != Receiver::Shared || factory.deref_owner.is_some() { return None; }
+    factory_handle(factory, classifier)?;
+    classifier.fallible_borrowing_output(factory).filter(|platform| !classifier.excludes(platform))
+}
+
 pub fn infer_mutable(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
     let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
     let mut methods = BTreeMap::<_, Vec<_>>::new();
@@ -134,11 +153,8 @@ pub fn infer_mutable(classifier: &mut Classifier<'_>, renderer: &Renderer, funct
         let emitter = Emitter::new(&context);
         let mut candidates = BTreeMap::<_, Vec<_>>::new();
         for factory in methods.values().flatten().copied() {
-            if !factory.dependency_method() || factory.receiver != Receiver::Shared || factory.deref_owner.is_some()
-                || !matches!(factory.owner.as_ref().and_then(|p| classifier.mapping(p)), Some(Mapping::Handle | Mapping::Keyed(_))) { continue; }
-            let Some(platform) = classifier.fallible_borrowing_output(factory) else { continue };
+            let Some(platform) = live_platform(factory, classifier) else { continue };
             let Some(ops) = methods.get(platform.as_str()) else { continue };
-            if classifier.excludes(&platform) { continue; }
             let groups = if nested {
                 ops.iter().copied().filter_map(|view| {
                     let target = mutable_view(view, classifier, renderer)?;
@@ -168,12 +184,90 @@ pub fn infer_mutable(classifier: &mut Classifier<'_>, renderer: &Renderer, funct
             classifier.terminal_factories.entry(path).or_default().push(route);
         }
     }
+    infer_peer_summaries(classifier, renderer, functions, decisions, &methods);
+}
+
+/// Checked reads of a shared peer return a complete record of owned scalars.
+fn summary_record(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<Type> {
+    let [(_, Type::BorrowedRef { lifetime, is_mutable: false, type_ })] = f.params.as_slice() else { return None };
+    if !mutable_step(f) || lifetime.as_deref().is_some_and(|lt| lt != "'_") { return None; }
+    let Type::ResolvedPath(peer) = type_.as_ref() else { return None };
+    let peer_name = renderer.path(peer);
+    let Some(Mapping::Keyed(key)) = classifier.mapping(&peer_name) else { return None };
+    if key.key.is_none() || classifier.excludes(&peer_name) || classifier.excludes(&key.name)
+        || !plain_args(peer)?.iter().all(|arg| matches!(arg, GenericArg::Lifetime(lt) if lt == "'_")) { return None; }
+    let value = success(f, classifier, renderer)?;
+    let Type::ResolvedPath(path) = &value else { return None };
+    let name = renderer.path(path);
+    let facts = classifier.implementations();
+    let def = facts.struct_def(&name)?;
+    let public = facts.path_from_root(&def.public);
+    let names = [Some(name.as_str()), Some(def.public.as_str()), public.as_deref()];
+    (plain_args(path)?.is_empty() && !def.generic && !def.borrows && !def.fields.is_empty() && facts.mirror(&name).is_some()
+        && classifier.mapping(&name).is_none() && !names.iter().flatten().any(|p| classifier.excludes(p))
+        && def.fields.iter().all(|(field, ty)| matches!(classifier.resolve_type(ty), Type::Primitive(n) if super::PRIMITIVES.contains(&n.as_str()))
+            && !names.iter().flatten().any(|p| classifier.excludes(&format!("{p}::{field}"))))).then_some(value)
+}
+
+/// The native caller chooses when to invoke the callback on its own mutable options.
+fn callback_options(f: &Function, renderer: &Renderer) -> Option<String> {
+    use rustdoc_types::{GenericArgs, GenericBound, TraitBoundModifier};
+
+    if !mutable_step(f) || !f.output.as_ref().is_some_and(mut_self) { return None; }
+    let [(_, Type::ImplTrait(bounds))] = f.params.as_slice() else { return None };
+    let [GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None }] = bounds.as_slice() else { return None };
+    let Some(GenericArgs::Parenthesized { inputs, output }) = trait_.args.as_deref() else { return None };
+    if !generic_params.is_empty() || renderer.path(trait_) != "core::ops::function::FnOnce"
+        || !output.as_ref().is_none_or(|ty| matches!(ty, Type::Tuple(items) if items.is_empty())) { return None; }
+    let [Type::BorrowedRef { lifetime, is_mutable: true, type_ }] = inputs.as_slice() else { return None };
+    let Type::ResolvedPath(options) = type_.as_ref() else { return None };
+    (lifetime.as_deref().is_none_or(|lt| lt == "'_") && plain_args(options)?.is_empty()).then(|| renderer.path(options))
+}
+
+fn infer_peer_summaries(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision],
+    methods: &BTreeMap<&str, Vec<&Function>>) {
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    for factory in methods.values().flatten().copied() {
+        let Some(platform) = live_platform(factory, classifier) else { continue };
+        let Some(group) = methods.get(platform.as_str()) else { continue };
+        for end in group.iter().copied().filter(|f| summary_record(f, classifier, renderer).is_some()) {
+            let mut consider = |declared: &Function, setter: Option<&Function>| {
+                if emitter.callable_member(declared).is_some() { return; }
+                let route = Route::Summary { factory: factory.clone(), setter: setter.cloned().map(Box::new), end: Box::new(end.clone()) };
+                if let Ok(Planned::Member(member)) = emitter.terminal_member(declared, &route)
+                    && member.place == Place::Service && member.path == declared.path {
+                    let name = pascal(&format!("{}_{}", native_service_prefix(&emitter.service), member.name));
+                    candidates.entry(name).or_default().push((declared.path.clone(), route));
+                }
+            };
+            consider(end, None);
+            for configure in group.iter().copied() {
+                let Some(options) = callback_options(configure, renderer) else { continue };
+                if classifier.excludes(&options) { continue; }
+                for setter in methods.get(options.as_str()).into_iter().flatten().copied() {
+                    if mutable_step(setter) && setter.output.as_ref().is_some_and(mut_self) && setter.params.len() <= 1 {
+                        consider(configure, Some(setter));
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() { return; }
+    let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+    for (path, route) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, v)| v) {
+        classifier.terminal_factories.entry(path).or_default().push(route);
+    }
 }
 
 impl Emitter<'_> {
     pub(super) fn terminal_member(&self, declared: &Function, route: &Route) -> Result<Planned, String> {
         match route {
             Route::Optional(factory) => self.plan_member(factory, Some(Continuation::Terminal(declared))),
+            Route::Summary { factory, setter, end } => self.plan_member(factory, Some(Continuation::Summary {
+                configure: setter.as_deref().map(|s| (declared, s)), end,
+            })),
             Route::Mutable { factory, view, end } => self.plan_member(factory, Some(Continuation::MutableTerminal {
                 view: view.as_deref(), edit: (declared.path != end.path).then_some(declared), end,
             })),
@@ -196,12 +290,7 @@ impl Emitter<'_> {
         let mut receiver = unique("state_".into());
         setup.push(format!("let mut {receiver} = {call}.map_err(runtime::error)?;"));
         for (step, is_view) in view.into_iter().map(|f| (f, true)).chain(edit.map(|f| (f, false))) {
-            let owner = factory.owner.as_deref().ok_or("a platform requires a handle receiver")?;
-            let handle = match classifier.mapping(owner) {
-                Some(Mapping::Handle) => owner.to_owned(),
-                Some(Mapping::Keyed(key)) => key.handle,
-                _ => return Err("a platform requires a handle receiver".into()),
-            };
+            let handle = factory_handle(factory, classifier).ok_or("the factory requires a handle receiver")?;
             let lowered = classifier.transparent(step);
             let mut arguments = Vec::new();
             for (i, (param, ty)) in lowered.params.iter().enumerate() {
@@ -236,6 +325,53 @@ impl Emitter<'_> {
             }
         }
         self.output(end, &key, &format!("{receiver}.{}().map_err(runtime::error)?", raw(&end.name)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn summary_output(&self, factory: &Function, configure: Option<(&Function, &Function)>, end: &Function, call: &str,
+        holder_prefix: &str, declarations: &mut Vec<String>, setup: &mut Vec<String>) -> Result<(String, String), String> {
+        let classifier = self.context.classifier;
+        let record = summary_record(end, classifier, self.context.renderer).ok_or("the peer read requires an owned scalar record")?;
+        let mut names: Vec<_> = declarations.iter().filter_map(|d| d.split_once(':').map(|(n, _)| n.to_owned()))
+            .chain(classifier.handles().map(|h| format!("{holder_prefix}{}", snake(last_segment(h))))).collect();
+        let mut unique = |base| {
+            let name = fresh_parameter(factory, base, &names.iter().map(String::as_str).collect::<Vec<_>>());
+            names.push(name.clone());
+            name
+        };
+        let state = unique("state_".into());
+        setup.push(format!("let mut {state} = {call}.map_err(runtime::error)?;"));
+        let receiver = if let Some((configure, setter)) = configure {
+            let target = unique("options_".into());
+            let mut body = Vec::new();
+            let mut args = Vec::new();
+            let lowered = classifier.transparent(setter);
+            for (i, (param, ty)) in lowered.params.iter().enumerate() {
+                let name = unique(parameter_name(param, i));
+                let input = self.parameter(&lowered, i, &name, ty)?;
+                let inner = match &input.conv { Conv::Option(inner) => inner.as_ref(), other => other };
+                if !matches!(inner, Conv::Same | Conv::Mirror { borrowed: false, fallible: false, .. })
+                    || !super::scoped::call_input(ty) || !super::scoped::call_input(&setter.params[i].1) {
+                    return Err("the setter requires an infallible owned value".into());
+                }
+                declarations.push(format!("{name}: {}", input.ffi));
+                args.push(argument(&name, &input.conv, "self", holder_prefix, &mut body));
+            }
+            body.push(format!("{target}.{}({});", raw(&setter.name), args.join(", ")));
+            let selected = unique("configured_".into());
+            setup.push(format!("let {selected} = {state}.{}(|{target}| {{ {} }});", raw(&configure.name), body.join(" ")));
+            selected
+        } else { state };
+
+        let (param, ty) = &end.params[0];
+        let name = unique(parameter_name(param, 0));
+        let input = self.parameter(end, 0, &name, ty)?;
+        let handle = factory_handle(factory, classifier).ok_or("the factory requires a handle receiver")?;
+        if !matches!(&input.conv, Conv::Keyed { keyed, borrowed: true, mutable: false, .. } if keyed.handle == handle)
+            || !call_scoped_key(ty, &input.conv) { return Err("the peer requires a key on the same handle".into()); }
+        declarations.push(format!("{name}: {}", input.ffi));
+        let peer = argument(&name, &input.conv, "self", holder_prefix, setup);
+        self.output(end, &record, &format!("{receiver}.{}({peer}).map_err(runtime::error)?", raw(&end.name)))
     }
 
     pub(super) fn terminal_output(&self, factory: &Function, end: &Function, call: &str, holder_prefix: &str, declarations: &mut Vec<String>, setup: &mut Vec<String>) -> Result<(String, String), String> {
