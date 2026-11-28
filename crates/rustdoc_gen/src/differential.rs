@@ -167,6 +167,20 @@ fn main() {
         let shown=outcome.map_or_else(|()|"error".to_owned(),|id|id.to_string());
         println!("worksheet={shown}/{}",repo.worksheet_trace());
     }}}}
+    for keyed in [false, true] { for seed in [0, 3, 99] { for offset in [0_u8, 1, 4] {
+        for start in [None, Some(0_u8), Some(1), Some(4)] { for advance in [false, true] {
+            if !keyed && start.is_some() && !advance { continue; } // Ordinary member owns that name.
+            let outcome = (|| {
+                let parent = if keyed { Some(repo.find(seed).ok_or(())?) } else { None };
+                let mut sheet = if let Some(item) = &parent { item.worksheet() } else { repo.worksheet(seed) }.map_err(|_| ())?;
+                let mut marks = if let Some(i) = start { sheet.marks_from(i).map_err(|_| ())? } else { sheet.marks() };
+                let selected = if advance { marks.advance(offset).map_err(|_| ())? } else { &mut marks };
+                selected.read_mark().map(|item| item.id()).map_err(|_| ())
+            })();
+            let shown = outcome.map_or_else(|()| "error".to_owned(), |id| id.to_string());
+            println!("marks={shown}/{}", repo.worksheet_trace());
+        }}
+    }}}
     let captured = repo.config();
     let original = captured.serial();
     let fresh = repo.config();
@@ -854,6 +868,27 @@ static class Program
             } catch (EnumException<Error>) { sheetResult="error"; }
             Console.WriteLine($"worksheet={sheetResult}/{repo.WorksheetTrace()}");
         }
+        foreach (bool keyed in new[]{false, true}) foreach (uint seed in new uint[]{0, 3, 99})
+        foreach (byte offset in new byte[]{0, 1, 4}) foreach (byte? start in new byte?[]{null, 0, 1, 4})
+        foreach (bool advance in new[]{false, true}) {
+            if (!keyed && start.HasValue && !advance) continue;
+            string mark;
+            try {
+                uint id = (keyed, start.HasValue, advance) switch {
+                    (false, false, false) => repo.WorksheetMarksReadMark(seed),
+                    (false, false, true) => repo.WorksheetMarksAdvanceThenReadMark(seed, offset),
+                    (false, true, true) => repo.WorksheetMarksFromAdvanceThenReadMark(seed, start!.Value, offset),
+                    (true, false, false) => repo.ItemWorksheetMarksReadMark(seed),
+                    (true, false, true) => repo.ItemWorksheetMarksAdvanceThenReadMark(seed, offset),
+                    (true, true, false) => repo.ItemWorksheetMarksFromReadMark(seed, start!.Value),
+                    (true, true, true) => repo.ItemWorksheetMarksFromAdvanceThenReadMark(seed, start!.Value, offset),
+                    _ => throw new InvalidOperationException(),
+                };
+                mark = id.ToString();
+            } catch (EnumException<Error>) { mark = "error"; }
+            Console.WriteLine($"marks={mark}/{repo.WorksheetTrace()}");
+        }
+        if (repo.WorksheetMarksFromReadMark() != 93) throw new InvalidOperationException("nested view name collision");
         if (repo.WorksheetReservedThenSeal() != 91) throw new InvalidOperationException("worksheet name collision");
         if (repo.VisitReservedCatalogReadAllIntoContents() != 41) throw new InvalidOperationException("catalog name collision");
         if (repo.VisitCatalogBackwardsReadAllIntoContents() != 37) throw new InvalidOperationException("configured catalog name collision");

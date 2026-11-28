@@ -2194,24 +2194,35 @@ impl Repo {
 }
 thread_local! { static SHEET_TRACE: std::cell::Cell<u32> = const {std::cell::Cell::new(0)}; }
 fn sheet_step(n: u32) { SHEET_TRACE.set(SHEET_TRACE.get() * 10 + n); }
-pub struct Worksheet<'r> { owner: &'r Repo, value: u32, child: Option<Box<Worksheet<'r>>> }
+pub struct Worksheet<'r> { owner: &'r Repo, value: u32, marks: [u8; 3], child: Option<Box<Worksheet<'r>>> }
 impl Repo {
     pub fn worksheet(&self, seed: u32) -> std::io::Result<Worksheet<'_>> {
         sheet_step(1);
         if seed == 99 { return Err(std::io::Error::other("factory")); }
-        Ok(Worksheet { owner: self, value: seed, child: None })
+        Ok(Worksheet { owner: self, value: seed, marks: [seed.to_le_bytes()[0], 5, 0], child: None })
     }
     pub fn worksheet_trace(&self) -> u32 { SHEET_TRACE.replace(0) }
     pub fn worksheet_reserved_then_seal(&self) -> u32 { 91 }
+    pub fn worksheet_marks_from_read_mark(&self) -> u32 { 93 }
 }
 impl Item<'_> {
     pub fn worksheet(&self) -> std::io::Result<Worksheet<'_>> { self.repo.worksheet(self.id) }
 }
 impl<'r> Worksheet<'r> {
+    pub fn marks(&mut self) -> ShelfMatches<'r, '_> {
+        sheet_step(5); ShelfMatches { host: self.owner, bytes: self.marks.iter() }
+    }
+    pub fn marks_from(&mut self, offset: u8) -> std::io::Result<ShelfMatches<'r, '_>> {
+        sheet_step(6);
+        let marks = self.marks.get(usize::from(offset)..).ok_or_else(|| std::io::Error::other("offset"))?;
+        Ok(ShelfMatches { host: self.owner, bytes: marks.iter() })
+    }
+    pub fn opaque_marks(&mut self) -> Result<ShelfMatches<'r, '_>, Bits> { Err(Bits(4)) }
+    pub fn fixed_marks(&'static mut self) -> ShelfMatches<'r, 'static> { self.marks() }
     pub fn choose(&mut self, seed: u32) -> std::io::Result<&mut Self> {
         sheet_step(2);
         if seed == 7 { return Err(std::io::Error::other("edit")); }
-        Ok(self.child.insert(Box::new(Self { owner: self.owner, value: seed, child: None })))
+        Ok(self.child.insert(Box::new(Self { owner: self.owner, value: seed, marks: [seed.to_le_bytes()[0], 5, 0], child: None })))
     }
     pub fn adopt(&mut self, state_: &Item<'r>) -> std::io::Result<&mut Self> {
         sheet_step(3); self.value = state_.id(); Ok(self)
@@ -2307,6 +2318,17 @@ impl<'a> TryFrom<&'a [u8]> for &'a QueryBytes {
     }
 }
 pub struct ShelfMatches<'r, 'q> { host: &'r Repo, bytes: std::slice::Iter<'q, u8> }
+impl<'r> ShelfMatches<'r, '_> {
+    pub fn advance(&mut self, offset: u8) -> std::io::Result<&mut Self> {
+        sheet_step(7);
+        for _ in 0..offset { self.bytes.next().ok_or_else(|| std::io::Error::other("advance"))?; }
+        Ok(self)
+    }
+    pub fn read_mark(&mut self) -> std::io::Result<Item<'r>> {
+        sheet_step(8);
+        self.bytes.next().and_then(|v| self.host.find(u32::from(*v))).ok_or_else(|| std::io::Error::other("mark"))
+    }
+}
 impl ShelfMatches<'_, '_> {
     pub fn tail(mut self) -> std::io::Result<Self> {
         if self.bytes.next() == Some(&0xdd) { return Err(std::io::Error::other("cannot skip marker")); }
@@ -2976,7 +2998,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (243, 201),
+            (246, 205),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3012,6 +3034,17 @@ impl Local {
         }
         assert_eq!(source.matches("pub fn worksheet_reserved_then_seal(").count(), 1);
         assert!(source.contains("pub fn item_worksheet_reserved_then_seal("));
+        assert!(source.contains("marks_from_offset: u8, advance_offset: u8)"));
+        for prefix in ["worksheet", "item_worksheet"] {
+            for view in ["marks", "marks_from"] {
+                for end in ["read_mark", "advance_then_read_mark"] {
+                    assert_eq!(source.matches(&format!("pub fn {prefix}_{view}_{end}(")).count(), 1);
+                }
+            }
+            for view in ["opaque_marks", "fixed_marks"] {
+                assert!(!source.contains(&format!("pub fn {prefix}_{view}_")));
+            }
+        }
         assert!(source.contains("pub fn prepare_draft_into_repo("));
         assert!(source.contains("pub fn ticket_draft_build_into_repo("));
         assert!(source.contains("<demo::Repo as std::convert::From<_>>::from"));
@@ -3240,7 +3273,7 @@ impl Local {
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
         manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
         manifest.configuration.exclude_paths.push("demo::Item::sample".into());
-        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one walk builder");
         analyze(&analysis).expect("analyze the remaining builders");
         generate(&request).expect("emit the remaining builders");
@@ -3255,6 +3288,9 @@ impl Local {
         }
         assert!(filtered.contains("pub fn item_reserved_sample_then_sample("));
         assert!(filtered.contains("pub fn worksheet_adopt_then_seal("));
+        assert!(filtered.contains("pub fn worksheet_marks_advance_then_read_mark("));
+        assert!(!filtered.contains("pub fn worksheet_marks_from_advance_then_read_mark("));
+        assert!(!filtered.contains("pub fn item_worksheet_marks_read_mark("));
         assert!(!filtered.contains("pub fn worksheet_choose_then_seal("));
         assert!(!filtered.contains("pub fn item_worksheet_adopt_then_seal("));
         assert!(!filtered.contains("pub fn item_survey_forward_with_journal("));
@@ -3262,7 +3298,7 @@ impl Local {
         assert!(filtered.contains("pub fn item_survey_reserved_with_journal("));
         manifest.configuration.exclude_paths.clone_from(&previous_excludes);
         manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
-            "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal"].map(str::to_owned));
+            "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
         analyze(&analysis).expect("recheck adapted visitors");
         generate(&request).expect("generate the remaining visits");
@@ -3277,6 +3313,7 @@ impl Local {
         assert!(!filtered.contains("pub fn visit_item_catalog_read_all_into_contents("));
         assert!(!filtered.contains("pub fn visit_catalog_for_read_all_checked_piece("));
         assert!(!filtered.contains("pub fn worksheet_adopt_then_seal("));
+        assert!(!filtered.contains("pub fn item_worksheet_marks_from_advance_then_read_mark("));
         assert!(!filtered.contains("pub fn item_worksheet_choose_then_seal("));
         for suffix in ["piece", "collect_pieces"] {
             assert!(filtered.contains(&format!("pub fn visit_catalog_for_read_all_{suffix}(")), "key getters do not depend on an unrelated record conversion");
@@ -3290,7 +3327,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 221);
+        assert_eq!(generated.emitted, 222);
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
         for step in ["choose", "adopt", "reserved", "seal"] {
             assert!(manifest.items.iter().any(|i| i.path == format!("demo::Worksheet::{step}") && i.status == Status::Unresolved));

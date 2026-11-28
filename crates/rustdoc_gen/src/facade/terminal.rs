@@ -9,7 +9,7 @@ use super::{
 #[derive(Clone, Debug)]
 pub enum Route {
     Optional(Function),
-    Mutable { factory: Function, end: Box<Function> },
+    Mutable { factory: Function, view: Option<Box<Function>>, end: Box<Function> },
 }
 
 fn success(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<Type> {
@@ -89,6 +89,21 @@ fn returns_mut_self(f: &Function, classifier: &Classifier<'_>, renderer: &Render
             && matches!(type_.as_ref(), Type::Generic(name) if name == "Self"))
 }
 
+/// A live mutable receiver may lend a second value directly or through Result.
+fn mutable_view(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<String> {
+    if !mutable_step(f) { return None; }
+    let output = f.output.as_ref()?;
+    let value = success(f, classifier, renderer).unwrap_or_else(|| classifier.resolve_type(output));
+    let Type::ResolvedPath(path) = value else { return None };
+    let target = renderer.path(&path);
+    let args = plain_args(&path)?;
+    (f.owner.as_ref() != Some(&target) && !classifier.excludes(&target) && classifier.mapping(&target).is_none()
+        && classifier.implementations().has_lifetime(&target)
+        && args.iter().all(|arg| matches!(arg, GenericArg::Lifetime(lt) if lt != "'static"))
+        && args.iter().any(|arg| matches!(arg, GenericArg::Lifetime(lt) if lt == "'_" || f.local_lifetimes.contains(lt))))
+        .then_some(target)
+}
+
 fn terminal_key(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<Type> {
     if !mutable_step(f) || !f.params.is_empty() { return None; }
     let ty = classifier.resolve_type(&success(f, classifier, renderer)?);
@@ -113,32 +128,45 @@ pub fn infer_mutable(classifier: &mut Classifier<'_>, renderer: &Renderer, funct
             methods.entry(owner.as_str()).or_default().push(f);
         }
     }
-    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
-    let emitter = Emitter::new(&context);
-    let mut candidates = BTreeMap::<_, Vec<_>>::new();
-    for factory in methods.values().flatten().copied() {
-        if !factory.dependency_method() || factory.receiver != Receiver::Shared || factory.deref_owner.is_some()
-            || !matches!(factory.owner.as_ref().and_then(|p| classifier.mapping(p)), Some(Mapping::Handle | Mapping::Keyed(_))) { continue; }
-        let Some(platform) = classifier.fallible_borrowing_output(factory) else { continue };
-        let Some(ops) = methods.get(platform.as_str()) else { continue };
-        if classifier.excludes(&platform) { continue; }
-        for end in ops.iter().copied().filter(|f| terminal_key(f, classifier, renderer).is_some()) {
-            let route = Route::Mutable { factory: factory.clone(), end: Box::new(end.clone()) };
-            let steps = ops.iter().copied().filter(|f| returns_mut_self(f, classifier, renderer));
-            for declared in std::iter::once(end).chain(steps) {
-                if emitter.callable_member(declared).is_some() { continue; }
-                if let Ok(Planned::Member(member)) = emitter.terminal_member(declared, &route)
-                    && member.place == Place::Service && member.path == declared.path {
-                    let name = pascal(&format!("{}_{}", native_service_prefix(&emitter.service), member.name));
-                    candidates.entry(name).or_default().push((declared.path.clone(), route.clone()));
+    // A direct route keeps its name even when a nested route would spell it the same way.
+    for nested in [false, true] {
+        let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+        let emitter = Emitter::new(&context);
+        let mut candidates = BTreeMap::<_, Vec<_>>::new();
+        for factory in methods.values().flatten().copied() {
+            if !factory.dependency_method() || factory.receiver != Receiver::Shared || factory.deref_owner.is_some()
+                || !matches!(factory.owner.as_ref().and_then(|p| classifier.mapping(p)), Some(Mapping::Handle | Mapping::Keyed(_))) { continue; }
+            let Some(platform) = classifier.fallible_borrowing_output(factory) else { continue };
+            let Some(ops) = methods.get(platform.as_str()) else { continue };
+            if classifier.excludes(&platform) { continue; }
+            let groups = if nested {
+                ops.iter().copied().filter_map(|view| {
+                    let target = mutable_view(view, classifier, renderer)?;
+                    Some((Some(view), methods.get(target.as_str())?))
+                }).collect()
+            } else {
+                vec![(None, ops)]
+            };
+            for (view, group) in groups {
+                for end in group.iter().copied().filter(|f| terminal_key(f, classifier, renderer).is_some()) {
+                    let route = Route::Mutable { factory: factory.clone(), view: view.cloned().map(Box::new), end: Box::new(end.clone()) };
+                    let edits = group.iter().copied().filter(|f| returns_mut_self(f, classifier, renderer));
+                    for declared in std::iter::once(end).chain(edits) {
+                        if emitter.callable_member(declared).is_some() { continue; }
+                        if let Ok(Planned::Member(member)) = emitter.terminal_member(declared, &route)
+                            && member.place == Place::Service && member.path == declared.path {
+                            let name = pascal(&format!("{}_{}", native_service_prefix(&emitter.service), member.name));
+                            candidates.entry(name).or_default().push((declared.path.clone(), route.clone()));
+                        }
+                    }
                 }
             }
         }
-    }
-    if candidates.is_empty() { return; }
-    let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
-    for (path, route) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, v)| v) {
-        classifier.terminal_factories.entry(path).or_default().push(route);
+        if candidates.is_empty() { continue; }
+        let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+        for (path, route) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, v)| v) {
+            classifier.terminal_factories.entry(path).or_default().push(route);
+        }
     }
 }
 
@@ -146,16 +174,17 @@ impl Emitter<'_> {
     pub(super) fn terminal_member(&self, declared: &Function, route: &Route) -> Result<Planned, String> {
         match route {
             Route::Optional(factory) => self.plan_member(factory, Some(Continuation::Terminal(declared))),
-            Route::Mutable { factory, end } => self.plan_member(factory, Some(Continuation::MutableTerminal {
-                edit: (declared.path != end.path).then_some(declared), end,
+            Route::Mutable { factory, view, end } => self.plan_member(factory, Some(Continuation::MutableTerminal {
+                view: view.as_deref(), edit: (declared.path != end.path).then_some(declared), end,
             })),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn mutable_terminal_output(&self, factory: &Function, edit: Option<&Function>, end: &Function, call: &str,
+    pub(super) fn mutable_terminal_output(&self, factory: &Function, stages: (Option<&Function>, Option<&Function>, &Function), call: &str,
         holder_prefix: &str, declarations: &mut Vec<String>, setup: &mut Vec<String>) -> Result<(String, String), String> {
         let classifier = self.context.classifier;
+        let (view, edit, end) = stages;
         let key = terminal_key(end, classifier, self.context.renderer).ok_or("the terminal requires a mapped output key")?;
         let mut names: Vec<_> = declarations.iter().filter_map(|d| d.split_once(':').map(|(name, _)| name.to_owned()))
             .chain(classifier.handles().map(|h| format!("{holder_prefix}{}", snake(last_segment(h))))).collect();
@@ -164,21 +193,26 @@ impl Emitter<'_> {
             names.push(name.clone());
             name
         };
-        let local = unique("state_".into());
-        setup.push(format!("let mut {local} = {call}.map_err(runtime::error)?;"));
-        let receiver = if let Some(edit) = edit {
+        let mut receiver = unique("state_".into());
+        setup.push(format!("let mut {receiver} = {call}.map_err(runtime::error)?;"));
+        for (step, is_view) in view.into_iter().map(|f| (f, true)).chain(edit.map(|f| (f, false))) {
             let owner = factory.owner.as_deref().ok_or("a platform requires a handle receiver")?;
             let handle = match classifier.mapping(owner) {
                 Some(Mapping::Handle) => owner.to_owned(),
                 Some(Mapping::Keyed(key)) => key.handle,
                 _ => return Err("a platform requires a handle receiver".into()),
             };
-            let lowered = classifier.transparent(edit);
+            let lowered = classifier.transparent(step);
             let mut arguments = Vec::new();
             for (i, (param, ty)) in lowered.params.iter().enumerate() {
-                let name = unique(parameter_name(param, i));
+                let param = parameter_name(param, i);
+                let other = if is_view { edit } else { view };
+                let repeated = other.is_some_and(|f| f.params.iter().enumerate().any(|(j, (p, _))| parameter_name(p, j) == param));
+                let name = unique(if repeated {
+                    format!("{}_{}", step.name.trim_start_matches("r#"), param.trim_start_matches("r#"))
+                } else { param });
                 let input = self.parameter(&lowered, i, &name, ty)?;
-                let declared = &edit.params[i].1;
+                let declared = &step.params[i].1;
                 let shared_key = matches!(&input.conv, Conv::Keyed { keyed, borrowed: true, mutable: false, .. } if keyed.handle == handle)
                     && matches!(ty, Type::BorrowedRef { lifetime, .. } if lifetime.as_deref().is_none_or(|lt| lt == "'_"))
                     && ty == declared && call_scoped_key(declared, &input.conv);
@@ -192,10 +226,15 @@ impl Emitter<'_> {
                 if value != name { setup.push(format!("let {name} = {value};")); }
                 arguments.push(name);
             }
-            format!("{local}.{}({}).map_err(runtime::error)?", raw(&edit.name), arguments.join(", "))
-        } else {
-            local
-        };
+            let check = if is_view && success(step, classifier, self.context.renderer).is_none() { "" } else { ".map_err(runtime::error)?" };
+            let call = format!("{receiver}.{}({}){check}", raw(&step.name), arguments.join(", "));
+            if is_view {
+                receiver = unique("view_".into());
+                setup.push(format!("let mut {receiver} = {call};"));
+            } else {
+                receiver = call;
+            }
+        }
         self.output(end, &key, &format!("{receiver}.{}().map_err(runtime::error)?", raw(&end.name)))
     }
 
