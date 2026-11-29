@@ -2980,7 +2980,7 @@ impl<'a> Classifier<'a> {
 
     fn value(&self, ty: &Type, function: &Function, position: Position) -> Result<(), Reason> {
         match ty {
-            Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok(()),
+            Type::Primitive(name) if name == "char" || PRIMITIVES.contains(&name.as_str()) => Ok(()),
             Type::Tuple(types) if types.is_empty() => Ok(()),
             // A tuple result crosses as a record generated for it.
             Type::Tuple(types) if position == Position::Output => types.iter().try_for_each(|ty| self.value(ty, function, position)),

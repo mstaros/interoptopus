@@ -1045,6 +1045,9 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
 "#;
 
     const OWNED_DEMO: &str = r#"
+pub fn echo_scalar(value: char) -> char { value }
+pub fn first_scalar(values: &[char], fallback: Option<char>) -> Option<char> { values.first().copied().or(fallback) }
+
 #[derive(Clone)]
 pub struct SampleCounter(std::cell::Cell<i32>);
 
@@ -3269,7 +3272,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (294, 228),
+            (296, 228),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3718,7 +3721,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 251);
+        assert_eq!(generated.emitted, 253);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(!filtered.contains("predicate: Walk"));
         assert!(!filtered.contains("demo_window_locate_via_from_workspace"));

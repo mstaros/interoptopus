@@ -413,6 +413,8 @@ enum Planned {
 enum Conv {
     /// Unchanged.
     Same,
+    /// A Unicode scalar checked before the native call.
+    Char,
     /// A reference to the value.
     Ref,
     /// `&str` from text.
@@ -2509,6 +2511,7 @@ impl Emitter<'_> {
             Type::ImplTrait(bounds) => self.converted(function, bounds),
             Type::Generic(name) if name != "Self" => self.converted(function, function.generics.get(name).map_or(&[][..], Vec::as_slice)),
             Type::Generic(_) => self.owner_input(function, false),
+            Type::Primitive(name) if name == "char" => Ok(Input::new("u32", Conv::Char)),
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok(Input::new(name, Conv::Same)),
             Type::BorrowedRef { is_mutable: false, type_, .. } => self.borrowed_input(function, type_),
             Type::ResolvedPath(path) => {
@@ -2522,6 +2525,7 @@ impl Emitter<'_> {
                         let simple = matches!(
                             inner.conv,
                             Conv::Same
+                                | Conv::Char
                                 | Conv::Ref
                                 | Conv::Str
                                 | Conv::Text
@@ -2717,6 +2721,7 @@ impl Emitter<'_> {
             Type::Generic(name) if name == "Self" => self.owner_output(function, value, ty),
             Type::Tuple(types) if types.is_empty() => Ok(("()".to_owned(), value.to_owned())),
             Type::Tuple(types) => self.tuple_output(types, value),
+            Type::Primitive(name) if name == "char" => Ok(("u32".to_owned(), format!("u32::from({value})"))),
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), value.to_owned())),
             // The handle a `&mut self` method returns stays in the holder: there is nothing to return.
             Type::BorrowedRef { is_mutable: true, type_, .. }
@@ -3253,6 +3258,7 @@ impl Emitter<'_> {
 
     fn payload_out_untracked(&self, ty: &Type, binding: &str) -> Result<(String, String), String> {
         match ty {
+            Type::Primitive(name) if name == "char" => Ok(("u32".to_owned(), format!("u32::from(*{binding})"))),
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("*{binding}"))),
             Type::BorrowedRef { is_mutable: false, type_, .. } => match type_.as_ref() {
                 Type::Primitive(name) if name == "str" => Ok(text_out(binding)),
@@ -3376,6 +3382,7 @@ impl Emitter<'_> {
             return Ok((carrier, format!("std::ops::Range {{ start: {binding}.start, end: {binding}.end }}")));
         }
         match ty {
+            Type::Primitive(name) if name == "char" => Ok(("u32".to_owned(), format!("{}?", checked_char(&format!("*{binding}"))))),
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("*{binding}"))),
             Type::ResolvedPath(path) => {
                 let canonical = self.context.renderer.path(path);
@@ -4117,6 +4124,7 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
 fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: &mut Vec<String>) -> String {
     match conv {
         Conv::Same => name.to_owned(),
+        Conv::Char => format!("{}?", checked_char(name)),
         Conv::Ref => format!("&{name}"),
         Conv::Str => format!("{name}.as_str()"),
         Conv::Text => format!("{name}.into_string()"),
@@ -4184,6 +4192,7 @@ fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: 
             // `after` turns the optional value into the reference a borrowed parameter takes.
             let (body, fallible, after) = match inner.as_ref() {
                 Conv::Same => ("*value".to_owned(), false, ""),
+                Conv::Char => (checked_char("*value"), true, ""),
                 Conv::Ref => ("value".to_owned(), false, ""),
                 Conv::Str => ("value.as_str()".to_owned(), false, ""),
                 Conv::Text => ("value.as_str().to_owned()".to_owned(), false, ""),
@@ -4221,6 +4230,7 @@ fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: 
 fn element_adapter(conv: &Conv) -> Option<(String, bool)> {
     Some(match conv {
         Conv::Same => (".copied()".to_owned(), false),
+        Conv::Char => (format!(".map(|value| {})", checked_char("*value")), true),
         Conv::Range { borrowed: false } => (".map(|value| std::ops::Range { start: value.start, end: value.end })".to_owned(), false),
         Conv::Str => (".map(|value| value.as_str())".to_owned(), false),
         Conv::Text => (".map(|value| value.as_str().to_owned())".to_owned(), false),
@@ -4241,6 +4251,11 @@ const fn element_reference(conv: &Conv) -> Option<&'static str> {
         Conv::Path { borrowed: true } => Some(".map(std::path::PathBuf::as_path)"),
         _ => None,
     }
+}
+
+/// Validate an integer before it is passed into Rust as a Unicode scalar.
+fn checked_char(value: &str) -> String {
+    format!("char::try_from({value}).map_err(runtime::error)")
 }
 
 /// Text in `name` parsed into the parameter's type, by inference.
