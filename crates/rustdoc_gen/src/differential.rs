@@ -32,6 +32,18 @@ fn main() {
             }
         }
     }
+    for setting in 0..3 {
+        for offset in [0, 1, 4] {
+            let mode = match setting { 0 => None, 1 => Some(demo::mode::Mode::Read), _ => Some(demo::mode::Mode::Write) };
+            let c = demo::seeded_counter(4).doubled();
+            let text = match c.sample_label(&[offset], mode, &[0, 255, 128]) {
+                Ok(Some(label)) => format!("{}/{}", label.text, csv(label.data)),
+                Ok(None) => "none".into(),
+                Err(_) => "error".into(),
+            };
+            println!("configured-label={text}");
+        }
+    }
     // Distinct array elements provide stable, distinct addresses even for the zero-sized fixture handle.
     let owners = [(demo::open(".").unwrap(), 0u32), (demo::open("second").unwrap(), 1u32)];
     owners[0].0.mark_pair_owner();
@@ -721,6 +733,30 @@ static class Program
             catch (EnumException<Error>) { if (visits != 0) throw; result = "error"; }
             if (visits > 1 || !Interop.sample_counter_configured_scope_counter_read(saved).IsErr) throw new Exception("scope escaped");
             Console.WriteLine("configured=" + result);
+        }
+        foreach (var mode in new[]{OptionModeMode.None, OptionModeMode.Some(ModeMode.Read), OptionModeMode.Some(ModeMode.Write)})
+        foreach (uint offset in new uint[]{0, 1, 4})
+        {
+            var bytes = new byte[]{0, 255, 128};
+            var labels = new List<OptionLabel>();
+            bool failed = false;
+            using (var data = bytes.Slice())
+            using (var offsets = new[]{offset}.Slice())
+                Interop.repo_seeded_counter_doubled_scoped(4, scope => {
+                    var read = Interop.sample_counter_configured_scope_sample_label(scope, offsets, mode, data);
+                    if (read.IsErr) failed = true;
+                    else labels.Add(read.AsOk());
+                }).AsOk();
+            Array.Fill(bytes, (byte)42);
+            if (failed) Console.WriteLine("configured-label=error");
+            else {
+                using var option = labels.Single();
+                if (option.IsNone) Console.WriteLine("configured-label=none");
+                else {
+                    using var label = option.AsSome();
+                    Console.WriteLine($"configured-label={label.text.String}/{Csv(label.data.ToArray())}");
+                }
+            }
         }
         using (var otherPath = Encoding.UTF8.GetBytes("second").Slice())
         using (var second = Repo.Open(otherPath))

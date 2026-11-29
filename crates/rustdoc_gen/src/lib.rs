@@ -1059,6 +1059,17 @@ impl SampleCounter {
         self.0.set(self.0.get().wrapping_add(amount));
         if amount < 0 { Err(std::io::Error::other("negative adjustment")) } else { Ok(self.0.get()) }
     }
+    pub fn sample_label<'a>(&self, offsets: &[u32], mode: Option<mode::Mode>, bytes: &'a [u8]) -> std::io::Result<Option<Label<'a>>> {
+        let [offset] = offsets else { return Err(std::io::Error::other("expected one offset")) };
+        let data = bytes.get(*offset as usize..).ok_or_else(|| std::io::Error::other("invalid offset"))?;
+        Ok(mode.map(|mode| Label { text: match mode {
+            mode::Mode::Read if self.0.get() == 8 => "eight", mode::Mode::Read => "other",
+            mode::Mode::Write => "write", mode::Mode::Admin() => "admin",
+        }, data }))
+    }
+    pub fn sample_pair(&self) -> (i32, mode::Mode) { (self.0.get(), mode::Mode::Read) }
+    pub fn counter_with_options(&self, _: &builder::Options) -> i32 { self.0.get() }
+    pub fn counter_bytes(&self) -> impl Iterator<Item = Vec<u8>> { std::iter::once(self.0.get().to_le_bytes().to_vec()) }
     pub fn borrowed_counter(&self) -> &Self { self }
 }
 // Preserve an existing service method whose name collides with a factory/builder pair.
@@ -3153,7 +3164,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (267, 216),
+            (271, 216),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3163,6 +3174,14 @@ impl Local {
         assert!(!source.contains("pub fn repo_seeded_counter_reversed_scoped("));
         assert!(!source.contains("borrowed_counter_doubled_scoped("));
         assert_eq!(source.matches("pub struct SampleCounterConfiguredScope {").count(), 1);
+        assert!(source.contains("pub fn sample_counter_configured_scope_sample_label("));
+        assert!(source.contains("pub fn sample_counter_configured_scope_sample_pair("));
+        assert_eq!(source.matches("pub struct SamplePairTuple {").count(), 1);
+        for name in ["counter_with_options", "counter_bytes"] {
+            assert!(!source.contains(&format!("pub fn sample_counter_configured_scope_{name}(")));
+        }
+        assert!(source.contains("pub fn counter_with_options("));
+        assert!(source.contains("pub fn visit_counter_bytes("));
         for method in ["forward", "reverse"] {
             assert!(source.contains(&format!("pub fn item_survey_{method}_with_journal(")));
         }
@@ -3507,7 +3526,7 @@ impl Local {
         assert!(filtered.contains("pub fn item_survey_reserved_with_journal("));
         manifest.configuration.exclude_paths.clone_from(&previous_excludes);
         manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
-            "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark", "demo::PlainInspection::number", "demo::SampleCounter::counter_read", "demo::SampleCounter::count_forward"].map(str::to_owned));
+            "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark", "demo::PlainInspection::number", "demo::SampleCounter::counter_read", "demo::SampleCounter::count_forward", "demo::SampleCounter::sample_label", "demo::SampleCounter::sample_pair"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
         analyze(&analysis).expect("recheck adapted visitors");
         generate(&request).expect("generate the remaining visits");
@@ -3541,7 +3560,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 231);
+        assert_eq!(generated.emitted, 235);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(filtered.contains("pub fn demo_pair_view_score("));
         assert!(filtered.contains("pub fn demo_pair_view_into_event("));

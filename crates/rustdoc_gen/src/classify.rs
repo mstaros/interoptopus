@@ -2263,8 +2263,12 @@ impl<'a> Classifier<'a> {
             if factory_handle == Some(index) { return None; }
             self.input(ty, function, function.independent_inputs.get(index) == Some(&true)).err().map(|reason| reason.in_parameter(name))
         });
-        let result = function.output.as_ref().and_then(|output| self.value(output, function, Position::Output).err());
-        consts.chain(receiver).chain(parameters).chain(result).collect()
+        consts.chain(receiver).chain(parameters).chain(self.output_blocker(function)).collect()
+    }
+
+    /// Check the declared result as ordinary FFI data, before a visitor or collection projection.
+    pub(crate) fn output_blocker(&self, function: &Function) -> Option<Reason> {
+        function.output.as_ref().and_then(|ty| self.value(ty, function, Position::Output).err())
     }
 
     /// A by-value method of a keyed type that returns the type would lose its change.

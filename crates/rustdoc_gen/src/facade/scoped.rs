@@ -401,7 +401,10 @@ impl Emitter<'_> {
                 continue;
             }
             let input = self.parameter(&f, i, &public, ty)?;
-            if reader && !PRIMITIVES.contains(&input.ffi.as_str()) && !matches!(input.ffi.as_str(), "ffi::String" | "ffi::Slice<u8>") {
+            if configured && !self.used_owned.borrow().is_empty() {
+                return Err("configured operations require data arguments independent of another live service".into());
+            }
+            if matches!(method.kind, Kind::Reader) && !PRIMITIVES.contains(&input.ffi.as_str()) && !matches!(input.ffi.as_str(), "ffi::String" | "ffi::Slice<u8>") {
                 return Err("scoped readers require a scalar, text or byte query".into());
             }
             if is_keyed(&input.conv) { return Err("a scoped argument would require another runtime receiver".into()); }
@@ -416,10 +419,12 @@ impl Emitter<'_> {
         let (implementation, part) = if operation {
             let receiver = if reader { "state_" } else { "owner_" };
             let call = format!("{receiver}.{}({})", raw(&f.name), args.join(", "));
+            // A method available through a visitor must not silently collect its iterator here.
+            if configured && let Some(reason) = self.context.classifier.output_blocker(&f) { return Err(reason.detail); }
             let (result, value) = self.output(&f, f.output.as_ref().unwrap_or(&Type::Tuple(vec![])), &call)?;
-            if reader {
+            if matches!(method.kind, Kind::Reader) {
                 let inner = result.strip_prefix("ffi::Option<").and_then(|s| s.strip_suffix('>')).unwrap_or(&result);
-                if !(PRIMITIVES.contains(&inner) || matches!(inner, "ffi::String" | "ffi::Vec<u8>") || configured && inner == "()") {
+                if !PRIMITIVES.contains(&inner) && !matches!(inner, "ffi::String" | "ffi::Vec<u8>") {
                     return Err("scoped readers must return an owned scalar, text or bytes".into());
                 }
             }

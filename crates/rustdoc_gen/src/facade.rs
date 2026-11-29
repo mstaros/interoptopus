@@ -3768,8 +3768,18 @@ impl Emitter<'_> {
         );
         let _ = writeln!(out);
         let _ = writeln!(out, "use interoptopus::inventory::RustInventory;");
-        // An `ffi::Vec` of a mirror needs helpers only this module can register.
-        let tuples: Vec<&(String, String)> = members.iter().flat_map(|member| member.tuples.iter()).collect();
+        // The ordinary and scoped wrappers for a method share its tuple record.
+        let mut seen_tuples = BTreeMap::new();
+        let mut tuples = Vec::new();
+        for member in members {
+            for tuple in &member.tuples {
+                match seen_tuples.insert(&tuple.0, &tuple.1) {
+                    None => tuples.push(tuple),
+                    Some(prior) if prior != &tuple.1 => return Err((member.path.clone(), format!("conflicting tuple definitions for {}", tuple.0))),
+                    Some(_) => {}
+                }
+            }
+        }
         // The mirrors come first: writing them collects the records their tuple fields take.
         self.requirements.take();
         let mirror_items = self.mirror_items(members)?;
@@ -4104,6 +4114,9 @@ fn argument(name: &str, conv: &Conv, service: &str, holder_prefix: &str, setup: 
         Conv::Cow(inner) => format!("std::borrow::Cow::Borrowed({})", argument(name, inner, service, holder_prefix, setup)),
         Conv::Mirror { function, borrowed, fallible } => format!("{}{function}(&{name}){}", if *borrowed { "&" } else { "" }, if *fallible { "?" } else { "" }),
         Conv::Slice { element, borrowed } => {
+            if **element == Conv::Same {
+                return if *borrowed { format!("{name}.as_slice()") } else { format!("{name}.as_slice().to_vec()") };
+            }
             let Some((adapter, fallible)) = element_adapter(element) else { unreachable!("only convertible elements pass lowering") };
             let collect = if fallible { ".collect::<Result<Vec<_>, runtime::Error>>()?" } else { ".collect::<Vec<_>>()" };
             let mut collected = format!("{name}.as_slice().iter(){adapter}{collect}");
