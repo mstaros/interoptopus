@@ -2362,7 +2362,8 @@ impl Emitter<'_> {
             source.insert_str(0, &format!("    /// Supplies {adjustment} whenever `{}` invokes its callback.\n", declared.path));
         }
         if let Some((shape, _)) = keys {
-            let keys = if shape == WalkKeys::Collect { "the ordered list of keys" } else { "an owned key" };
+            let keys = if shape == WalkKeys::Collect { "the ordered list of keys" }
+                else if reader.is_some_and(|(_, _, ty)| self.context.classifier.walk_scalar(ty)) { "the scalar result" } else { "an owned key" };
             let failure = if shape == WalkKeys::Fallible { " A getter error ends the call." } else { "" };
             source.insert_str(0, &format!("    /// Visits {keys} for each item from `{}`. Iterator errors reach the callback.{failure} Returning false stops the walk.\n", function.path));
         }
@@ -2379,7 +2380,8 @@ impl Emitter<'_> {
             source.insert_str(0, &format!("    /// Operates on the view returned by `{}` inside this call.\n", view.path));
         }
         if let Some((_, Some(_), end)) = mutable_end {
-            source.insert_str(0, &format!("    /// Calls `{}` on the mutable reference returned by the edit and returns its key.\n", end.path));
+            let result = if end.receiver == Receiver::Shared { "copies its result" } else { "returns its key" };
+            source.insert_str(0, &format!("    /// Calls `{}` on the mutable reference returned by the edit and {result}.\n", end.path));
         }
         if query {
             source.insert_str(0, &format!("    /// Creates a fresh receiver with `{}` for this query.\n", function.path));
@@ -2584,10 +2586,11 @@ impl Emitter<'_> {
             WalkKeys::Fallible => self.output(getter, ty, &format!("{call}.map_err(runtime::error)?"))?,
             WalkKeys::Collect => self.collected_output(getter, ty, call, None)?,
         };
-        // A key carrier contains only primitives, owned FFI strings or vectors of these.
+        // Build a Rust identifier from the scalar or key carrier, including its Option or Vec wrappers.
         let parts = carrier.replace("ffi::", "");
         let label: String = parts.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).map(pascal).collect();
-        let base = format!("Walk{label}Key");
+        let kind = if self.context.classifier.walk_scalar(ty) { "Value" } else { "Key" };
+        let base = format!("Walk{label}{kind}");
         let mut stem = base.clone();
         let mut suffix = 2;
         while self.context.classifier.claims_type_name(&stem) || self.context.classifier.claims_type_name(&format!("{stem}Visitor"))

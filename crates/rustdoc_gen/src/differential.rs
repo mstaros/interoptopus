@@ -207,6 +207,31 @@ fn main() {
             println!("walk-keys={state}/{}",rows.join("|"));
         }}}
     }
+    for (seeds, limit) in [(vec![], 0), (vec![0, 13, 3, 5], 0), (vec![7, 99], 1), (vec![23], 0)] {
+        for checked in [false, true] {
+            let mut rows = Vec::new();
+            let outcome = (|| {
+                for item in repo.catalog_for(seeds.iter().copied().map(demo::Bits)).read_all()? {
+                    rows.push(match item {
+                        Err(e) => format!("!{e}"),
+                        Ok(item) if checked => item.checked_number()?.map_or_else(|| "-".into(), |v| v.to_string()),
+                        Ok(item) => item.number().to_string(),
+                    });
+                    if limit != 0 && rows.len() == limit { return Ok("stop"); }
+                }
+                Ok::<_, std::io::Error>("done")
+            })().unwrap_or("error");
+            println!("scalar={outcome}/{}", rows.join("|"));
+        }
+    }
+    for (seed, select, offset) in [(2, 4, 0), (3, 2, 1), (2, 7, 0), (99, 2, 0), (1, 2, 8), (3, 2, 9)] {
+        let shown = repo.worksheet(seed).and_then(|mut state| Ok(state.choose(select)?.preview(offset)?.map(<[u8]>::to_vec)));
+        println!("preview={}/{}", shown.map_or_else(|_| "error".into(), |v| v.map_or_else(|| "-".into(), |b| b.iter().map(|byte| format!("{byte:02X}")).collect::<String>())), repo.worksheet_trace());
+    }
+    for (seed, from, advance, at) in [(3, 0, 1, 0), (2, 1, 0, 1), (3, 1, 3, 0), (3, 7, 0, 0)] {
+        let shown = repo.worksheet(seed).and_then(|mut s| Ok(s.marks_from(from)?.advance(advance)?.peek(at)));
+        println!("peek={}/{}", shown.map_or_else(|_| "error".into(), |v| v.map_or_else(|| "-".into(), |b| b.to_string())), repo.worksheet_trace());
+    }
     for keyed in [false,true] { for seed in [0,3,99] { for value in [0,5,7] { for edit in 0..3 {
         let outcome=(|| {
             let parent = if keyed { Some(repo.find(seed).ok_or(())?) } else { None };
@@ -1033,6 +1058,35 @@ static class Program
                 keyText.Add(row.IsErr ? "!"+row.AsErr().String : "["+string.Join(",",row.AsOk().ToArray())+"]");
             }
             Console.WriteLine($"walk-keys={keyState}/{string.Join("|",keyText)}");
+        }
+        foreach (var (seeds, limit) in new (uint[], int)[] { ([],0), ([0,13,3,5],0), ([7,99],1), ([23],0) })
+        foreach (bool check in new[] {false, true}) {
+            using var tips = seeds.Slice();
+            var rows = new List<string>();
+            string state;
+            try {
+                bool done = check ? repo.VisitCatalogForReadAllCheckedNumber(tips, row => {
+                    using (row) { rows.Add(row.IsErr ? "!" + row.AsErr().String : row.AsOk().IsSome ? row.AsOk().AsSome().ToString() : "-"); }
+                    return limit == 0 || rows.Count < limit;
+                }) : repo.VisitCatalogForReadAllNumber(tips, row => {
+                    using (row) { rows.Add(row.IsErr ? "!" + row.AsErr().String : row.AsOk().ToString()); }
+                    return limit == 0 || rows.Count < limit;
+                });
+                state = done ? "done" : "stop";
+            } catch (EnumException<Error>) { state = "error"; }
+            Console.WriteLine($"scalar={state}/{string.Join("|", rows)}");
+        }
+        foreach (var (seed, select, offset) in new (uint,uint,byte)[] {(2,4,0),(3,2,1),(2,7,0),(99,2,0),(1,2,8),(3,2,9)}) {
+            string shown;
+            try { using var data = repo.WorksheetChooseThenPreview(seed,select,offset); shown=data.IsSome ? Convert.ToHexString(data.AsSome().ToArray()) : "-"; }
+            catch (EnumException<Error>) { shown = "error"; }
+            Console.WriteLine($"preview={shown}/{repo.WorksheetTrace()}");
+        }
+        foreach (var (seed, from, advance, at) in new (uint,byte,byte,byte)[] {(3,0,1,0),(2,1,0,1),(3,1,3,0),(3,7,0,0)}) {
+            string shown;
+            try { var data=repo.WorksheetMarksFromAdvanceThenPeek(seed,from,advance,at); shown=data.IsSome ? data.AsSome().ToString() : "-"; }
+            catch (EnumException<Error>) { shown="error"; }
+            Console.WriteLine($"peek={shown}/{repo.WorksheetTrace()}");
         }
         if (repo.VisitCatalogReadAllPiece() != 89) throw new InvalidOperationException("key visitor collision");
         foreach (bool keyedSheet in new[]{false,true}) foreach (uint initial in new uint[]{0,3,99})

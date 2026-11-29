@@ -1168,7 +1168,7 @@ pub enum Visit {
     /// A configured visit is indexed by the builder method and retains its supplying factory.
     Projected { traversal: String, projection: String, payload: Type, factory: Option<Box<Function>> },
     Recorded { factory: Box<Function>, recorder: Recorder },
-    /// Read keys from a yielded item before advancing the existing synchronous walk.
+    /// Read an owned value from a yielded item before advancing the synchronous walk.
     Keys { factory: Box<Function>, builder: Option<Box<Function>>, traversal: String, item: Type, shape: WalkKeys },
 }
 
@@ -1684,7 +1684,14 @@ impl<'a> Classifier<'a> {
             && self.value(&payload, projection, Position::Output).is_ok()).then_some(payload)
     }
 
-    /// A shared zero-argument getter on a yielded value with a manifest-defined output key.
+    /// A primitive or optional primitive can cross the visitor boundary by value.
+    pub(crate) fn walk_scalar(&self, ty: &Type) -> bool {
+        let primitive = |ty: &Type| matches!(self.resolve_type(ty), Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()));
+        primitive(ty) || matches!(ty, Type::ResolvedPath(p) if self.renderer.path(p) == "core::option::Option"
+            && matches!(plain_args(p), Some([GenericArg::Type(item)]) if primitive(item)))
+    }
+
+    /// A shared zero-argument getter on a yielded value with an owned scalar result or mapped key.
     pub(crate) fn walk_keys(&self, getter: &Function) -> Option<(WalkKeys, Type)> {
         if getter.receiver != Receiver::Shared || !getter.dependency_method() || getter.deref_owner.is_some()
             || !getter.params.is_empty() { return None; }
@@ -1702,6 +1709,7 @@ impl<'a> Classifier<'a> {
             _ => (WalkKeys::One, &output),
         };
         let ty = self.resolve_type(item);
+        if shape != WalkKeys::Collect && self.walk_scalar(&ty) { return Some((shape, ty)); }
         let Type::ResolvedPath(path) = &ty else { return None };
         let name = self.renderer.path(path);
         let Some(Mapping::Keyed(key)) = self.mapping(&name) else { return None };

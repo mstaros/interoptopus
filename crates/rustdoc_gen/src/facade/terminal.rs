@@ -149,6 +149,16 @@ pub fn infer_mutable(classifier: &mut Classifier<'_>, renderer: &Renderer, funct
             methods.entry(owner.as_str()).or_default().push(f);
         }
     }
+    infer_editor_ends(classifier, renderer, functions, decisions, &methods, false);
+    infer_peer_summaries(classifier, renderer, functions, decisions, &methods);
+    infer_builder_callbacks(classifier, renderer, functions, decisions, &methods);
+    infer_scalar_queries(classifier, renderer, functions, decisions, &methods);
+    infer_editor_ends(classifier, renderer, functions, decisions, &methods, true);
+}
+
+/// Add data reads after existing routes have reserved their exported names.
+fn infer_editor_ends(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision],
+    methods: &BTreeMap<&str, Vec<&Function>>, reads: bool) {
     // A direct route keeps its name even when a nested route would spell it the same way.
     for nested in [false, true] {
         let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
@@ -166,11 +176,11 @@ pub fn infer_mutable(classifier: &mut Classifier<'_>, renderer: &Renderer, funct
                 vec![(None, ops)]
             };
             for (view, group) in groups {
-                for end in group.iter().copied().filter(|f| terminal_key(f, classifier, renderer).is_some()) {
+                for end in group.iter().copied().filter(|f| if reads { data_reader(f, classifier, renderer) } else { terminal_key(f, classifier, renderer).is_some() }) {
                     let route = Route::Mutable { factory: factory.clone(), view: view.cloned().map(Box::new), end: Box::new(end.clone()) };
                     let edits = group.iter().copied().filter(|f| returns_mut_self(f, classifier, renderer));
                     for declared in std::iter::once(end).chain(edits) {
-                        if emitter.callable_member(declared).is_some() { continue; }
+                        if emitter.callable_member(declared).is_some() && !(reads && classifier.terminal_factories.contains_key(&declared.path)) { continue; }
                         if let Ok(Planned::Member(member)) = emitter.terminal_member(declared, &route)
                             && member.place == Place::Service && member.path == declared.path {
                             let name = pascal(&format!("{}_{}", native_service_prefix(&emitter.service), member.name));
@@ -186,9 +196,28 @@ pub fn infer_mutable(classifier: &mut Classifier<'_>, renderer: &Renderer, funct
             classifier.terminal_factories.entry(path).or_default().push(route);
         }
     }
-    infer_peer_summaries(classifier, renderer, functions, decisions, &methods);
-    infer_builder_callbacks(classifier, renderer, functions, decisions, &methods);
-    infer_scalar_queries(classifier, renderer, functions, decisions, &methods);
+}
+
+fn data_reader(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> bool {
+    if f.receiver != Receiver::Shared || !f.dependency_method() || f.deref_owner.is_some() { return false; }
+    let lowered = classifier.transparent(f);
+    let Some(output) = &lowered.output else { return false };
+    let value = success(f, classifier, renderer);
+    !matches!(value.as_ref().unwrap_or(output), Type::Tuple(items) if items.is_empty())
+        && classifier.output_blocker(&lowered).is_none() && readable_errors(output, classifier, renderer)
+}
+
+/// Every Result converted by the data lowerer needs a displayable error, including inside Option or a collection.
+fn readable_errors(ty: &Type, classifier: &Classifier<'_>, renderer: &Renderer) -> bool {
+    match ty {
+        Type::ResolvedPath(p) if renderer.path(p) == "core::result::Result" => matches!(plain_args(p),
+            Some([GenericArg::Type(ok), GenericArg::Type(error)]) if classifier.displayable_call_error(error) && readable_errors(ok, classifier, renderer)),
+        Type::ResolvedPath(p) => plain_args(p).is_some_and(|args| args.iter().all(|arg|
+            !matches!(arg, GenericArg::Type(ty) if !readable_errors(ty, classifier, renderer)))),
+        Type::Tuple(items) => items.iter().all(|ty| readable_errors(ty, classifier, renderer)),
+        Type::Slice(inner) | Type::Array { type_: inner, .. } | Type::BorrowedRef { type_: inner, .. } => readable_errors(inner, classifier, renderer),
+        _ => true,
+    }
 }
 
 /// Checked reads of a shared peer return a complete record of owned scalars.
@@ -482,7 +511,7 @@ impl Emitter<'_> {
         holder_prefix: &str, declarations: &mut Vec<String>, setup: &mut Vec<String>) -> Result<(String, String), String> {
         let classifier = self.context.classifier;
         let (view, edit, end) = stages;
-        let key = terminal_key(end, classifier, self.context.renderer).ok_or("the terminal requires a mapped output key")?;
+        let read = end.receiver == Receiver::Shared;
         let mut names: Vec<_> = declarations.iter().filter_map(|d| d.split_once(':').map(|(name, _)| name.to_owned()))
             .chain(classifier.handles().map(|h| format!("{holder_prefix}{}", snake(last_segment(h))))).collect();
         let mut unique = |base| {
@@ -491,15 +520,19 @@ impl Emitter<'_> {
             name
         };
         let mut receiver = unique("state_".into());
-        setup.push(format!("let mut {receiver} = {call}.map_err(runtime::error)?;"));
-        for (step, is_view) in view.into_iter().map(|f| (f, true)).chain(edit.map(|f| (f, false))) {
+        let mutable = if read && view.is_none() && edit.is_none() { "" } else { "mut " };
+        setup.push(format!("let {mutable}{receiver} = {call}.map_err(runtime::error)?;"));
+        let steps = [view, edit, read.then_some(end)];
+        for (stage, step) in steps.iter().enumerate().filter_map(|(i, step)| step.map(|f| (i, f))) {
+            let is_view = stage == 0;
+            let is_reader = stage == 2;
             let handle = factory_handle(factory, classifier).ok_or("the factory requires a handle receiver")?;
             let lowered = classifier.transparent(step);
             let mut arguments = Vec::new();
             for (i, (param, ty)) in lowered.params.iter().enumerate() {
                 let param = parameter_name(param, i);
-                let other = if is_view { edit } else { view };
-                let repeated = other.is_some_and(|f| f.params.iter().enumerate().any(|(j, (p, _))| parameter_name(p, j) == param));
+                let repeated = steps.iter().enumerate().any(|(k, other)| k != stage && other.is_some_and(|f|
+                    f.params.iter().enumerate().any(|(j, (p, _))| parameter_name(p, j) == param)));
                 let name = unique(if repeated {
                     format!("{}_{}", step.name.trim_start_matches("r#"), param.trim_start_matches("r#"))
                 } else { param });
@@ -508,25 +541,40 @@ impl Emitter<'_> {
                 let shared_key = matches!(&input.conv, Conv::Keyed { keyed, borrowed: true, mutable: false, .. } if keyed.handle == handle)
                     && matches!(ty, Type::BorrowedRef { lifetime, .. } if lifetime.as_deref().is_none_or(|lt| lt == "'_"))
                     && ty == declared && call_scoped_key(declared, &input.conv);
-                let data = (factory_argument(&input.conv) || matches!(input.conv, Conv::Str | Conv::Bytes))
-                    && super::scoped::call_input(declared) && super::scoped::call_input(ty);
-                if !data && !shared_key {
-                    return Err("a fluent edit requires data or a call-scoped shared key".into());
-                }
+                let data = if is_reader {
+                    query_argument(&input.conv) && super::scoped::call_input_with(declared, &step.local_lifetimes)
+                        && super::scoped::call_input_with(ty, &step.local_lifetimes)
+                } else {
+                    (factory_argument(&input.conv) || matches!(input.conv, Conv::Str | Conv::Bytes))
+                        && super::scoped::call_input(declared) && super::scoped::call_input(ty)
+                };
+                if !(data || !is_reader && shared_key) { return Err("the stage requires call-local data or a shared edit key".into()); }
                 declarations.push(format!("{name}: {}", input.ffi));
                 let value = argument(&name, &input.conv, "self", holder_prefix, setup);
-                if value != name { setup.push(format!("let {name} = {value};")); }
-                arguments.push(name);
+                if is_reader { arguments.push(value); } else {
+                    if value != name { setup.push(format!("let {name} = {value};")); }
+                    arguments.push(name);
+                }
+            }
+            let call = format!("{receiver}.{}({})", raw(&step.name), arguments.join(", "));
+            if is_reader {
+                *self.current.borrow_mut() = (end.name.clone(), super::item_path(&end.path).to_owned());
+                let output = classifier.resolve_type(end.output.as_ref().ok_or("the reader requires a result")?);
+                return self.output(end, &output, &call);
             }
             let check = if is_view && success(step, classifier, self.context.renderer).is_none() { "" } else { ".map_err(runtime::error)?" };
-            let call = format!("{receiver}.{}({}){check}", raw(&step.name), arguments.join(", "));
             if is_view {
                 receiver = unique("view_".into());
-                setup.push(format!("let mut {receiver} = {call};"));
+                let mutable = if read && edit.is_none() { "" } else { "mut " };
+                setup.push(format!("let {mutable}{receiver} = {call}{check};"));
+            } else if read {
+                receiver = unique("edited_".into());
+                setup.push(format!("let {receiver} = {call}{check};"));
             } else {
-                receiver = call;
+                receiver = format!("{call}{check}");
             }
         }
+        let key = terminal_key(end, classifier, self.context.renderer).ok_or("the terminal requires a mapped output key")?;
         self.output(end, &key, &format!("{receiver}.{}().map_err(runtime::error)?", raw(&end.name)))
     }
 

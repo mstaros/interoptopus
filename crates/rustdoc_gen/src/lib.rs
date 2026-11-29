@@ -2312,6 +2312,12 @@ impl<'r> Worksheet<'r> {
         Ok(self.value.checked_sub(seed))
     }
     pub fn trace(&self) -> u32 { self.value }
+    pub fn preview(&self, seed: u8) -> std::io::Result<Option<&[u8]>> {
+        sheet_step(8);
+        if seed == 9 { return Err(std::io::Error::other("preview")); }
+        Ok(self.marks.get(usize::from(seed)..))
+    }
+    pub fn unreadable(&self) -> Option<Result<u8, Bits>> { Some(Err(Bits(self.value))) }
     pub fn static_query(&self, _: &'static [u8]) -> bool { true }
     pub fn adjust(&mut self, apply: impl FnOnce(&mut Branch)) -> &mut Self {
         sheet_step(5);
@@ -2362,7 +2368,10 @@ impl Worksheet<'static> {
 }
 pub struct AttachedListing<'r> { pub host: &'r Repo, pub contents: Listing }
 impl AttachedListing<'_> {
-    fn number(&self) -> u32 { self.contents.names[0].strip_prefix("sample-").and_then(|s| s.parse().ok()).unwrap_or(0) }
+    pub fn number(&self) -> u32 { self.contents.names[0].strip_prefix("sample-").and_then(|s| s.parse().ok()).unwrap_or(0) }
+    pub fn checked_number(&self) -> std::io::Result<Option<u32>> {
+        match self.number() { 5 => Err(std::io::Error::other("number")), 0 => Ok(None), n => Ok(Some(n)) }
+    }
     pub fn piece(&self) -> Item<'_> { self.host.find(self.number() + 1).unwrap() }
     pub fn checked_piece(&self) -> std::io::Result<Item<'_>> {
         if self.number() == 5 { return Err(std::io::Error::other("missing piece")); }
@@ -2442,6 +2451,7 @@ impl<'a> TryFrom<&'a [u8]> for &'a QueryBytes {
 }
 pub struct ShelfMatches<'r, 'q> { host: &'r Repo, bytes: std::slice::Iter<'q, u8> }
 impl<'r> ShelfMatches<'r, '_> {
+    pub fn peek(&self, offset: u8) -> Option<u8> { sheet_step(8); self.bytes.as_slice().get(usize::from(offset)).copied() }
     pub fn advance(&mut self, offset: u8) -> std::io::Result<&mut Self> {
         sheet_step(7);
         for _ in 0..offset { self.bytes.next().ok_or_else(|| std::io::Error::other("advance"))?; }
@@ -3004,6 +3014,11 @@ impl Local {
         assert_eq!(status("demo::Repo::typed_settings"), Status::Unresolved);
         assert_eq!(status("demo::OpaqueSortedValue::new"), Status::Unresolved);
         assert_eq!(status("demo::OpaqueSortedValue::increment"), Status::Unresolved);
+        assert_eq!(status("demo::Worksheet::unreadable"), Status::Unresolved);
+        for path in ["demo::Worksheet::preview", "demo::ShelfMatches::peek", "demo::AttachedListing::number", "demo::AttachedListing::checked_number"] {
+            let item = manifest.items.iter().find(|item| item.path == path).expect(path);
+            assert_eq!(item.status, Status::Ready, "{path}: {:?}", item.reasons);
+        }
         assert_eq!(status("demo::builder::Options::enable"), Status::Ready);
         for method in ["revise", "transform"] { assert_eq!(status(&format!("demo::builder::Options::{method}")), Status::Ready); }
         for method in ["inspect_once", "copy_only"] { assert_eq!(status(&format!("demo::builder::Options::{method}")), Status::Unresolved); }
@@ -3184,10 +3199,14 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (276, 218),
+            (280, 219),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        for member in ["worksheet_preview", "item_worksheet_choose_then_preview", "worksheet_marks_from_advance_then_peek",
+            "visit_catalog_for_read_all_number", "visit_item_catalog_backwards_read_all_checked_number"] {
+            assert!(source.contains(&format!("pub fn {member}(")), "{member}");
+        }
         assert_eq!(source.matches("pub fn revise_with_flipped(").count(), 1);
         for name in ["revise_with_toggle", "transform_with_flipped", "transform_with_from_path"] {
             assert!(source.contains(&format!("pub fn {name}(")), "{name}");
@@ -3511,6 +3530,7 @@ impl Local {
                 assert!(!ambiguous.contains(&format!("pub fn item_{builder}_then_{getter}(")));
             }
         }
+        manifest.configuration.exclude_paths.push("demo::AttachedListing::checked_number".into());
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
         manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
         manifest.configuration.exclude_paths.push("demo::Item::sample".into());
@@ -3519,6 +3539,11 @@ impl Local {
         analyze(&analysis).expect("analyze the remaining builders");
         generate(&request).expect("emit the remaining builders");
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
+        for name in ["worksheet_choose_then_preview", "worksheet_marks_from_advance_then_peek", "visit_catalog_for_read_all_checked_number"] {
+            assert!(!filtered.contains(&format!("pub fn {name}(")), "{name}");
+        }
+        assert!(filtered.contains("pub fn worksheet_marks_advance_then_peek("));
+        assert!(filtered.contains("pub fn visit_catalog_for_read_all_number("));
         assert!(!filtered.contains("checked_counter_doubled_scoped("));
         assert!(!filtered.contains("sample_counter_configured_scope_counter_read("));
         assert!(filtered.contains("pub fn repo_checked_counter_reversed_scoped("));
