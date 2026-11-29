@@ -3554,10 +3554,14 @@ impl Local {
         manifest.configuration.exclude_paths.clone_from(&previous_excludes);
         manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
             "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark", "demo::PlainInspection::number", "demo::SampleCounter::counter_read", "demo::SampleCounter::count_forward", "demo::SampleCounter::sample_label", "demo::SampleCounter::sample_pair"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::builder::Options::toggle", "demo::builder::Options::transform"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
         analyze(&analysis).expect("recheck adapted visitors");
         generate(&request).expect("generate the remaining visits");
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
+        assert!(!filtered.contains("pub fn revise_with_toggle("));
+        assert!(!filtered.contains("pub fn transform_with_flipped("));
+        assert!(filtered.contains("pub fn revise_with_from_path("));
         assert!(!filtered.contains("pub struct SampleCounterConfiguredScope"), "no eligible operation remains");
         for name in ["rows_tail", "matching"] { assert!(filtered.contains(&format!("pub fn visit_shelf_{name}("))); }
         for name in ["fragile_tail", "matching_tail"] { assert!(!filtered.contains(&format!("pub fn visit_shelf_{name}("))); }
@@ -3587,7 +3591,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 235);
+        assert_eq!(generated.emitted, 240);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(filtered.contains("pub fn demo_pair_view_score("));
         assert!(filtered.contains("pub fn demo_pair_view_into_event("));
