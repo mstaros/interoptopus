@@ -3,6 +3,185 @@
 use super::*;
 use rustdoc_types::{AssocItemConstraintKind, Term, TraitBoundModifier};
 
+/// One public observation of a record produced while a constructor's borrowed inputs are alive.
+#[derive(Clone, Debug)]
+pub struct FieldRead {
+    factory: Function,
+    inputs: Vec<LocalInput>,
+    field: String,
+    projection: FieldProjection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalInput { Supplied, Default, BorrowDefault }
+
+#[derive(Clone, Debug)]
+enum FieldProjection { Scalar(Type), Getter(String, Type), VecLength, SliceLength, DerefVecLength }
+
+impl FieldRead {
+    fn name(&self, end: &Function) -> String {
+        let field = snake(&self.field);
+        let observation = match &self.projection {
+            FieldProjection::Scalar(_) => field,
+            FieldProjection::Getter(method, _) => format!("{field}_{}", snake(method)),
+            _ => format!("{field}_len"),
+        };
+        format!("{}_via_{}_with_defaults_{observation}", free_name(&end.path, true), snake(&self.factory.name))
+    }
+}
+
+fn local_inputs(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<Vec<LocalInput>> {
+    let owner_lifetime = f.constructor_lifetime.as_deref()?;
+    if f.receiver != Receiver::None || f.deprecated || f.header.is_unsafe || f.header.is_async
+        || !matches!(f.header.abi, rustdoc_types::Abi::Rust) || f.has_other_bounds || !f.generics.is_empty() || !f.consts.is_empty()
+        || !matches!(&f.output, Some(Type::Generic(name)) if name == "Self") || classifier.mapping(f.owner.as_deref()?).is_some() {
+        return None;
+    }
+    let default = |ty: &Type| matches!(ty, Type::ResolvedPath(p) if matches!(plain_args(p), Some([]))
+        && classifier.mapping(&renderer.path(p)).is_none() && !classifier.excludes(&renderer.path(p))
+        && classifier.implementations().is_public_concrete(&renderer.path(p)) && classifier.has_default(&renderer.path(p)));
+    let inputs = f.params.iter().map(|(_, ty)| match ty {
+        Type::BorrowedRef { is_mutable: false, lifetime, type_ } if lifetime.as_deref().is_none_or(|lt|
+            lt == "'_" || lt == owner_lifetime || f.local_lifetimes.iter().any(|local| local == lt)) => match type_.as_ref() {
+            Type::Primitive(n) if n == "str" => Some(LocalInput::Supplied),
+            Type::Slice(item) if matches!(item.as_ref(), Type::Primitive(n) if n == "u8") => Some(LocalInput::Supplied),
+            t if default(t) => Some(LocalInput::BorrowDefault),
+            _ => None,
+        },
+        Type::Primitive(_) if classifier.walk_scalar(ty) => Some(LocalInput::Supplied),
+        t if default(t) => Some(LocalInput::Default),
+        _ => None,
+    }).collect::<Option<Vec<_>>>()?;
+    (inputs.contains(&LocalInput::Supplied) && inputs.contains(&LocalInput::BorrowDefault)).then_some(inputs)
+}
+
+fn field_projection(ty: &Type, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<FieldProjection> {
+    if matches!(ty, Type::Primitive(_)) && classifier.walk_scalar(ty) { return Some(FieldProjection::Scalar(ty.clone())); }
+    let Type::ResolvedPath(path) = ty else { return None };
+    let canonical = renderer.path(path);
+    let facts = classifier.implementations();
+    if classifier.mapping(&canonical).is_some() { return None; }
+    if matches!(plain_args(path), Some([])) && facts.derefs_to_vec(&canonical) { return Some(FieldProjection::DerefVecLength); }
+    let [GenericArg::Type(item)] = plain_args(path)? else { return None };
+    let (element, projection) = match (canonical.as_str(), item) {
+        ("alloc::vec::Vec", element) => (element, FieldProjection::VecLength),
+        ("alloc::boxed::Box", Type::Slice(element)) => (element.as_ref(), FieldProjection::SliceLength),
+        _ => return None,
+    };
+    let public = matches!(element, Type::Primitive(_)) || matches!(element, Type::ResolvedPath(p)
+        if matches!(plain_args(p), Some([])) && facts.is_public_concrete(&renderer.path(p)));
+    public.then_some(projection)
+}
+
+/// Each getter borrows the actual field while the outer record still owns it.
+fn field_projections(ty: &Type, classifier: &Classifier<'_>, renderer: &Renderer, decided: &BTreeSet<&str>) -> Vec<FieldProjection> {
+    if let Some(plain) = field_projection(ty, classifier, renderer) { return vec![plain]; }
+    let Type::ResolvedPath(path) = ty else { return Vec::new() };
+    let owner = renderer.path(path);
+    if classifier.mapping(&owner).is_some() || !matches!(plain_args(path), Some([GenericArg::Lifetime(lt)]) if lt != "'static") {
+        return Vec::new();
+    }
+    let facts = classifier.implementations();
+    facts.local_field_readers(&owner).filter(|f| !decided.contains(f.path.as_str()) && !classifier.excludes(&f.path)
+        && !classifier.excludes(&format!("{owner}::{}", f.name)) && !facts.path_from_root(&f.path).is_some_and(|p| classifier.excludes(&p)))
+        .filter_map(|f| Some(FieldProjection::Getter(f.name.clone(), f.output.clone()?))).collect()
+}
+
+/// Compose a local constructor, a consuming method and a scalar observation of its actual result.
+pub fn infer_fields(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+    let decided = decisions.iter().map(|d| d.path.as_str()).collect::<BTreeSet<_>>();
+    let allowed = |f: &&Function| f.deref_owner.is_none() && !decided.contains(f.path.as_str()) && !classifier.excludes(&f.path)
+        && !f.owner.as_ref().is_some_and(|owner| classifier.excludes(&format!("{owner}::{}", f.name)));
+    let mut factories = BTreeMap::<_, Vec<_>>::new();
+    for f in functions.iter().filter(allowed) {
+        if let (Some(owner), Some(inputs)) = (f.owner.as_deref(), local_inputs(f, classifier, renderer)) {
+            factories.entry(owner).or_default().push((f, inputs));
+        }
+    }
+    if factories.is_empty() { return; }
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let emitter = Emitter::new(&context);
+    let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    for end in functions.iter().filter(allowed).filter(|f| f.dependency_builder_candidate() && f.params.is_empty()
+        && !f.has_other_bounds && f.generics.is_empty() && f.consts.is_empty()) {
+        let Some(group) = end.owner.as_deref().and_then(|owner| factories.get(owner)) else { continue };
+        let Some(Type::ResolvedPath(result)) = &end.output else { continue };
+        let record = renderer.path(result);
+        if !matches!(plain_args(result), Some([GenericArg::Lifetime(lt)]) if lt != "'static")
+            || classifier.mapping(&record).is_some() || emitter.callable_member(end).is_some() { continue; }
+        let Some(fields) = classifier.implementations().local_record_fields(&record) else { continue };
+        for (public, field, ty) in fields {
+            if classifier.excludes(&format!("{record}::{field}")) || classifier.excludes(&format!("{public}::{field}")) { continue; }
+            for projection in field_projections(ty, classifier, renderer, &decided) {
+                for (factory, inputs) in group {
+                    let read = FieldRead { factory: (*factory).clone(), inputs: inputs.clone(), field: field.to_owned(), projection: projection.clone() };
+                    if emitter.scoped_field_member(end, &read).is_ok() {
+                        candidates.entry(pascal(&read.name(end))).or_default().push((end.path.clone(), read));
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() { return; }
+    let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+    for (path, read) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, group)| group) {
+        classifier.terminal_factories.entry(path).or_default().push(super::terminal::Route::ScopedField(Box::new(read)));
+    }
+}
+
+impl Emitter<'_> {
+    pub(super) fn scoped_field_member(&self, end: &Function, read: &FieldRead) -> Result<Planned, String> {
+        self.reset();
+        let factory = &read.factory;
+        let owner = rust_path(factory.owner_public.as_deref().ok_or("constructor has no public owner")?);
+        let name = read.name(end);
+        let mut params = Vec::new();
+        let mut setup = Vec::new();
+        let mut args = Vec::new();
+        for (i, ((param, ty), input)) in factory.params.iter().zip(&read.inputs).enumerate() {
+            let arg = match input {
+                LocalInput::Supplied => {
+                    let param = parameter_name(param, i);
+                    let input = self.parameter(factory, i, &param, ty)?;
+                    if !matches!(input.conv, Conv::Same | Conv::Str | Conv::Bytes) { return Err("unsupported local constructor argument".into()); }
+                    let (declaration, argument) = input.service_argument(&param, false, &mut setup)?;
+                    params.push(declaration);
+                    argument
+                }
+                LocalInput::Default => "::core::default::Default::default()".to_owned(),
+                LocalInput::BorrowDefault => {
+                    let local = fresh_parameter(factory, format!("workspace_{i}"), &[]);
+                    setup.push(format!("let {local} = ::core::default::Default::default();"));
+                    format!("&{local}")
+                }
+            };
+            args.push(arg);
+        }
+        let output = fresh_parameter(factory, "result_".to_owned(), &[]);
+        setup.push(format!("let {output} = <{owner}<'_>>::{}({}).{}();", raw(&factory.name), args.join(", "), raw(&end.name)));
+        let field = format!("{output}.{}", raw(&read.field));
+        let len = Type::Primitive("usize".into());
+        let (ty, value) = match &read.projection {
+            FieldProjection::Scalar(ty) => (ty, field),
+            FieldProjection::Getter(method, ty) => (ty, format!("{field}.{}()", raw(method))),
+            FieldProjection::VecLength => (&len, format!("::std::vec::Vec::len(&{field})")),
+            FieldProjection::SliceLength => (&len, format!("<[_]>::len(&{field})")),
+            FieldProjection::DerefVecLength => (&len, format!("::std::vec::Vec::len(::std::ops::Deref::deref(&{field}))")),
+        };
+        let (returns, value) = self.output(end, ty, &value)?;
+        let requirements = self.requirements.take();
+        let observed = match &read.projection {
+            FieldProjection::Getter(method, _) => format!("the result of `{}.{method}()`", read.field),
+            FieldProjection::Scalar(_) => format!("`{}`", read.field),
+            _ => format!("the length of `{}`", read.field),
+        };
+        let mut source = format!("/// Calls `{}` with native defaults and returns {observed} while its inputs are alive.\n", factory.path);
+        source.push_str(&wrapper(Place::Free, &end.path, &name, &params, &returns, &[], &setup, &value, &requirements));
+        Ok(Planned::Member(Box::new(Member { place: Place::Free, owned_type: None, owned_inputs: BTreeMap::new(), requires_handle: false,
+            name, rank: 0, path: end.path.clone(), source, mirrors: self.used.take(), requirements, tuples: self.tuples.take() })))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Method {
     factory: String,

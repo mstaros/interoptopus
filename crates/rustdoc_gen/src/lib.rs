@@ -499,6 +499,7 @@ fn classifier_for<'a>(
     facade::infer_walk_keys(&mut classifier, renderer, functions, decisions);
     facade::terminal::infer_mutable(&mut classifier, renderer, functions, decisions);
     facade::scoped::infer_configured(&mut classifier, renderer, functions, decisions);
+    facade::scoped::infer_fields(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -1203,6 +1204,16 @@ impl Repo {
 }
 
 pub struct Window<'a>(&'a [u8]);
+pub struct WindowSummary<'a> { pub view: Window<'a>, pub flag: bool, pub data: Vec<u8>, pub borrowed: &'a [u8] }
+impl<'a> Window<'a> {
+    pub fn from_workspace(input: &'a [u8], _: &'a Journal, _: Backup) -> Self { Self(input) }
+    pub fn fixed_workspace(input: &'a [u8], _: &'static Journal) -> Self { Self(input) }
+    pub fn has_marker(&self) -> bool { self.0.contains(&7) }
+    pub fn permanent_marker(&'static self) -> bool { self.has_marker() }
+    pub fn locate(self) -> WindowSummary<'a> {
+        WindowSummary { flag: self.0.first() == Some(&7), data: self.0.to_vec(), borrowed: self.0, view: self }
+    }
+}
 impl<'a> From<Window<'a>> for schema::Key {
     fn from(value: Window<'a>) -> Self { Self(value.0.iter().rev().copied().collect()) }
 }
@@ -3230,7 +3241,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (293, 224),
+            (294, 228),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3238,6 +3249,12 @@ impl Local {
             "visit_catalog_for_read_all_number", "visit_item_catalog_backwards_read_all_checked_number"] {
             assert!(source.contains(&format!("pub fn {member}(")), "{member}");
         }
+        assert!(source.contains("pub fn demo_window_locate_via_from_workspace_with_defaults_flag("));
+        assert!(!source.contains("demo_window_locate_via_fixed_workspace"));
+        assert!(source.contains("pub fn demo_window_locate_via_from_workspace_with_defaults_view_has_marker("));
+        assert!(source.contains("pub fn demo_window_locate_via_from_workspace_with_defaults_data_len("));
+        assert!(!source.contains("demo_window_locate_via_from_workspace_with_defaults_view_permanent_marker"));
+        assert!(!source.contains("demo_window_locate_via_from_workspace_with_defaults_borrowed"));
         assert_eq!(source.matches("pub fn revise_with_flipped(").count(), 1);
         for name in ["choose_rule", "choose_rule_with_keeps_even", "change_rule_with_keeps_odd", "revise_with_choose_rule",
             "transform_with_choose_rule_with_keeps_even", "decide_empty_with_zero_rule", "decide_pair_with_pair_rule"] {
@@ -3575,6 +3592,7 @@ impl Local {
                 assert!(!ambiguous.contains(&format!("pub fn item_{builder}_then_{getter}(")));
             }
         }
+        manifest.configuration.exclude_paths.extend(["demo::WindowSummary::flag", "demo::Window::has_marker"].map(str::to_owned));
         manifest.configuration.exclude_paths.push("demo::AttachedListing::checked_number".into());
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
         manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
@@ -3584,6 +3602,9 @@ impl Local {
         analyze(&analysis).expect("analyze the remaining builders");
         generate(&request).expect("emit the remaining builders");
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
+        assert!(!filtered.contains("demo_window_locate_via_from_workspace_with_defaults_flag("));
+        assert!(!filtered.contains("demo_window_locate_via_from_workspace_with_defaults_view_has_marker("));
+        assert!(filtered.contains("demo_window_locate_via_from_workspace_with_defaults_data_len("));
         for name in ["worksheet_choose_then_preview", "worksheet_marks_from_advance_then_peek", "visit_catalog_for_read_all_checked_number"] {
             assert!(!filtered.contains(&format!("pub fn {name}(")), "{name}");
         }
@@ -3663,13 +3684,14 @@ impl Local {
             assert!(!filtered.contains(&format!("pub fn {name}(")));
         }
         manifest.configuration.exclude_paths = previous_excludes;
-        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all", "demo::Shelf::retaining", "demo::Shelf::retain_first_if", "demo::Item::survey", "demo::Repo::worksheet", "demo::Item::worksheet", "demo::Item::review_branch", "demo::checked_counter", "demo::seeded_counter"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all", "demo::Shelf::retaining", "demo::Shelf::retain_first_if", "demo::Item::survey", "demo::Repo::worksheet", "demo::Item::worksheet", "demo::Item::review_branch", "demo::checked_counter", "demo::seeded_counter", "demo::Window::from_workspace"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
         assert_eq!(generated.emitted, 251);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(!filtered.contains("predicate: Walk"));
+        assert!(!filtered.contains("demo_window_locate_via_from_workspace"));
         assert!(filtered.contains("pub fn demo_pair_view_score("));
         assert!(filtered.contains("pub fn demo_pair_view_into_event("));
         assert!(!filtered.contains("pub fn item_review_branch_with_mark("));

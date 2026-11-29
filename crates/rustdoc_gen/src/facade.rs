@@ -4483,6 +4483,7 @@ mod tests {
             owner_public: owner.map(str::to_owned),
             deref_owner: None,
             scoped_receiver: true,
+            constructor_lifetime: None,
             local_lifetimes: Vec::new(),
             receiver,
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),

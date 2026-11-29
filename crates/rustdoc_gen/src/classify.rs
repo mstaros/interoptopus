@@ -447,7 +447,7 @@ pub struct Implementations {
     bounded_iterator_items: BTreeMap<String, (Type, Vec<String>)>,
     /// Direct trait implementations on concrete values, including `Copy` valid for every lifetime of an enum.
     unconditional_traits: BTreeMap<String, BTreeSet<String>>,
-    /// Exclusive readers on dependency platforms parameterized only by lifetimes.
+    /// Scalar readers on lifetime-parameterized structs and exclusive readers on dependency platforms.
     platform_readers: BTreeMap<String, Vec<Function>>,
     /// Unconditional, explicit implementations on the unsized `[u8]` type.
     byte_slice_traits: BTreeSet<String>,
@@ -471,6 +471,8 @@ pub struct Implementations {
     borrowed_byte_errors: BTreeMap<String, BTreeSet<String>>,
     /// `Deref` targets by implementing type.
     deref_targets: BTreeMap<String, String>,
+    /// Concrete types whose unconditional Deref target is a standard Vec.
+    vector_derefs: BTreeSet<String>,
     /// Concrete services implementing unconditional Deref, indexed by the exact target type.
     deref_sources: BTreeMap<String, BTreeSet<String>>,
     /// Unconditional derefs to the wrapper's sole type argument, with inherent names that shadow its readers.
@@ -679,9 +681,13 @@ impl Implementations {
                 && implementation.generics.params.is_empty() && implementation.generics.where_predicates.is_empty()
                 && matches!(plain_args(trait_), Some([]))
                 && let (Type::ResolvedPath(source), Type::ResolvedPath(target)) = (&implementation.for_, target)
-                && matches!(plain_args(source), Some([])) && matches!(plain_args(target), Some([]))
+                && matches!(plain_args(source), Some([]))
             {
-                self.deref_sources.entry(renderer.path(target)).or_default().insert(renderer.path(source));
+                if matches!(plain_args(target), Some([])) {
+                    self.deref_sources.entry(renderer.path(target)).or_default().insert(renderer.path(source));
+                } else if renderer.path(target) == "alloc::vec::Vec" && matches!(plain_args(target), Some([GenericArg::Type(_)])) {
+                    self.vector_derefs.insert(renderer.path(source));
+                }
             }
         }
         if trait_path == "bitflags::traits::Flags"
@@ -772,10 +778,14 @@ impl Implementations {
             });
             if let Some(field) = vectors.next() && vectors.next().is_none() { self.recorder_vectors.insert(canonical.clone(), field); }
         }
-        if dependency && item.deprecation.is_none() && !structure.generics.params.is_empty()
+        if item.deprecation.is_none() && !structure.generics.params.is_empty()
             && structure.generics.params.iter().all(|p| matches!(p.kind, GenericParamDefKind::Lifetime { .. })) {
             let mut readers = surface::dependency_methods(krate, renderer, &structure.impls, &canonical, public);
-            readers.retain(|m| m.receiver == Receiver::Exclusive && m.dependency_method());
+            readers.retain(|m| m.dependency_method() && m.params.is_empty() && (match m.receiver {
+                Receiver::Exclusive => dependency,
+                Receiver::Shared => matches!(&m.output, Some(Type::Primitive(n)) if PRIMITIVES.contains(&n.as_str())),
+                _ => false,
+            }));
             for m in &mut readers { m.output = m.output.as_ref().map(|ty| portable(ty, renderer)); }
             if !readers.is_empty() { self.platform_readers.insert(canonical.clone(), readers); }
         }
@@ -792,7 +802,7 @@ impl Implementations {
             }
         }
         if let Some(def) = struct_def(krate, renderer, item, structure, public) {
-            if item.deprecation.is_none() && (def.sole_type_parameter.is_some() || (dependency && (structure.generics.params.is_empty() || def.call_lifetime.is_some())))
+            if item.deprecation.is_none() && (def.sole_type_parameter.is_some() || def.call_lifetime.is_some() || (dependency && structure.generics.params.is_empty()))
                 && !item.attrs.iter().any(|attr| matches!(attr, Attribute::Repr(repr) if repr.packed.is_some()))
                 && let StructKind::Plain { fields, .. } = &structure.kind
             {
@@ -1020,6 +1030,27 @@ impl Implementations {
     #[must_use]
     pub fn mirror(&self, canonical: &str) -> Option<&str> {
         self.mirrors.get(canonical).map(String::as_str)
+    }
+
+    /// Public, non-deprecated fields on a non-packed record with one unconstrained lifetime.
+    pub(crate) fn local_record_fields(&self, record: &str) -> Option<impl Iterator<Item = (&str, &str, &Type)>> {
+        let def = self.struct_def(record)?;
+        def.call_lifetime.as_ref()?;
+        let readable = self.generic_field_records.get(record)?;
+        Some(def.fields.iter().filter(move |(field, _)| readable.contains(field)).map(|(field, ty)| (def.public.as_str(), field.as_str(), ty)))
+    }
+
+    pub(crate) fn local_field_readers(&self, owner: &str) -> impl Iterator<Item = &Function> {
+        self.platform_readers.get(owner).into_iter().flatten().filter(|f| f.receiver == Receiver::Shared)
+    }
+
+    pub(crate) fn is_public_concrete(&self, owner: &str) -> bool {
+        self.concrete_types.get(owner).is_some_and(Option::is_some)
+    }
+
+    /// A direct, unconditional Deref implementation on this concrete type has a standard Vec target.
+    pub(crate) fn derefs_to_vec(&self, owner: &str) -> bool {
+        self.is_public_concrete(owner) && self.vector_derefs.contains(owner)
     }
 
     /// The path that names the enum or struct at `canonical` through the root crate's public API.
@@ -1502,7 +1533,7 @@ impl<'a> Classifier<'a> {
             return Vec::new();
         }
         self.implementations.platform_readers.get(&path).into_iter().flatten()
-            .filter(|r| !self.excludes(&r.path) && !self.excludes(&format!("{path}::{}", r.name))
+            .filter(|r| r.receiver == Receiver::Exclusive && !self.excludes(&r.path) && !self.excludes(&format!("{path}::{}", r.name))
                 && !self.implementations.path_from_root(&r.path).is_some_and(|p| self.excludes(&p)))
             .filter_map(|r| {
                 let payload = self.reader_token(r)?;
@@ -3748,6 +3779,7 @@ mod tests {
             owner: Some(REPO.to_owned()),
             owner_public: Some("demo::Repo".to_owned()),
             scoped_receiver: true,
+            constructor_lifetime: None,
             local_lifetimes: Vec::new(),
             receiver,
             params: params.into_iter().map(|(name, ty)| (name.to_owned(), ty)).collect(),

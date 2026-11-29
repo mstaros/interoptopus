@@ -664,6 +664,11 @@ fn main() {
             Ok(None) => "none".into(), Err(_) => "error".into(),
         });
     }
+    for input in [&[][..], &[7, 0][..], &[255][..]] {
+        let workspace = <demo::Journal as Default>::default();
+        let report = demo::Window::from_workspace(input, &workspace, demo::Backup::default()).locate();
+        println!("local_field={}/{}/{}", report.flag, report.view.has_marker(), report.data.len());
+    }
     let second = Clone::clone(repo.borrowed_options());
     for mode in 0..3 {
         let value = match repo.small_value(mode) {
@@ -1907,6 +1912,15 @@ static class Program
                 Console.WriteLine("window=" + (output.IsNone ? "none" : Csv(output.AsSome().item0.ToArray()) + "|" + Csv(output.AsSome().item1.ToArray())));
             }
             catch (EnumException<Error>) { Console.WriteLine("window=error"); }
+        }
+        foreach (var input in new byte[][] { [], [7, 0], [255] })
+        {
+            using var bytes = input.Slice();
+            var result = Interop.demo_window_locate_via_from_workspace_with_defaults_flag(bytes);
+            bool flag = result.AsOk();
+            bool nested = Interop.demo_window_locate_via_from_workspace_with_defaults_view_has_marker(bytes).AsOk();
+            var length = Interop.demo_window_locate_via_from_workspace_with_defaults_data_len(bytes).AsOk();
+            Console.WriteLine($"local_field={flag.ToString().ToLowerInvariant()}/{nested.ToString().ToLowerInvariant()}/{length}");
         }
         using var secondClone = BuilderOptions.RepoBorrowedOptions(repo);
         foreach (byte mode in new byte[] { 0, 1, 2 })

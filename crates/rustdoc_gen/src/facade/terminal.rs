@@ -9,6 +9,7 @@ use super::{
 #[derive(Clone, Debug)]
 pub enum Route {
     Terminal(Function),
+    ScopedField(Box<super::scoped::FieldRead>),
     BuilderCallback(Function),
     OwnedModifier(Function),
     StoredPredicate { index: usize, provider: Option<String>, setter: Option<Box<Function>> },
@@ -505,6 +506,7 @@ impl Emitter<'_> {
                 setter.as_ref().map(|_| declared), Some((*index, provider.as_deref()))),
             Route::BuilderCallback(factory) => self.plan_member(factory, Some(Continuation::BuilderCallback((declared.path != factory.path).then_some(declared)))),
             Route::Terminal(factory) => self.plan_member(factory, Some(Continuation::Terminal(declared))),
+            Route::ScopedField(read) => self.scoped_field_member(declared, read),
             Route::Summary { factory, setter, end } => self.plan_member(factory, Some(Continuation::Summary {
                 configure: setter.as_deref().map(|s| (declared, s)), end,
             })),

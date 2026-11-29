@@ -43,6 +43,8 @@ pub struct Function {
     pub receiver: Receiver,
     /// The impl applies to the general owner type. A borrowed receiver also accepts a call-scoped borrow.
     pub scoped_receiver: bool,
+    /// This associated function belongs to a public struct instantiated with one local lifetime and its default type arguments.
+    pub constructor_lifetime: Option<String>,
     /// Unconstrained lifetimes introduced by this method.
     pub local_lifetimes: Vec<String>,
     /// Parameters after the receiver.
@@ -141,6 +143,7 @@ pub fn collect(krate: &Crate, renderer: &Renderer, facts: &Implementations) -> V
         let canonical = renderer.path(owner);
         let public_owner = public.get(&owner.id).cloned().unwrap_or_else(|| canonical.clone());
         let general = general_receiver(krate, imp, owner);
+        let local = public.get(&owner.id).and_then(|_| local_constructor_lifetime(krate, imp, owner));
         for method in imp.items.iter().filter_map(|id| krate.index.get(id)) {
             if let Some(mut function) = function(method, &public_owner, renderer, Some(facts)) {
                 function.owner = Some(canonical.clone());
@@ -149,6 +152,7 @@ pub fn collect(krate: &Crate, renderer: &Renderer, facts: &Implementations) -> V
                     function.scoped_receiver = matches!(&method.inner, ItemEnum::Function(f) if f.generics.where_predicates.is_empty()
                         || (function.receiver == Receiver::Value && method_parameter_bounds(f, &function.generics)));
                 }
+                if function.receiver == Receiver::None { function.constructor_lifetime = local.map(str::to_owned); }
                 function.scoped_receiver &= general;
                 if function.receiver == Receiver::Value && !general { function.owned_identity = None; }
                 functions.push(function);
@@ -184,6 +188,18 @@ pub fn dependency_methods(krate: &Crate, renderer: &Renderer, impls: &[Id], cano
         }
     }
     methods
+}
+
+/// Calling `<Owner<'_>>::factory` selects this impl with the declaration's default type arguments.
+fn local_constructor_lifetime<'a>(krate: &Crate, imp: &'a rustdoc_types::Impl, owner: &Path) -> Option<&'a str> {
+    let Item { inner: ItemEnum::Struct(def), deprecation: None, .. } = krate.index.get(&owner.id)? else { return None };
+    let [lifetime] = imp.generics.params.as_slice() else { return None };
+    let (first, rest) = def.generics.params.split_first()?;
+    (matches!(&first.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty())
+        && matches!(&lifetime.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty())
+        && rest.iter().all(|p| matches!(p.kind, GenericParamDefKind::Type { default: Some(_), .. }))
+        && def.generics.where_predicates.is_empty() && imp.generics.where_predicates.is_empty()
+        && matches!(plain_args(owner), Some([GenericArg::Lifetime(lt)]) if *lt == lifetime.name)).then_some(lifetime.name.as_str())
 }
 
 /// A rebuild expression specifies a type path, but does not specify particular type arguments
@@ -343,6 +359,7 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer, facts: Option<&Imple
         deref_owner: None,
         receiver,
         scoped_receiver,
+        constructor_lifetime: None,
         local_lifetimes: function.generics.params.iter().filter(|p| matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty()))
             .map(|p| p.name.clone()).collect(),
         params: params.to_vec(),
