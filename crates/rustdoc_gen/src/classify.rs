@@ -1170,6 +1170,8 @@ pub enum Visit {
     Recorded { factory: Box<Function>, recorder: Recorder },
     /// Read an owned value from a yielded item before advancing the synchronous walk.
     Keys { factory: Box<Function>, builder: Option<Box<Function>>, traversal: String, item: Type, shape: WalkKeys },
+    /// The native iterator may borrow its predicate until the last item has been visited.
+    Predicate { factory: Box<Function>, builder: Option<Box<Function>>, input: Type, getter: Box<Function>, item: Type, shape: Option<WalkKeys> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1341,7 +1343,7 @@ impl<'a> Classifier<'a> {
         let mut lowered = self.transparent(projected.as_ref().unwrap_or(function));
         if let Some(visit) = self.platform_visits.get(&function.path).and_then(|visits| visits.first()) {
             lowered.output = Some(match visit {
-                Visit::Recorded { .. } | Visit::Keys { .. } | Visit::Projected { factory: Some(_), .. } => return Verdict { class: Class::Automatic, reasons: Vec::new() },
+                Visit::Recorded { .. } | Visit::Keys { .. } | Visit::Predicate { .. } | Visit::Projected { factory: Some(_), .. } => return Verdict { class: Class::Automatic, reasons: Vec::new() },
                 Visit::Listing(listing) => {
                     lowered.owner = Some(listing.owner.clone());
                     lowered.receiver = Receiver::Shared;
@@ -1663,6 +1665,47 @@ impl<'a> Classifier<'a> {
     /// Resolves the exact Item of a documented, generally applicable Iterator implementation.
     pub(crate) fn walk_item(&self, traversal: &Function) -> Option<String> {
         if !consuming_no_args(traversal) { return None; }
+        self.walk_row(traversal)
+    }
+
+    /// Recognizes one native boolean predicate whose closure may borrow for the walk.
+    pub(crate) fn predicate_walk(&self, traversal: &Function) -> Option<(String, Type)> {
+        if !traversal.dependency_builder_candidate() || traversal.deref_owner.is_some() || !traversal.consts.is_empty() || traversal.has_other_bounds { return None; }
+        let [(_, callback)] = traversal.params.as_slice() else { return None };
+        let bounds = match callback {
+            Type::ImplTrait(bounds) if traversal.generics.is_empty() => bounds,
+            Type::Generic(name) if traversal.generics.len() == 1 => traversal.generics.get(name)?,
+            _ => return None,
+        };
+        let mut obligations = bounds.iter().filter(|bound| !matches!(bound, GenericBound::Outlives(lt) if lt != "'static"));
+        let GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None } = obligations.next()? else { return None };
+        if obligations.next().is_some() || !matches!(self.renderer.path(trait_).as_str(),
+            "core::ops::function::Fn" | "core::ops::function::FnMut" | "core::ops::function::FnOnce") { return None; }
+        let GenericArgs::Parenthesized { inputs, output: Some(result) } = trait_.args.as_deref()? else { return None };
+        let [ty] = inputs.as_slice() else { return None };
+        if !matches!(self.resolve_type(result), Type::Primitive(p) if p == "bool") { return None; }
+        if !generic_params.is_empty() && !matches!(generic_params.as_slice(), [binder]
+            if matches!(&binder.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty())
+            && matches!(ty, Type::BorrowedRef { lifetime: Some(lt), .. } if lt == &binder.name)) { return None; }
+        let input = self.resolve_type(ty);
+        let value = match &input {
+            Type::BorrowedRef { is_mutable: false, type_, .. } => type_.as_ref(),
+            other => other,
+        };
+        match value {
+            Type::Primitive(_) => {}
+            Type::Slice(element) if matches!(element.as_ref(), Type::Primitive(p) if p == "u8") => {}
+            Type::ResolvedPath(path) => {
+                let name = self.renderer.path(path);
+                let bytes = name == "alloc::vec::Vec" && matches!(plain_args(path), Some([GenericArg::Type(Type::Primitive(p))]) if p == "u8");
+                if self.excludes(&name) || (!bytes && self.mapping(&name).is_none()) { return None; }
+            }
+            _ => return None,
+        }
+        Some((self.walk_row(traversal)?, input))
+    }
+
+    fn walk_row(&self, traversal: &Function) -> Option<String> {
         let iter = self.fallible_borrowing_output(traversal)?;
         let Type::ResolvedPath(result) = self.resolve_type(self.implementations.borrowed_iterator_items.get(&iter)?) else { return None };
         let [GenericArg::Type(Type::ResolvedPath(item)), GenericArg::Type(error)] = plain_args(&result)? else { return None };

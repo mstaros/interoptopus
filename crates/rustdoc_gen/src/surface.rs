@@ -146,7 +146,8 @@ pub fn collect(krate: &Crate, renderer: &Renderer, facts: &Implementations) -> V
                 function.owner = Some(canonical.clone());
                 function.owner_public = Some(public_owner.clone());
                 if matches!(function.receiver, Receiver::None | Receiver::Value) {
-                    function.scoped_receiver = matches!(&method.inner, ItemEnum::Function(f) if f.generics.where_predicates.is_empty());
+                    function.scoped_receiver = matches!(&method.inner, ItemEnum::Function(f) if f.generics.where_predicates.is_empty()
+                        || (function.receiver == Receiver::Value && method_parameter_bounds(f, &function.generics)));
                 }
                 function.scoped_receiver &= general;
                 if function.receiver == Receiver::Value && !general { function.owned_identity = None; }
@@ -305,6 +306,12 @@ fn free_functions(krate: &Crate, public: &HashMap<Id, String>, renderer: &Render
     }
 }
 
+/// Bounds on a method's own type parameters can be checked without specializing its receiver.
+fn method_parameter_bounds(function: &rustdoc_types::Function, generics: &BTreeMap<String, Vec<GenericBound>>) -> bool {
+    function.generics.where_predicates.iter().all(|predicate| matches!(predicate,
+        WherePredicate::BoundPredicate { type_: Type::Generic(name), generic_params, .. } if generic_params.is_empty() && generics.contains_key(name)))
+}
+
 /// The surface function for a public function item under `prefix`.
 fn function(item: &Item, prefix: &str, renderer: &Renderer, facts: Option<&Implementations>) -> Option<Function> {
     let ItemEnum::Function(function) = &item.inner else { return None };
@@ -324,8 +331,7 @@ fn function(item: &Item, prefix: &str, renderer: &Renderer, facts: Option<&Imple
     let text_bound = independent_inputs == [true] && facts.is_some_and(|facts| proven_text_bound(function, params, &generics, renderer, facts).is_some());
     let local_borrow = function.sig.inputs.first().is_some_and(|(name, ty)| name == "self" && local_borrow_target(function, ty, true).is_some());
     // Bounds on Self or an impl parameter can specialize a method even on a general impl.
-    let scoped_receiver = local_borrow && (text_bound || function.generics.where_predicates.iter().all(|predicate| matches!(predicate,
-        WherePredicate::BoundPredicate { type_: Type::Generic(name), generic_params, .. } if generic_params.is_empty() && generics.contains_key(name))));
+    let scoped_receiver = local_borrow && (text_bound || method_parameter_bounds(function, &generics));
     let owned_identity = if matches!(receiver, Receiver::None | Receiver::Value) {
         facts.and_then(|facts| owned_identity(function, params, &generics, renderer, facts))
     } else { None };

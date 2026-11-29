@@ -354,6 +354,8 @@ struct ConversionRequirements {
     ranges: BTreeSet<String>,
     /// The callback type and the owned token it delivers for a scoped traversal.
     visitor: Option<(String, String)>,
+    /// The native predicate receives its own copy of each argument.
+    predicate: Option<(String, String)>,
     /// The callback receiving one owned byte vector per call.
     byte_visitor: Option<String>,
     scope: Option<scoped::Part>,
@@ -1211,7 +1213,7 @@ pub fn infer_keyed_builder_reads(classifier: &mut Classifier<'_>, renderer: &Ren
     classifier.builder_reads = candidates.into_values().filter(|v| v.len() == 1).flatten().collect();
 }
 
-/// Read a key from each item of a directly proven walk, optionally configuring the platform first.
+/// Compose a documented walk with its builders, optional native predicate, and owned item projections.
 pub fn infer_walk_keys(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
     use crate::classify::Visit;
     let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
@@ -1229,18 +1231,31 @@ pub fn infer_walk_keys(classifier: &mut Classifier<'_>, renderer: &Renderer, fun
         let Some(platform) = classifier.walk_platform(factory) else { continue };
         let Some(steps) = methods.get(platform.as_str()) else { continue };
         let builders: Vec<_> = std::iter::once(None).chain(steps.iter().copied().filter(|f| classifier.walk_builder(f)).map(Some)).collect();
-        for traversal in steps {
-            let Some(row) = classifier.walk_item(traversal) else { continue };
-            for getter in methods.get(row.as_str()).into_iter().flatten() {
-                let Some((shape, item)) = classifier.walk_keys(getter) else { continue };
-                if emitter.callable_member(getter).is_some() { continue; }
+        for &traversal in steps {
+            let (row, predicate) = if let Some((row, input)) = classifier.predicate_walk(traversal) {
+                if emitter.callable_member(traversal).is_some() { continue; }
+                (row, Some(input))
+            } else if let Some(row) = classifier.walk_item(traversal) { (row, None) } else { continue };
+            for &getter in methods.get(row.as_str()).into_iter().flatten() {
+                let projection = classifier.walk_keys(getter).map(|(shape, item)| (Some(shape), item))
+                    .or_else(|| predicate.as_ref().and_then(|_| classifier.walk_record(getter)).map(|item| (None, item)));
+                let Some((shape, item)) = projection else { continue };
+                let root = if predicate.is_some() { traversal } else {
+                    if emitter.callable_member(getter).is_some() { continue; }
+                    getter
+                };
                 for &builder in &builders {
-                    let visit = Visit::Keys { factory: Box::new(factory.clone()), builder: builder.map(|b| Box::new(b.clone())),
-                        traversal: traversal.name.clone(), item: item.clone(), shape };
-                    if let Ok(Planned::Member(member)) = emitter.visit_member(getter, &visit)
-                        && member.place == Place::Service && member.path == getter.path {
+                    let factory = Box::new(factory.clone());
+                    let builder = builder.cloned().map(Box::new);
+                    let visit = if let Some(input) = &predicate {
+                        Visit::Predicate { factory, builder, input: input.clone(), getter: Box::new(getter.clone()), item: item.clone(), shape }
+                    } else if let Some(shape) = shape {
+                        Visit::Keys { factory, builder, traversal: traversal.name.clone(), item: item.clone(), shape }
+                    } else { continue };
+                    if let Ok(Planned::Member(member)) = emitter.visit_member(root, &visit)
+                        && member.place == Place::Service && member.path == root.path {
                         let name = pascal(&format!("{}_{}", native_service_prefix(&emitter.service), member.name));
-                        candidates.entry(name).or_default().push((getter.path.clone(), visit));
+                        candidates.entry(name).or_default().push((root.path.clone(), visit));
                     }
                 }
             }
@@ -1276,7 +1291,7 @@ fn service_name(classifier: &Classifier<'_>) -> String {
 
 #[derive(Clone, Copy)]
 enum Continuation<'a> {
-    Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type, builder: Option<&'a Function>, keys: Option<(WalkKeys, &'a Function)> },
+    Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type, builder: Option<&'a Function>, keys: Option<(WalkKeys, &'a Function)>, predicate: Option<(&'a Function, &'a Type)> },
     Terminal(&'a Function),
     Configured { builder: &'a Function, group: &'a str },
     BuilderCallback(Option<&'a Function>),
@@ -1987,17 +2002,21 @@ impl Emitter<'_> {
             crate::classify::Visit::Listing(listing) => self.platform_visit_member(declared, listing),
             crate::classify::Visit::Recorded { factory, recorder } => self.plan_member(factory, Some(Continuation::Recorded { method: declared, recorder })),
             crate::classify::Visit::Projected { traversal, projection, payload, factory } => self.plan_member(factory.as_deref().unwrap_or(declared),
-                Some(Continuation::Visit { method: traversal, projection: Some(projection), payload, builder: factory.as_ref().map(|_| declared), keys: None })),
-            crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some(Continuation::Visit { method, projection: None, payload, builder: None, keys: None })),
+                Some(Continuation::Visit { method: traversal, projection: Some(projection), payload, builder: factory.as_ref().map(|_| declared), keys: None, predicate: None })),
+            crate::classify::Visit::Reader { method, payload } => self.plan_member(declared, Some(Continuation::Visit { method, projection: None, payload, builder: None, keys: None, predicate: None })),
             crate::classify::Visit::Keys { factory, builder, traversal, item, shape } => self.plan_member(factory,
                 Some(Continuation::Visit { method: traversal, projection: Some(&declared.name), payload: item,
-                    builder: builder.as_deref(), keys: Some((*shape, declared)) })),
+                    builder: builder.as_deref(), keys: Some((*shape, declared)), predicate: None })),
+            crate::classify::Visit::Predicate { factory, builder, input, getter, item, shape } => self.plan_member(factory,
+                Some(Continuation::Visit { method: &declared.name, projection: Some(&getter.name), payload: item, builder: builder.as_deref(),
+                    keys: shape.map(|s| (s, getter.as_ref())), predicate: Some((declared, input)) })),
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn plan_member(&self, declared: &Function, continuation: Option<Continuation<'_>>) -> Result<Planned, String> {
         let keys = match continuation { Some(Continuation::Visit { keys, .. }) => keys, _ => None };
+        let predicate = match continuation { Some(Continuation::Visit { predicate, .. }) => predicate, _ => None };
         let reader = match continuation { Some(Continuation::Visit { method, projection, payload, .. }) => Some((method, projection, payload)), _ => None };
         let builder = match continuation { Some(Continuation::Visit { builder, .. }) => builder, _ => None };
         let mutable_end = match continuation { Some(Continuation::MutableTerminal { view, edit, end }) => Some((view, edit, end)), _ => None };
@@ -2314,7 +2333,10 @@ impl Emitter<'_> {
                     let call = if let Some(builder) = builder {
                         format!("{call}{}", self.walk_builder_suffix(function, builder, &callback_param, &holder_prefix, &mut declarations, &mut setup)?)
                     } else { call };
-                    (format!("{call}.{}().map_err(runtime::error)?", raw(method)), format!("token.{}()", raw(projection)))
+                    let filter = if let Some((traversal, input)) = predicate {
+                        self.walk_predicate(function, traversal, input, &callback_param, &mut declarations)?
+                    } else { String::new() };
+                    (format!("{call}.{}({filter}).map_err(runtime::error)?", raw(method)), format!("token.{}()", raw(projection)))
                 } else {
                     setup.push(format!("let mut platform = {call};"));
                     (format!("platform.{}().map_err(runtime::error)?", raw(method)), "token".to_owned())
@@ -2354,9 +2376,12 @@ impl Emitter<'_> {
         if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let path = &builder_callback.flatten().or_else(|| summary.map(|(configure, end)| configure.map_or(end, |(method, _)| method))).or_else(|| mutable_end.map(|(_, edit, end)| edit.unwrap_or(end))).or_else(|| keys.map(|(_, getter)| getter)).or(builder).or(terminal).or_else(|| configured.map(|(b, _)| b)).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
+        let path = &predicate.map(|(traversal, _)| traversal).or_else(|| builder_callback.flatten()).or_else(|| summary.map(|(configure, end)| configure.map_or(end, |(method, _)| method))).or_else(|| mutable_end.map(|(_, edit, end)| edit.unwrap_or(end))).or_else(|| keys.map(|(_, getter)| getter)).or(builder).or(terminal).or_else(|| configured.map(|(b, _)| b)).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
         let value = if let Some((call, _)) = &enum_query { format!("{call} Ok({value}))?") } else { value };
         let mut source = wrapper(place, path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
+        if predicate.is_some() {
+            source.insert_str(0, "    /// The predicate receives an owned value. Its return value is passed to the native traversal.\n");
+        }
         if let Some(setter) = builder_callback {
             let adjustment = setter.map_or_else(|| "the unchanged builder".to_owned(), |f| format!("the return value of `{}`", f.path));
             source.insert_str(0, &format!("    /// Supplies {adjustment} whenever `{}` invokes its callback.\n", declared.path));
@@ -2398,6 +2423,27 @@ impl Emitter<'_> {
         let requires_handle = rebuilt_factory || (configured.is_some() && method) || enum_query.as_ref().is_some_and(|(_, docs)| !docs.is_empty());
         if let Some((_, docs)) = enum_query { source.insert_str(0, &docs); }
         Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle, name, rank, path: path.clone(), source, mirrors, requirements, tuples })))
+    }
+
+    fn walk_predicate(&self, factory: &Function, traversal: &Function, input: &Type, visitor: &str, declarations: &mut Vec<String>) -> Result<String, String> {
+        let (carrier, converted) = self.output(traversal, input, "value_")?;
+        // A native predicate has no error return for a fallible conversion or a manifest key expression using `?`.
+        if !(PRIMITIVES.contains(&carrier.as_str()) || matches!(carrier.as_str(), "ffi::String" | "ffi::Vec<u8>")) || converted.contains('?') {
+            return Err("a walk predicate requires an infallible owned value".into());
+        }
+        let label: String = carrier.trim_start_matches("ffi::").split(|c: char| !c.is_ascii_alphanumeric()).map(pascal).collect();
+        let stem = format!("Walk{label}Predicate");
+        let mut callback = stem.clone();
+        let mut suffix = 2;
+        while callback == self.service || self.context.classifier.claims_type_name(&callback) {
+            callback = format!("{stem}{suffix}");
+            suffix += 1;
+        }
+        let reserved: Vec<_> = declarations.iter().filter_map(|d| d.split_once(':').map(|(n, _)| n)).chain([visitor]).collect();
+        let name = fresh_parameter(factory, "predicate".to_owned(), &reserved);
+        declarations.push(format!("{name}: {callback}"));
+        self.requirements.borrow_mut().predicate = Some((callback, carrier));
+        Ok(format!("|value_| bool::from({name}.call({converted}))"))
     }
 
     fn walk_builder_suffix(&self, factory: &Function, builder: &Function, callback: &str, holder_prefix: &str,
@@ -3853,6 +3899,10 @@ impl Emitter<'_> {
         if !visitors.is_empty() { out.push_str(VISIT_ITEMS); }
         for (callback, token) in visitors {
             let _ = writeln!(out, "\ninteroptopus::callback!({callback}(item: ffi::Result<{token}, ffi::String>) -> ffi::Bool);");
+        }
+        let predicates: BTreeSet<_> = members.iter().filter_map(|member| member.requirements.predicate.as_ref()).collect();
+        for (callback, carrier) in predicates {
+            let _ = writeln!(out, "\ninteroptopus::callback!({callback}(value: {carrier}) -> ffi::Bool);");
         }
         if let Some(callback) = members.iter().find_map(|member| member.requirements.byte_visitor.as_ref()) {
             let _ = writeln!(out, "\ninteroptopus::callback!({callback}(item: ffi::Vec<u8>) -> ffi::Bool);");

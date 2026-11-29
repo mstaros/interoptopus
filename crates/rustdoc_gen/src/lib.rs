@@ -2388,7 +2388,7 @@ impl AttachedListing<'static> {
     pub fn static_piece(&self) -> Item<'_> { self.piece() }
     pub fn static_contents(self) -> Listing { self.contents }
 }
-pub struct CatalogRows<'r> { host: &'r Repo, numbers: std::vec::IntoIter<u32> }
+pub struct CatalogRows<'r> { host: &'r Repo, numbers: Box<dyn Iterator<Item = u32> + 'r> }
 impl<'r> Iterator for CatalogRows<'r> {
     type Item = Result<AttachedListing<'r>, std::io::Error>;
     fn next(&mut self) -> Option<Self::Item> {
@@ -2416,8 +2416,20 @@ impl<'r> Shelf<'r> {
     pub fn borrowed_toggle(self, _: &'static bool) -> Self { self }
     pub fn read_all(self) -> Result<CatalogRows<'r>, std::io::Error> {
         if self.1.first() == Some(&23) { return Err(std::io::Error::other("cannot open catalog")); }
-        Ok(CatalogRows { host: self.0, numbers: self.1.into_iter() })
+        Ok(CatalogRows { host: self.0, numbers: Box::new(self.1.into_iter()) })
     }
+    pub fn retaining<F>(self, predicate: F) -> std::io::Result<CatalogRows<'r>> where F: FnMut(&u32) -> bool + 'r {
+        let rows = self.read_all()?;
+        Ok(CatalogRows { host: rows.host, numbers: Box::new(rows.numbers.filter(predicate)) })
+    }
+    pub fn retain_first_if(self, decide: impl for<'check> FnOnce(&'check [u8]) -> bool + 'r) -> std::io::Result<CatalogRows<'r>> {
+        let rows = self.read_all()?;
+        let mut first = Some(decide);
+        Ok(CatalogRows { host: rows.host, numbers: Box::new(rows.numbers.filter(move |n| first.take().is_none_or(|f| f(&n.to_le_bytes())))) })
+    }
+    pub fn permanent(self, _: impl FnMut(&u32) -> bool + 'static) -> std::io::Result<CatalogRows<'r>> { self.read_all() }
+    pub fn threaded(self, _: impl Fn(&u32) -> bool + Send + 'r) -> std::io::Result<CatalogRows<'r>> { self.read_all() }
+    pub fn mutable_input(self, _: impl FnMut(&mut u32) -> bool + 'r) -> std::io::Result<CatalogRows<'r>> { self.read_all() }
     pub fn opaque_rows(self) -> Result<CatalogRows<'r>, Bits> { Err(Bits(1)) }
 }
 impl Shelf<'static> {
@@ -3199,7 +3211,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (280, 219),
+            (282, 222),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3302,7 +3314,13 @@ impl Local {
         }
         for factory in ["catalog", "catalog_for", "item_catalog"] {
             assert!(source.contains(&format!("pub fn visit_{factory}_read_all_into_contents(")));
-            for blocked in ["opaque_rows_into_contents", "read_all_static_contents"] {
+            for prefix in ["", "backwards_", "reverse_if_", "select_mode_", "omit_"] {
+                for projection in ["into_contents", "number", "checked_number", "piece", "checked_piece", "collect_pieces"] {
+                    let name = format!("pub fn visit_{factory}_{prefix}retaining_{projection}(");
+                    assert_eq!(source.matches(&name).count(), 1, "{name}");
+                }
+            }
+            for blocked in ["opaque_rows_into_contents", "read_all_static_contents", "retaining_static_contents", "permanent_number", "threaded_number", "mutable_input_number"] {
                 assert!(!source.contains(&format!("pub fn visit_{factory}_{blocked}(")));
             }
         }
@@ -3597,6 +3615,8 @@ impl Local {
         assert!(!filtered.contains("pub fn visit_catalog_read_all_into_contents("));
         assert!(!filtered.contains("pub fn visit_item_catalog_read_all_into_contents("));
         assert!(!filtered.contains("pub fn visit_catalog_for_read_all_checked_piece("));
+        assert!(!filtered.contains("pub fn visit_catalog_for_retaining_checked_piece("));
+        assert!(filtered.contains("pub fn visit_catalog_for_retaining_number("));
         assert!(!filtered.contains("pub fn worksheet_adopt_then_seal("));
         assert!(!filtered.contains("pub fn item_review_branch_with_weigh("));
         assert!(filtered.contains("pub fn item_review_branch_with_mark("));
@@ -3612,12 +3632,13 @@ impl Local {
             assert!(!filtered.contains(&format!("pub fn {name}(")));
         }
         manifest.configuration.exclude_paths = previous_excludes;
-        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all", "demo::Item::survey", "demo::Repo::worksheet", "demo::Item::worksheet", "demo::Item::review_branch", "demo::checked_counter", "demo::seeded_counter"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all", "demo::Shelf::retaining", "demo::Shelf::retain_first_if", "demo::Item::survey", "demo::Repo::worksheet", "demo::Item::worksheet", "demo::Item::review_branch", "demo::checked_counter", "demo::seeded_counter"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
         assert_eq!(generated.emitted, 240);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
+        assert!(!filtered.contains("predicate: Walk"));
         assert!(filtered.contains("pub fn demo_pair_view_score("));
         assert!(filtered.contains("pub fn demo_pair_view_into_event("));
         assert!(!filtered.contains("pub fn item_review_branch_with_mark("));

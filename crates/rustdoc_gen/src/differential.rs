@@ -224,6 +224,31 @@ fn main() {
             println!("scalar={outcome}/{}", rows.join("|"));
         }
     }
+    for (seeds, limit) in [(vec![], 0), (vec![0, 13, 3, 5], 0), (vec![7, 99], 1), (vec![23], 0)] {
+        for skip in [None, Some(13), Some(5), Some(0)] {
+            let mut seen = Vec::new();
+            let mut rows = Vec::new();
+            let outcome = (|| {
+                let shelf = repo.catalog_for(seeds.iter().copied().map(demo::Bits));
+                for item in shelf.retaining(|n| { seen.push(n.to_string()); Some(*n) != skip })? {
+                    rows.push(match item {
+                        Err(e) => format!("!{e}"),
+                        Ok(item) => item.checked_number()?.map_or_else(|| "-".into(), |v| v.to_string()),
+                    });
+                    if limit != 0 && rows.len() == limit { return Ok("stop"); }
+                }
+                Ok::<_, std::io::Error>("done")
+            })().unwrap_or("error");
+            println!("predicate={outcome}/{}/{}", seen.join(","), rows.join("|"));
+        }
+    }
+    let mut kept = Vec::new();
+    let mut first = Vec::new();
+    let shelf = repo.catalog_for([demo::Bits(7), demo::Bits(9)]);
+    for item in shelf.retain_first_if(|bytes| { first.extend_from_slice(bytes); false }).unwrap() {
+        kept.push(item.unwrap().number());
+    }
+    println!("first-predicate={first:?}/{kept:?}");
     for (seed, select, offset) in [(2, 4, 0), (3, 2, 1), (2, 7, 0), (99, 2, 0), (1, 2, 8), (3, 2, 9)] {
         let shown = repo.worksheet(seed).and_then(|mut state| Ok(state.choose(select)?.preview(offset)?.map(<[u8]>::to_vec)));
         println!("preview={}/{}", shown.map_or_else(|_| "error".into(), |v| v.map_or_else(|| "-".into(), |b| b.iter().map(|byte| format!("{byte:02X}")).collect::<String>())), repo.worksheet_trace());
@@ -1075,6 +1100,32 @@ static class Program
                 state = done ? "done" : "stop";
             } catch (EnumException<Error>) { state = "error"; }
             Console.WriteLine($"scalar={state}/{string.Join("|", rows)}");
+        }
+        foreach (var (seeds, limit) in new (uint[], int)[] { ([],0), ([0,13,3,5],0), ([7,99],1), ([23],0) })
+        foreach (uint? skip in new uint?[] {null,13,5,0}) {
+            using var tips = seeds.Slice();
+            var seen = new List<uint>();
+            var rows = new List<string>();
+            string state;
+            try {
+                bool done = repo.VisitCatalogForRetainingCheckedNumber(tips, n => {
+                    seen.Add(n);
+                    return n != skip;
+                }, row => {
+                    using (row) { rows.Add(row.IsErr ? "!" + row.AsErr().String : row.AsOk().IsSome ? row.AsOk().AsSome().ToString() : "-"); }
+                    return limit == 0 || rows.Count < limit;
+                });
+                state = done ? "done" : "stop";
+            } catch (EnumException<Error>) { state = "error"; }
+            Console.WriteLine($"predicate={state}/{string.Join(",", seen)}/{string.Join("|", rows)}");
+        }
+        using (var tips = new uint[]{7,9}.Slice()) {
+            byte[] first = [];
+            var kept = new List<uint>();
+            repo.VisitCatalogForRetainFirstIfNumber(tips,
+                bytes => { using (bytes) first = bytes.ToArray(); return false; },
+                row => { using (row) kept.Add(row.AsOk()); return true; });
+            Console.WriteLine($"first-predicate=[{string.Join(", ", first)}]/[{string.Join(", ", kept)}]");
         }
         foreach (var (seed, select, offset) in new (uint,uint,byte)[] {(2,4,0),(3,2,1),(2,7,0),(99,2,0),(1,2,8),(3,2,9)}) {
             string shown;
