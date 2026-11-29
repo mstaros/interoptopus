@@ -2748,6 +2748,14 @@ impl<'a> Classifier<'a> {
             && matches!(self.owner_mapping(function), Some(Mapping::Keyed(_)))
     }
 
+    /// Rust can call a by-value query through a shared reference to a concrete Copy service.
+    pub(crate) fn copied_scalar_query(&self, function: &Function) -> bool {
+        consuming_no_args(function) && self.owner_mapping(function) == Some(Mapping::Owned)
+            && function.owner.as_deref().is_some_and(|owner| !self.implementations.is_generic(owner)
+                && self.implementations.unconditional_traits.get(owner).is_some_and(|traits| traits.contains("core::marker::Copy")))
+            && function.output.as_ref().is_some_and(|ty| self.walk_scalar(ty))
+    }
+
     fn receiver(&self, function: &Function) -> Result<(), Reason> {
         match (&function.receiver, self.owner_mapping(function)) {
             // `&mut self` on the runtime handle runs in the runtime's `update`, which keeps the change.
@@ -2757,6 +2765,7 @@ impl<'a> Classifier<'a> {
             }
             (Receiver::Shared | Receiver::Exclusive, Some(Mapping::Owned)) => Ok(()),
             (Receiver::Shared, Some(Mapping::Shared)) if function.deref_owner.is_some() => Ok(()),
+            (Receiver::Value, Some(Mapping::Owned)) if self.copied_scalar_query(function) => Ok(()),
             (Receiver::Value, Some(Mapping::Owned)) if function.output.as_ref().is_some_and(|output| {
                 function.owner.as_deref().is_some_and(|owner| self.returns_type(output, owner)) || self.returns_handle(output)
                     || self.transfer_target(function).is_some()
@@ -3838,6 +3847,30 @@ mod tests {
         let ctx = crate::facade::Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "", vector_helpers: crate::manifest::VectorHelpers::Manual };
         let source = crate::facade::emit(&[&function], &ctx).unwrap().source;
         assert!(source.contains("receiver: &Mode") && source.contains("from_mode(receiver)") && source.contains("demo::Mode::method(receiver)"));
+    }
+
+    #[test]
+    fn owned_scalar_query_copies_only_a_concrete_copy_receiver() {
+        let renderer = renderer();
+        let owner = "demo::Open";
+        let types = BTreeMap::from([(owner.to_owned(), Mapping::Owned)]);
+        let query = Function {
+            path: format!("{owner}::score"), name: "score".into(), owner: Some(owner.into()), owner_public: Some(owner.into()),
+            ..method(Receiver::Value, Vec::new(), Some(Type::Primitive("u32".into())))
+        };
+        let mut facts = Implementations::from_pairs([("core::marker::Copy", "&demo::Open"), ("core::clone::Clone", owner)]);
+        assert_eq!(Classifier::new(&renderer, &types, &[], &facts).classify(&query).class, Class::Decision);
+        facts.unconditional_traits.entry(owner.into()).or_default().insert("core::marker::Copy".into());
+        let classifier = Classifier::new(&renderer, &types, &[], &facts);
+        assert_eq!(classifier.classify(&query).class, Class::Automatic);
+        assert!(!classifier.copied_scalar_query(&Function { scoped_receiver: false, ..query.clone() }));
+        assert!(!classifier.copied_scalar_query(&Function { output: Some(shared(Type::Primitive("u32".into()))), ..query.clone() }));
+        let ctor = Function { path: format!("{owner}::new"), name: "new".into(), receiver: Receiver::None, output: Some(Type::Generic("Self".into())), ..query.clone() };
+        let ctx = crate::facade::Context { renderer: &renderer, classifier: &classifier, runtime: "crate::runtime", provenance: "", vector_helpers: crate::manifest::VectorHelpers::Manual };
+        let source = crate::facade::emit(&[&ctor, &query], &ctx).unwrap().source;
+        assert!(source.contains("pub fn score(&self)") && source.contains("self.inner.as_ref().expect(\"owned Rust object already consumed\").score()"), "{source}");
+        let specialized = facts.with_facts([], &[owner]);
+        assert!(!Classifier::new(&renderer, &types, &[], &specialized).copied_scalar_query(&query));
     }
 
     #[test]

@@ -1681,6 +1681,7 @@ impl Emitter<'_> {
             Receiver::Shared => ("&self", None, false),
             Receiver::Exclusive => ("&mut self", None, false),
             Receiver::Value if self_result.is_some_and(|r| !r.fallible && !r.optional) => ("&mut self", None, true),
+            Receiver::Value if self.context.classifier.copied_scalar_query(function) => ("&self", None, false),
             Receiver::Value => return Err("an owned service cannot consume its value without returning Self".to_owned()),
             Receiver::None => return Err("not an owned-service constructor".to_owned()),
             Receiver::Other(_) => return Err("an owned service has a wrapped receiver".to_owned()),
@@ -1693,9 +1694,7 @@ impl Emitter<'_> {
             let name = parameter_name(name, index);
             let input = self.parameter(function, index, &name, ty).map_err(|why| format!("parameter {name}: {why}"))?;
             let (declaration, value) = input.service_argument(&name, borrow_record, &mut setup)?;
-            if matches!(&input.conv, Conv::OwnedMove) {
-                consuming.push(name.clone());
-            }
+            if matches!(&input.conv, Conv::OwnedMove) { consuming.push(name.clone()); }
             declarations.push(declaration);
             arguments.push(value);
         }
