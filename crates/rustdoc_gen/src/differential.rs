@@ -667,7 +667,7 @@ fn main() {
     for input in [&[][..], &[7, 0][..], &[255][..]] {
         let workspace = <demo::Journal as Default>::default();
         let report = demo::Window::from_workspace(input, &workspace, demo::Backup::default()).locate();
-        println!("local_field={}/{}/{}", report.flag, report.view.has_marker(), report.data.len());
+        println!("local_field={}/{}/{}/{}", report.flag, report.view.has_marker(), report.data.len(), report.listing.contents.entries.len());
     }
     let second = Clone::clone(repo.borrowed_options());
     for mode in 0..3 {
@@ -1920,7 +1920,8 @@ static class Program
             bool flag = result.AsOk();
             bool nested = Interop.demo_window_locate_via_from_workspace_with_defaults_view_has_marker(bytes).AsOk();
             var length = Interop.demo_window_locate_via_from_workspace_with_defaults_data_len(bytes).AsOk();
-            Console.WriteLine($"local_field={flag.ToString().ToLowerInvariant()}/{nested.ToString().ToLowerInvariant()}/{length}");
+            var entryCount = Interop.demo_window_locate_via_from_workspace_with_defaults_listing_contents_len(bytes).AsOk();
+            Console.WriteLine($"local_field={flag.ToString().ToLowerInvariant()}/{nested.ToString().ToLowerInvariant()}/{length}/{entryCount}");
         }
         using var secondClone = BuilderOptions.RepoBorrowedOptions(repo);
         foreach (byte mode in new byte[] { 0, 1, 2 })

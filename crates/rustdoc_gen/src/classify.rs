@@ -473,6 +473,8 @@ pub struct Implementations {
     deref_targets: BTreeMap<String, String>,
     /// Concrete types whose unconditional Deref target is a standard Vec.
     vector_derefs: BTreeSet<String>,
+    /// Public collection types whose full-range Index output is a slice for every instantiation.
+    pub(crate) full_slice_indexes: BTreeMap<String, String>,
     /// Concrete services implementing unconditional Deref, indexed by the exact target type.
     deref_sources: BTreeMap<String, BTreeSet<String>>,
     /// Unconditional derefs to the wrapper's sole type argument, with inherent names that shadow its readers.
@@ -577,6 +579,10 @@ impl Implementations {
             match &item.inner {
                 ItemEnum::Impl(implementation) => {
                     self.implementation(krate, &renderer, implementation);
+                    if item.deprecation.is_none() && let Some(owner) = full_slice_index(krate, &renderer, implementation)
+                        && let Some(public) = public_paths.get(&owner.id) {
+                        self.full_slice_indexes.insert(renderer.path(owner), public.clone());
+                    }
                     if let Some(source) = borrowed_byte_view(krate, &renderer, implementation) {
                         self.borrowed_byte_views.insert(source);
                     }
@@ -3502,6 +3508,48 @@ pub fn plain_args(path: &Path) -> Option<&[GenericArg]> {
         Some(GenericArgs::AngleBracketed { args, constraints }) if constraints.is_empty() => Some(args),
         _ => None,
     }
+}
+
+/// The owner of an `Index` impl that yields a slice for `..` on every instantiation.
+fn full_slice_index<'a>(krate: &Crate, renderer: &Renderer, imp: &'a Impl) -> Option<&'a Path> {
+    const SLICE_INDEX: &str = "core::slice::index::SliceIndex";
+    let index = imp.trait_.as_ref()?;
+    if imp.is_negative || imp.is_synthetic || imp.blanket_impl.is_some() || renderer.path(index) != "core::ops::index::Index" { return None; }
+    let Type::ResolvedPath(source) = &imp.for_ else { return None };
+    let owner = krate.index.get(&source.id)?;
+    if owner.crate_id != 0 || owner.deprecation.is_some() { return None; }
+    let [GenericArg::Type(subscript)] = plain_args(index)? else { return None };
+    let output = imp.items.iter().filter_map(|id| krate.index.get(id)).find_map(|item| match &item.inner {
+        ItemEnum::AssocType { type_: Some(ty), .. } if item.name.as_deref() == Some("Output") => Some(ty),
+        _ => None,
+    })?;
+    if let Type::ResolvedPath(range) = subscript {
+        return (renderer.path(range) == "core::ops::range::RangeFull" && matches!(plain_args(range), Some([]))
+            && matches!(output, Type::Slice(_)) && surface::general_receiver(krate, imp, source)).then_some(source);
+    }
+    let Type::Generic(index_name) = subscript else { return None };
+    let Type::QualifiedPath { name, args: None, self_type, trait_: Some(projection) } = output else { return None };
+    if name != "Output" || self_type.as_ref() != subscript || renderer.path(projection) != SLICE_INDEX
+        || !matches!(plain_args(projection), Some([GenericArg::Type(Type::Slice(_))])) { return None; }
+    let projection = portable_path(projection, renderer);
+
+    // RangeFull satisfies SliceIndex<[T]> with Output = [T]. Discharge only that obligation,
+    // then check that the impl covers every instantiation of the collection.
+    let mut general = imp.clone();
+    let position = general.generics.params.iter().position(|p| &p.name == index_name)?;
+    let GenericParamDefKind::Type { mut bounds, .. } = general.generics.params.remove(position).kind else { return None };
+    general.generics.where_predicates.retain(|predicate| {
+        if let WherePredicate::BoundPredicate { type_, bounds: extra, generic_params } = predicate
+            && type_ == subscript && generic_params.is_empty() {
+            bounds.extend_from_slice(extra);
+            return false;
+        }
+        true
+    });
+    (!bounds.is_empty() && bounds.iter().all(|b| matches!(b,
+        GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None }
+            if generic_params.is_empty() && portable_path(trait_, renderer) == projection))
+        && surface::general_receiver(krate, &general, source)).then_some(source)
 }
 
 /// A single standard Deref impl for Wrapper<P> with Target = P. Any extra obligation could specialize the impl.

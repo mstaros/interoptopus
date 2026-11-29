@@ -1204,14 +1204,36 @@ impl Repo {
 }
 
 pub struct Window<'a>(&'a [u8]);
-pub struct WindowSummary<'a> { pub view: Window<'a>, pub flag: bool, pub data: Vec<u8>, pub borrowed: &'a [u8] }
+pub struct WindowSummary<'a> { pub view: Window<'a>, pub flag: bool, pub data: Vec<u8>, pub borrowed: &'a [u8], pub listing: AttachedListing<'a> }
+impl<I: std::slice::SliceIndex<[stats::Stats]>> std::ops::Index<I> for Listing {
+    type Output = I::Output;
+    fn index(&self, i: I) -> &Self::Output { &self.entries[i] }
+}
+impl std::ops::Index<std::ops::RangeFull> for Window<'_> {
+    type Output = [u8];
+    fn index(&self, _: std::ops::RangeFull) -> &[u8] { self.0 }
+}
+impl std::ops::Index<std::ops::RangeFull> for Name {
+    type Output = str;
+    fn index(&self, _: std::ops::RangeFull) -> &str { &self.0 }
+}
+impl<I: std::slice::SliceIndex<[u8]> + std::fmt::Display> std::ops::Index<I> for schema::Key {
+    type Output = I::Output;
+    fn index(&self, i: I) -> &Self::Output { &self.0[i] }
+}
+impl std::ops::Index<std::ops::RangeFull> for Slots<u8> {
+    type Output = [u8];
+    fn index(&self, _: std::ops::RangeFull) -> &[u8] { std::slice::from_ref(&self.left) }
+}
 impl<'a> Window<'a> {
     pub fn from_workspace(input: &'a [u8], _: &'a Journal, _: Backup) -> Self { Self(input) }
     pub fn fixed_workspace(input: &'a [u8], _: &'static Journal) -> Self { Self(input) }
     pub fn has_marker(&self) -> bool { self.0.contains(&7) }
     pub fn permanent_marker(&'static self) -> bool { self.has_marker() }
     pub fn locate(self) -> WindowSummary<'a> {
-        WindowSummary { flag: self.0.first() == Some(&7), data: self.0.to_vec(), borrowed: self.0, view: self }
+        let entries = self.0.iter().filter(|&&b| b != 0).map(|_| Repo.stats()).collect();
+        let listing = AttachedListing { host: &Repo, contents: Listing { entries, names: vec!["sample-0".into()] } };
+        WindowSummary { flag: self.0.first() == Some(&7), data: self.0.to_vec(), borrowed: self.0, view: self, listing }
     }
 }
 impl<'a> From<Window<'a>> for schema::Key {
@@ -2971,6 +2993,12 @@ impl Local {
             }).unwrap();
             args[0] = GenericArg::Lifetime("'static".into());
             let (facts, _) = dependencies(&doc, &deps).unwrap();
+            for path in ["demo::Listing", "demo::Window"] {
+                assert!(facts.full_slice_indexes.contains_key(path), "full-range slice on {path}");
+            }
+            for path in ["demo::Name", "demo::schema::Key", "demo::Slots"] {
+                assert!(!facts.full_slice_indexes.contains_key(path), "wrong output, additional bound or specialized receiver on {path}");
+            }
             let renderer = render::Renderer::new(&doc);
             let functions = surface::collect(&doc, &renderer, &facts);
             let classifier = classifier_for(&doc, &manifest.configuration, &renderer, &facts, &functions, &[]).unwrap();
@@ -3253,6 +3281,7 @@ impl Local {
         assert!(!source.contains("demo_window_locate_via_fixed_workspace"));
         assert!(source.contains("pub fn demo_window_locate_via_from_workspace_with_defaults_view_has_marker("));
         assert!(source.contains("pub fn demo_window_locate_via_from_workspace_with_defaults_data_len("));
+        assert!(source.contains("pub fn demo_window_locate_via_from_workspace_with_defaults_listing_contents_len("));
         assert!(!source.contains("demo_window_locate_via_from_workspace_with_defaults_view_permanent_marker"));
         assert!(!source.contains("demo_window_locate_via_from_workspace_with_defaults_borrowed"));
         assert_eq!(source.matches("pub fn revise_with_flipped(").count(), 1);
@@ -3592,7 +3621,7 @@ impl Local {
                 assert!(!ambiguous.contains(&format!("pub fn item_{builder}_then_{getter}(")));
             }
         }
-        manifest.configuration.exclude_paths.extend(["demo::WindowSummary::flag", "demo::Window::has_marker"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::WindowSummary::flag", "demo::Window::has_marker", "demo::AttachedListing::contents"].map(str::to_owned));
         manifest.configuration.exclude_paths.push("demo::AttachedListing::checked_number".into());
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
         manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
@@ -3604,6 +3633,7 @@ impl Local {
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(!filtered.contains("demo_window_locate_via_from_workspace_with_defaults_flag("));
         assert!(!filtered.contains("demo_window_locate_via_from_workspace_with_defaults_view_has_marker("));
+        assert!(!filtered.contains("demo_window_locate_via_from_workspace_with_defaults_listing_contents_len("));
         assert!(filtered.contains("demo_window_locate_via_from_workspace_with_defaults_data_len("));
         for name in ["worksheet_choose_then_preview", "worksheet_marks_from_advance_then_peek", "visit_catalog_for_read_all_checked_number"] {
             assert!(!filtered.contains(&format!("pub fn {name}(")), "{name}");

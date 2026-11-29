@@ -16,7 +16,7 @@ pub struct FieldRead {
 enum LocalInput { Supplied, Default, BorrowDefault }
 
 #[derive(Clone, Debug)]
-enum FieldProjection { Scalar(Type), Getter(String, Type), VecLength, SliceLength, DerefVecLength }
+enum FieldProjection { Scalar(Type), Getter(String, Type), VecLength, SliceLength, DerefVecLength, NestedLength(String) }
 
 impl FieldRead {
     fn name(&self, end: &Function) -> String {
@@ -24,6 +24,7 @@ impl FieldRead {
         let observation = match &self.projection {
             FieldProjection::Scalar(_) => field,
             FieldProjection::Getter(method, _) => format!("{field}_{}", snake(method)),
+            FieldProjection::NestedLength(child) => format!("{field}_{}_len", snake(child)),
             _ => format!("{field}_len"),
         };
         format!("{}_via_{}_with_defaults_{observation}", free_name(&end.path, true), snake(&self.factory.name))
@@ -73,7 +74,13 @@ fn field_projection(ty: &Type, classifier: &Classifier<'_>, renderer: &Renderer)
     public.then_some(projection)
 }
 
-/// Each getter borrows the actual field while the outer record still owns it.
+fn excluded_field(classifier: &Classifier<'_>, owner: &str, public: &str, field: &str) -> bool {
+    let public_field = format!("{public}::{field}");
+    classifier.excludes(&format!("{owner}::{field}")) || classifier.excludes(&public_field)
+        || classifier.implementations().path_from_root(&public_field).is_some_and(|p| classifier.excludes(&p))
+}
+
+/// Each observation borrows the actual field while the outer record still owns it.
 fn field_projections(ty: &Type, classifier: &Classifier<'_>, renderer: &Renderer, decided: &BTreeSet<&str>) -> Vec<FieldProjection> {
     if let Some(plain) = field_projection(ty, classifier, renderer) { return vec![plain]; }
     let Type::ResolvedPath(path) = ty else { return Vec::new() };
@@ -82,9 +89,22 @@ fn field_projections(ty: &Type, classifier: &Classifier<'_>, renderer: &Renderer
         return Vec::new();
     }
     let facts = classifier.implementations();
-    facts.local_field_readers(&owner).filter(|f| !decided.contains(f.path.as_str()) && !classifier.excludes(&f.path)
+    let mut projections: Vec<_> = facts.local_field_readers(&owner).filter(|f| !decided.contains(f.path.as_str()) && !classifier.excludes(&f.path)
         && !classifier.excludes(&format!("{owner}::{}", f.name)) && !facts.path_from_root(&f.path).is_some_and(|p| classifier.excludes(&p)))
-        .filter_map(|f| Some(FieldProjection::Getter(f.name.clone(), f.output.clone()?))).collect()
+        .filter_map(|f| Some(FieldProjection::Getter(f.name.clone(), f.output.clone()?))).collect();
+    if let Some(fields) = facts.local_record_fields(&owner) {
+        for (public, child, ty) in fields {
+            if excluded_field(classifier, &owner, public, child) { continue; }
+            let Type::ResolvedPath(collection) = ty else { continue };
+            let canonical = renderer.path(collection);
+            if classifier.mapping(&canonical).is_some() || classifier.excludes(&canonical) { continue; }
+            let known_vec = canonical == "alloc::vec::Vec" && matches!(plain_args(collection), Some([GenericArg::Type(_)]));
+            let indexed = facts.full_slice_indexes.get(&canonical).is_some_and(|public|
+                !classifier.excludes(public) && !facts.path_from_root(public).is_some_and(|p| classifier.excludes(&p)));
+            if known_vec || indexed { projections.push(FieldProjection::NestedLength(child.to_owned())); }
+        }
+    }
+    projections
 }
 
 /// Compose a local constructor, a consuming method and a scalar observation of its actual result.
@@ -102,6 +122,7 @@ pub fn infer_fields(classifier: &mut Classifier<'_>, renderer: &Renderer, functi
     let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
     let emitter = Emitter::new(&context);
     let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    let mut nested = BTreeMap::<_, Vec<_>>::new();
     for end in functions.iter().filter(allowed).filter(|f| f.dependency_builder_candidate() && f.params.is_empty()
         && !f.has_other_bounds && f.generics.is_empty() && f.consts.is_empty()) {
         let Some(group) = end.owner.as_deref().and_then(|owner| factories.get(owner)) else { continue };
@@ -111,17 +132,20 @@ pub fn infer_fields(classifier: &mut Classifier<'_>, renderer: &Renderer, functi
             || classifier.mapping(&record).is_some() || emitter.callable_member(end).is_some() { continue; }
         let Some(fields) = classifier.implementations().local_record_fields(&record) else { continue };
         for (public, field, ty) in fields {
-            if classifier.excludes(&format!("{record}::{field}")) || classifier.excludes(&format!("{public}::{field}")) { continue; }
+            if excluded_field(classifier, &record, public, field) { continue; }
             for projection in field_projections(ty, classifier, renderer, &decided) {
                 for (factory, inputs) in group {
                     let read = FieldRead { factory: (*factory).clone(), inputs: inputs.clone(), field: field.to_owned(), projection: projection.clone() };
                     if emitter.scoped_field_member(end, &read).is_ok() {
-                        candidates.entry(pascal(&read.name(end))).or_default().push((end.path.clone(), read));
+                        let group = if matches!(projection, FieldProjection::NestedLength(_)) { &mut nested } else { &mut candidates };
+                        group.entry(pascal(&read.name(end))).or_default().push((end.path.clone(), read));
                     }
                 }
             }
         }
     }
+    // An existing scalar, getter or direct length keeps its exported name.
+    for (name, group) in nested { candidates.entry(name).or_insert(group); }
     if candidates.is_empty() { return; }
     let Some((_, reserved)) = emitter.prior_service_names(functions, decisions) else { return };
     for (path, read) in candidates.into_iter().filter(|(name, group)| group.len() == 1 && !reserved.contains(name)).flat_map(|(_, group)| group) {
@@ -167,12 +191,14 @@ impl Emitter<'_> {
             FieldProjection::VecLength => (&len, format!("::std::vec::Vec::len(&{field})")),
             FieldProjection::SliceLength => (&len, format!("<[_]>::len(&{field})")),
             FieldProjection::DerefVecLength => (&len, format!("::std::vec::Vec::len(::std::ops::Deref::deref(&{field}))")),
+            FieldProjection::NestedLength(child) => (&len, format!("<[_]>::len(::core::ops::Index::index(&{field}.{}, ..))", raw(child))),
         };
         let (returns, value) = self.output(end, ty, &value)?;
         let requirements = self.requirements.take();
         let observed = match &read.projection {
             FieldProjection::Getter(method, _) => format!("the result of `{}.{method}()`", read.field),
             FieldProjection::Scalar(_) => format!("`{}`", read.field),
+            FieldProjection::NestedLength(child) => format!("the length of `{}.{child}`", read.field),
             _ => format!("the length of `{}`", read.field),
         };
         let mut source = format!("/// Calls `{}` with native defaults and returns {observed} while its inputs are alive.\n", factory.path);
