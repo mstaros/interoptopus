@@ -11,6 +11,7 @@ pub enum Route {
     Terminal(Function),
     BuilderCallback(Function),
     OwnedModifier(Function),
+    StoredPredicate { index: usize, provider: Option<String>, setter: Option<Box<Function>> },
     Mutable { factory: Function, view: Option<Box<Function>>, end: Box<Function> },
     Summary { factory: Function, setter: Option<Box<Function>>, end: Box<Function> },
 }
@@ -362,6 +363,48 @@ fn owned_capture(conv: &Conv) -> bool {
     }
 }
 
+/// A safe Rust function pointer may be copied out of the builder. Only pass functions with static code and no captured state.
+fn stored_predicate(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<(usize, Box<rustdoc_types::FunctionPointer>)> {
+    let owner = f.owner.as_deref()?;
+    if !f.scoped_receiver || f.deref_owner.is_some() || f.deprecated || f.header.is_async || f.header.is_unsafe
+        || !f.generics.is_empty() || !f.consts.is_empty() || f.has_other_bounds || classifier.mapping(owner) != Some(Mapping::Owned) { return None; }
+    match f.receiver {
+        Receiver::Value if f.output.as_ref().is_some_and(|ty| native_owner(ty, owner, classifier, renderer)) => {}
+        Receiver::Exclusive if f.output.as_ref().is_none_or(|ty| matches!(ty, Type::Tuple(items) if items.is_empty())) => {}
+        _ => return None,
+    }
+    let mut pointers = f.params.iter().enumerate().filter_map(|(index, (_, ty))| match classifier.resolve_type(ty) {
+        Type::FunctionPointer(pointer) => Some((index, pointer)),
+        _ => None,
+    });
+    let (index, pointer) = pointers.next()?;
+    if pointers.next().is_some() || pointer.header.is_unsafe || pointer.header.is_async || pointer.header.abi != rustdoc_types::Abi::Rust
+        || pointer.sig.is_c_variadic || !matches!(pointer.sig.output.as_ref().map(|ty| classifier.resolve_type(ty)), Some(Type::Primitive(p)) if p == "bool") { return None; }
+    Some((index, pointer))
+}
+
+/// The provider must accept every input permitted by the pointer, including independently borrowed arguments.
+fn predicate_provider(f: &Function, pointer: &rustdoc_types::FunctionPointer, classifier: &Classifier<'_>, renderer: &Renderer) -> bool {
+    if f.owner.is_some() || f.deprecated || f.header.is_unsafe || f.header.is_async || f.header.abi != rustdoc_types::Abi::Rust
+        || !f.generics.is_empty() || !f.consts.is_empty() || f.has_other_bounds || f.params.len() != pointer.sig.inputs.len()
+        || !matches!(f.output.as_ref().map(|ty| classifier.resolve_type(ty)), Some(Type::Primitive(p)) if p == "bool") { return false; }
+    let mut used_lifetimes = BTreeSet::new();
+    f.params.iter().zip(&pointer.sig.inputs).all(|((_, actual), (_, expected))| {
+        let (actual, expected) = match (actual, expected) {
+            (Type::BorrowedRef { lifetime, is_mutable, type_: inner }, Type::BorrowedRef { is_mutable: mutable, type_: target, .. }) if is_mutable == mutable => {
+                if let Some(lt) = lifetime && lt != "'_" && !(f.local_lifetimes.contains(lt) && used_lifetimes.insert(lt.clone())) { return false; }
+                (inner.as_ref(), target.as_ref())
+            }
+            pair => pair,
+        };
+        let closed = |ty: &Type| super::scoped::closed(ty) || matches!(ty, Type::Slice(inner) if super::scoped::closed(inner));
+        // Check the declared types first. Resolving an alias can erase an explicit lifetime argument.
+        if !closed(actual) || !closed(expected) { return false; }
+        let (actual, expected) = (classifier.resolve_type(actual), classifier.resolve_type(expected));
+        closed(&actual) && closed(&expected) && renderer.ty(&actual) == renderer.ty(&expected)
+    })
+}
+
 fn infer_builder_callbacks(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision],
     methods: &BTreeMap<&str, Vec<&Function>>) {
     let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
@@ -375,7 +418,20 @@ fn infer_builder_callbacks(classifier: &mut Classifier<'_>, renderer: &Renderer,
             candidates.entry(name).or_default().push((declared.path.clone(), route));
         }
     };
+    let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
     for factory in methods.values().flatten().copied() {
+        if let Some((index, pointer)) = stored_predicate(factory, classifier, renderer) {
+            let providers = functions.iter().filter(|f| !decided.contains(f.path.as_str()) && !classifier.excludes(&f.path)
+                && predicate_provider(f, &pointer, classifier, renderer));
+            let modifiers: Vec<_> = methods[factory.owner.as_deref().expect("owned builder")].iter().copied()
+                .filter(|method| factory.receiver == Receiver::Value && owned_modifier(method, classifier, renderer)).collect();
+            for provider in std::iter::once(None).chain(providers.map(|f| Some(f.path.clone()))) {
+                consider(factory, Route::StoredPredicate { index, provider: provider.clone(), setter: None });
+                for modifier in &modifiers {
+                    consider(modifier, Route::StoredPredicate { index, provider: provider.clone(), setter: Some(Box::new(factory.clone())) });
+                }
+            }
+        }
         if owned_modifier(factory, classifier, renderer) {
             let owner = factory.owner.as_deref().expect("owned modifier has an owner");
             for &setter in &methods[owner] {
@@ -444,7 +500,9 @@ pub(super) fn query_argument(conv: &Conv) -> bool {
 impl Emitter<'_> {
     pub(super) fn terminal_member(&self, declared: &Function, route: &Route) -> Result<Planned, String> {
         match route {
-            Route::OwnedModifier(setter) => self.owned_modifier_member(declared, setter),
+            Route::OwnedModifier(setter) => self.owned_builder_member(setter, Some(declared), None),
+            Route::StoredPredicate { index, provider, setter } => self.owned_builder_member(setter.as_deref().unwrap_or(declared),
+                setter.as_ref().map(|_| declared), Some((*index, provider.as_deref()))),
             Route::BuilderCallback(factory) => self.plan_member(factory, Some(Continuation::BuilderCallback((declared.path != factory.path).then_some(declared)))),
             Route::Terminal(factory) => self.plan_member(factory, Some(Continuation::Terminal(declared))),
             Route::Summary { factory, setter, end } => self.plan_member(factory, Some(Continuation::Summary {
@@ -456,7 +514,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn owned_modifier_member(&self, modifier: &Function, setter: &Function) -> Result<Planned, String> {
+    fn owned_builder_member(&self, setter: &Function, modifier: Option<&Function>, predicate: Option<(usize, Option<&str>)>) -> Result<Planned, String> {
         self.reset();
         let owner = setter.owner.as_deref().ok_or("the builder needs an owned receiver")?;
         let lowered = self.context.classifier.transparent(setter);
@@ -465,6 +523,16 @@ impl Emitter<'_> {
         let mut args = Vec::new();
         for (i, (param, ty)) in lowered.params.iter().enumerate() {
             let param = parameter_name(param, i);
+            if let Some((index, provider)) = predicate && i == index {
+                let native = if let Some(path) = provider { super::rust_path(path) } else {
+                    let Type::FunctionPointer(pointer) = self.context.classifier.resolve_type(ty) else { return Err("expected a native predicate".into()) };
+                    let ignored = vec!["_"; pointer.sig.inputs.len()].join(", ");
+                    params.push(format!("{param}: bool"));
+                    format!("if {param} {{ |{ignored}| true }} else {{ |{ignored}| false }}")
+                };
+                args.push(native);
+                continue;
+            }
             let input = self.parameter(&lowered, i, &param, ty)?;
             if !owned_capture(&input.conv) { return Err("the modifier needs an independently owned builder argument".into()); }
             params.push(format!("{param}: {}", input.ffi));
@@ -472,17 +540,30 @@ impl Emitter<'_> {
             if value != param { setup.push(format!("let {param} = {value};")); }
             args.push(param);
         }
-        let state = fresh_parameter(setter, "state_".into(), &[]);
-        let call = format!("self.inner.as_mut().expect(\"owned Rust object already consumed\").{}(move |{state}| {state}.{}({}))",
-            raw(&modifier.name), raw(&setter.name), args.join(", "));
         let step = setter.name.trim_start_matches("r#");
-        let join = if step.split('_').next() == Some("with") { "_" } else { "_with_" };
-        let name = super::escaped(&format!("{}{join}{step}", modifier.name.trim_start_matches("r#")));
+        let invocation = format!("{}({})", raw(step), args.join(", "));
+        let borrowed = "self.inner.as_mut().expect(\"owned Rust object already consumed\")";
+        let (name, call) = if let Some(modifier) = modifier {
+            let state = fresh_parameter(setter, "state_".into(), &[]);
+            let join = if step.split('_').next() == Some("with") { "_" } else { "_with_" };
+            (format!("{}{join}{step}", modifier.name.trim_start_matches("r#")),
+                format!("{borrowed}.{}(move |{state}| {state}.{invocation})", raw(&modifier.name)))
+        } else if setter.receiver == Receiver::Value {
+            let previous = fresh_parameter(setter, "previous".into(), &[]);
+            (step.to_owned(), format!("{{ let {previous} = self.inner.take().expect(\"owned Rust object already consumed\"); self.inner = Some({previous}.{invocation}); }}"))
+        } else { (step.to_owned(), format!("{borrowed}.{invocation}")) };
+        let name = if let Some((_, Some(provider))) = predicate { format!("{name}_with_{}", last_segment(provider).trim_start_matches("r#")) } else { name };
+        let name = super::escaped(&name);
+        let path = &modifier.unwrap_or(setter).path;
         let requirements = self.requirements.take();
-        let source = super::wrapper(Place::Owned, &modifier.path, &name, &params, "()", &[], &setup, &call, &requirements);
+        let mut source = super::wrapper(Place::Owned, path, &name, &params, "()", &[], &setup, &call, &requirements);
+        if let Some((_, provider)) = predicate {
+            let doc = provider.map_or_else(|| "a native predicate that always returns the supplied boolean".to_owned(), |p| format!("the native predicate `{p}`"));
+            source.insert_str(0, &format!("    /// Passes {doc} to the native method.\n"));
+        }
         Ok(Planned::Member(Box::new(super::Member {
             place: Place::Owned, owned_type: Some((self.owned_name(owner)?, self.owned_rust_type(owner))), owned_inputs: self.used_owned.take(),
-            requires_handle: false, name, rank: 0, path: modifier.path.clone(), source, mirrors: self.used.take(), requirements, tuples: self.tuples.take(),
+            requires_handle: false, name, rank: 0, path: path.clone(), source, mirrors: self.used.take(), requirements, tuples: self.tuples.take(),
         })))
     }
 

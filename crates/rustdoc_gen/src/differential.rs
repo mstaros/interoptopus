@@ -617,6 +617,23 @@ fn main() {
         let state = match result { Ok(Some(_)) => "some", Ok(None) => "none", Err(_) => "error" };
         println!("item_repo={state}");
     }
+    for mode in 0..6 {
+        use demo::builder::{Options, keeps_even, keeps_odd, pair_rule, zero_rule};
+        let mut left = Options::new().toggle(mode != 3);
+        let mut other = Options::new();
+        other.change_rule(keeps_odd);
+        match mode {
+            0 => left = left.choose_rule(|_| false, "go".into()),
+            1 => left = left.choose_rule(keeps_even, "go".into()),
+            2 => left.change_rule(|_| true),
+            3 | 4 => left.revise(|s| s.choose_rule(|_| false, "go".into())),
+            _ => left.transform(|s| s.choose_rule(keeps_even, "go".into())),
+        }
+        let saved: Vec<_> = [0,3,4].into_iter().map(|n| (u8::from(left.accepts(n)),u8::from(other.accepts(n)))).collect();
+        left.decide_empty(zero_rule); let zero=left.value(); left.decide_pair(pair_rule); let pair=left.value();
+        other.decide_empty(|| false); let no=other.value(); other.decide_pair(|_,_| false);
+        println!("stored={saved:?}/{zero}/{pair}/{no}/{}",other.value());
+    }
     let mut editable = demo::builder::Options::new();
     editable.revise(|s| s.toggle(true));
     println!("revise-skipped={}", editable.value());
@@ -1810,6 +1827,28 @@ static class Program
                 Console.WriteLine("item_repo=" + (child is null ? "none" : "some"));
             }
             catch (EnumException<Error>) { Console.WriteLine("item_repo=error"); }
+        }
+        for (int mode=0; mode<6; mode++) {
+            using var left=BuilderOptions.New();
+            using var other=BuilderOptions.New();
+            using var go=Encoding.UTF8.GetBytes("go").Slice();
+            left.Toggle(mode!=3);
+            other.ChangeRuleWithKeepsOdd();
+            switch(mode) {
+                case 0: left.ChooseRule(false,go); break;
+                case 1: left.ChooseRuleWithKeepsEven(go); break;
+                case 2: left.ChangeRule(true); break;
+                case 3: case 4: left.ReviseWithChooseRule(false,go); break;
+                default: left.TransformWithChooseRuleWithKeepsEven(go); break;
+            }
+            using var badPath=new byte[]{255}.Slice();
+            try { left.ChooseRule(false,badPath); throw new InvalidOperationException("invalid path accepted"); }
+            catch (EnumException<Error>) { }
+            var saved=string.Join(", ",new uint[]{0,3,4}.Select(n=>$"({(left.Accepts(n) ? 1 : 0)}, {(other.Accepts(n) ? 1 : 0)})"));
+            left.DecideEmptyWithZeroRule(); bool zero=left.Value(); left.DecidePairWithPairRule(); bool pair=left.Value();
+            other.DecideEmpty(false); bool no=other.Value(); other.DecidePair(false);
+            if(left.ChooseRuleWithKeepsOdd()!=83) throw new InvalidOperationException("native member collision");
+            Console.WriteLine($"stored=[{saved}]/{zero.ToString().ToLowerInvariant()}/{pair.ToString().ToLowerInvariant()}/{no.ToString().ToLowerInvariant()}/{((bool)other.Value()).ToString().ToLowerInvariant()}");
         }
         using (var editable = BuilderOptions.New())
         {

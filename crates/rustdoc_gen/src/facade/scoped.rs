@@ -64,7 +64,7 @@ fn single_argument(path: &Path, lifetime: impl Fn(&str) -> bool) -> Option<&Type
     result
 }
 
-fn closed(ty: &Type) -> bool {
+pub(super) fn closed(ty: &Type) -> bool {
     match ty {
         Type::Primitive(_) => true,
         Type::ResolvedPath(path) => plain_args(path).is_some_and(|args| args.iter().all(|arg| matches!(arg, GenericArg::Type(ty) if closed(ty)))),

@@ -1227,9 +1227,18 @@ pub mod builder {
     pub fn open(_: &(impl crate::Octets + ?Sized)) -> crate::Repo { crate::Repo }
     pub fn repo() -> &'static crate::Repo { &crate::Repo }
 
+    pub type Rule = for<'input> fn(&'input u32) -> bool;
+    pub fn keeps_even(value: &u32) -> bool { value.is_multiple_of(2) }
+    pub fn keeps_odd(value: &u32) -> bool { !value.is_multiple_of(2) }
+    pub fn static_rule(_: &'static u32) -> bool { true }
+    pub extern "C" fn foreign_rule(_: &u32) -> bool { true }
+    pub fn zero_rule() -> bool { true }
+    pub fn pair_rule(value: &u8, limit: u32) -> bool { u32::from(*value) < limit }
+
     #[derive(Clone, Default)]
     pub struct Options {
         value: bool,
+        rule: Option<Rule>,
     }
 
     impl Options {
@@ -1264,6 +1273,16 @@ pub mod builder {
 
         pub fn flipped(mut self) -> Self { self.value = !self.value; self }
         pub fn revise_with_flipped(&self) -> u32 { 83 }
+        pub fn choose_rule(mut self, previous: Rule, path: std::path::PathBuf) -> Self {
+            if path == std::path::Path::new("go") { self.rule = Some(previous); }
+            self
+        }
+        pub fn choose_rule_with_keeps_odd(&self) -> u32 { 83 }
+        pub fn change_rule(&mut self, rule: fn(&u32) -> bool) { self.rule = Some(rule); }
+        pub fn accepts(&self, value: u32) -> bool { self.rule.is_none_or(|f| f(&value)) }
+        pub fn decide_empty(&mut self, f: fn() -> bool) { self.value = f(); }
+        pub fn decide_pair(&mut self, f: fn(&u8, u32) -> bool) { self.value = f(&2, 7); }
+        pub fn foreign_pointer(&mut self, _: extern "C" fn(&u32) -> bool) {}
         pub fn inspect_once(&mut self, f: impl FnOnce(&Self) -> bool) { self.value = f(self); }
         pub fn copy_only(&mut self, f: impl FnOnce(Self) -> Self + Copy) { *self = f(std::mem::take(self)); }
 
@@ -3211,7 +3230,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (282, 222),
+            (293, 224),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3220,6 +3239,14 @@ impl Local {
             assert!(source.contains(&format!("pub fn {member}(")), "{member}");
         }
         assert_eq!(source.matches("pub fn revise_with_flipped(").count(), 1);
+        for name in ["choose_rule", "choose_rule_with_keeps_even", "change_rule_with_keeps_odd", "revise_with_choose_rule",
+            "transform_with_choose_rule_with_keeps_even", "decide_empty_with_zero_rule", "decide_pair_with_pair_rule"] {
+            assert!(source.contains(&format!("pub fn {name}(")), "{name}");
+        }
+        assert_eq!(source.matches("pub fn choose_rule_with_keeps_odd(").count(), 1);
+        for name in ["change_rule_with_static_rule", "change_rule_with_foreign_rule", "change_rule_with_zero_rule", "foreign_pointer", "revise_with_change_rule"] {
+            assert!(!source.contains(&format!("pub fn {name}(")), "{name}");
+        }
         for name in ["revise_with_toggle", "transform_with_flipped", "transform_with_from_path"] {
             assert!(source.contains(&format!("pub fn {name}(")), "{name}");
         }
@@ -3597,12 +3624,16 @@ impl Local {
         manifest.configuration.exclude_paths.clone_from(&previous_excludes);
         manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
             "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark", "demo::PlainInspection::number", "demo::SampleCounter::counter_read", "demo::SampleCounter::count_forward", "demo::SampleCounter::sample_label", "demo::SampleCounter::sample_pair"].map(str::to_owned));
-        manifest.configuration.exclude_paths.extend(["demo::builder::Options::toggle", "demo::builder::Options::transform"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::builder::Options::toggle", "demo::builder::Options::transform", "demo::builder::keeps_even"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
         analyze(&analysis).expect("recheck adapted visitors");
         generate(&request).expect("generate the remaining visits");
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(!filtered.contains("pub fn revise_with_toggle("));
+        assert!(!filtered.contains("pub fn choose_rule_with_keeps_even("));
+        assert!(!filtered.contains("pub fn revise_with_choose_rule_with_keeps_even("));
+        assert!(filtered.contains("pub fn choose_rule("));
+        assert!(filtered.contains("pub fn change_rule_with_keeps_odd("));
         assert!(!filtered.contains("pub fn transform_with_flipped("));
         assert!(filtered.contains("pub fn revise_with_from_path("));
         assert!(!filtered.contains("pub struct SampleCounterConfiguredScope"), "no eligible operation remains");
@@ -3636,7 +3667,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 240);
+        assert_eq!(generated.emitted, 251);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(!filtered.contains("predicate: Walk"));
         assert!(filtered.contains("pub fn demo_pair_view_score("));
