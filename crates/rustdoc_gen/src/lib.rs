@@ -1249,6 +1249,24 @@ pub mod builder {
             self.value
         }
 
+        pub fn revise(&mut self, update: impl FnOnce(Self) -> Self) {
+            if self.value { *self = update(std::mem::take(self)); }
+        }
+
+        pub fn transform<F>(&mut self, update: F) where F: FnOnce(Options) -> Options {
+            *self = update(std::mem::take(self));
+        }
+
+        pub fn from_path(mut self, state_: std::path::PathBuf, active: bool) -> Self {
+            self.value = active && state_ == std::path::Path::new("go");
+            self
+        }
+
+        pub fn flipped(mut self) -> Self { self.value = !self.value; self }
+        pub fn revise_with_flipped(&self) -> u32 { 83 }
+        pub fn inspect_once(&mut self, f: impl FnOnce(&Self) -> bool) { self.value = f(self); }
+        pub fn copy_only(&mut self, f: impl FnOnce(Self) -> Self + Copy) { *self = f(std::mem::take(self)); }
+
         pub fn defaults() -> &'static Self {
             static OPTIONS: std::sync::OnceLock<Options> = std::sync::OnceLock::new();
             OPTIONS.get_or_init(|| Self::new().toggle(true))
@@ -2987,6 +3005,8 @@ impl Local {
         assert_eq!(status("demo::OpaqueSortedValue::new"), Status::Unresolved);
         assert_eq!(status("demo::OpaqueSortedValue::increment"), Status::Unresolved);
         assert_eq!(status("demo::builder::Options::enable"), Status::Ready);
+        for method in ["revise", "transform"] { assert_eq!(status(&format!("demo::builder::Options::{method}")), Status::Ready); }
+        for method in ["inspect_once", "copy_only"] { assert_eq!(status(&format!("demo::builder::Options::{method}")), Status::Unresolved); }
         let shared_factory = manifest.items.iter().find(|item| item.path == "demo::Repo::shared_token").unwrap();
         assert_eq!(shared_factory.status, Status::Ready, "{:?}", shared_factory.reasons);
         assert_eq!(status("demo::optional_token"), Status::Ready);
@@ -3164,10 +3184,17 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (271, 216),
+            (276, 218),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        assert_eq!(source.matches("pub fn revise_with_flipped(").count(), 1);
+        for name in ["revise_with_toggle", "transform_with_flipped", "transform_with_from_path"] {
+            assert!(source.contains(&format!("pub fn {name}(")), "{name}");
+        }
+        for name in ["revise_with_keep_if", "inspect_once_with_toggle", "copy_only_with_toggle"] {
+            assert!(!source.contains(&format!("pub fn {name}(")), "{name}");
+        }
         for entry in ["seeded_counter_doubled", "checked_counter_doubled", "checked_counter_reversed"] {
             assert!(source.contains(&format!("pub fn repo_{entry}_scoped(")), "{entry}");
         }

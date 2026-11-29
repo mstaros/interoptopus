@@ -567,6 +567,14 @@ fn main() {
         let state = match result { Ok(Some(_)) => "some", Ok(None) => "none", Err(_) => "error" };
         println!("item_repo={state}");
     }
+    let mut editable = demo::builder::Options::new();
+    editable.revise(|s| s.toggle(true));
+    println!("revise-skipped={}", editable.value());
+    editable.transform(|s| s.from_path("go".into(), true));
+    println!("transform-pair={}", editable.value());
+    editable.revise(|s| s.toggle(false));
+    editable.transform(|s| s.flipped());
+    println!("revise-after={}/{}", editable.value(), editable.revise_with_flipped());
     for (present, fail) in [(false, false), (true, false), (true, true)] {
         let result = demo::builder::Options::new().toggle(present).into_optional_repo(fail);
         let state = match result { Ok(Some(_)) => "some", Ok(None) => "none", Err(_) => "error" };
@@ -1697,6 +1705,21 @@ static class Program
                 Console.WriteLine("item_repo=" + (child is null ? "none" : "some"));
             }
             catch (EnumException<Error>) { Console.WriteLine("item_repo=error"); }
+        }
+        using (var editable = BuilderOptions.New())
+        {
+            editable.ReviseWithToggle(true);
+            Console.WriteLine($"revise-skipped={((bool)editable.Value()).ToString().ToLowerInvariant()}");
+            using var go = Encoding.UTF8.GetBytes("go").Slice();
+            editable.TransformWithFromPath(go, true);
+            Console.WriteLine($"transform-pair={((bool)editable.Value()).ToString().ToLowerInvariant()}");
+            using var invalid = new byte[] { 255 }.Slice();
+            try { editable.ReviseWithFromPath(invalid, false); throw new InvalidOperationException("invalid path accepted"); }
+            catch (EnumException<Error>) { }
+            if (!editable.Value()) throw new InvalidOperationException("failed conversion changed the receiver");
+            editable.ReviseWithToggle(false);
+            editable.TransformWithFlipped();
+            Console.WriteLine($"revise-after={((bool)editable.Value()).ToString().ToLowerInvariant()}/{editable.ReviseWithFlipped()}");
         }
         foreach (var (present, fail) in new[] { (false, false), (true, false), (true, true) })
         {

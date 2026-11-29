@@ -10,6 +10,7 @@ use super::{
 pub enum Route {
     Terminal(Function),
     BuilderCallback(Function),
+    OwnedModifier(Function),
     Mutable { factory: Function, view: Option<Box<Function>>, end: Box<Function> },
     Summary { factory: Function, setter: Option<Box<Function>>, end: Box<Function> },
 }
@@ -293,24 +294,75 @@ fn callback_builder(f: &Function, classifier: &Classifier<'_>, renderer: &Render
         })).then_some(name)
 }
 
+/// A one-shot callback on an existing owned service may take and return that service's native value.
+fn owned_modifier(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> bool {
+    use rustdoc_types::{GenericArgs, GenericBound, TraitBoundModifier};
+
+    let Some(owner) = f.owner.as_deref() else { return false };
+    if f.receiver != Receiver::Exclusive || !f.scoped_receiver || f.deref_owner.is_some() || f.deprecated
+        || f.header.is_async || f.header.is_unsafe || f.has_other_bounds || !f.consts.is_empty()
+        || f.output.as_ref().is_some_and(|ty| !matches!(ty, Type::Tuple(items) if items.is_empty()))
+        || classifier.mapping(owner) != Some(Mapping::Owned) || !classifier.implementations().is_concrete_value(owner) { return false; }
+    let [(_, callback)] = f.params.as_slice() else { return false };
+    let bounds = match callback {
+        Type::ImplTrait(bounds) if f.generics.is_empty() => bounds,
+        Type::Generic(name) if f.generics.len() == 1 && f.generics.contains_key(name) => &f.generics[name],
+        _ => return false,
+    };
+    let [GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None }] = bounds.as_slice() else { return false };
+    let Some(GenericArgs::Parenthesized { inputs, output: Some(output) }) = trait_.args.as_deref() else { return false };
+    generic_params.is_empty() && renderer.path(trait_) == "core::ops::function::FnOnce"
+        && matches!(inputs.as_slice(), [ty] if native_owner(ty, owner, classifier, renderer))
+        && native_owner(output, owner, classifier, renderer)
+}
+
+fn native_owner(ty: &Type, owner: &str, classifier: &Classifier<'_>, renderer: &Renderer) -> bool {
+    match classifier.resolve_type(ty) {
+        Type::Generic(name) => name == "Self",
+        Type::ResolvedPath(path) => renderer.path(&path) == owner && matches!(plain_args(&path), Some([])),
+        _ => false,
+    }
+}
+
+/// Convert data before entering the native modifier. Its callback can move each argument once.
+fn owned_capture(conv: &Conv) -> bool {
+    match conv {
+        Conv::Boxed(inner) | Conv::Option(inner) | Conv::Slice { element: inner, borrowed: false } => owned_capture(inner),
+        _ => factory_argument(conv) || matches!(conv, Conv::Parse { borrowed: false, .. } | Conv::Path { borrowed: false }
+            | Conv::Range { borrowed: false } | Conv::BytesFrom { owned: true, borrowed: false }),
+    }
+}
+
 fn infer_builder_callbacks(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision],
     methods: &BTreeMap<&str, Vec<&Function>>) {
     let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
     let emitter = Emitter::new(&context);
     let mut candidates = BTreeMap::<_, Vec<_>>::new();
+    let mut consider = |declared: &Function, route: Route| {
+        if emitter.callable_member(declared).is_none()
+            && let Ok(Planned::Member(m)) = emitter.terminal_member(declared, &route)
+            && m.place == Place::Owned && m.path == declared.path && let Some((owner, _)) = &m.owned_type {
+            let name = pascal(&format!("{}_{}", native_service_prefix(owner), m.name));
+            candidates.entry(name).or_default().push((declared.path.clone(), route));
+        }
+    };
     for factory in methods.values().flatten().copied() {
+        if owned_modifier(factory, classifier, renderer) {
+            let owner = factory.owner.as_deref().expect("owned modifier has an owner");
+            for &setter in &methods[owner] {
+                if setter.dependency_builder_candidate() && setter.deref_owner.is_none() && !setter.has_other_bounds && setter.consts.is_empty()
+                    && setter.output.as_ref().is_some_and(|ty| native_owner(ty, owner, classifier, renderer))
+                    && emitter.callable_member(setter).is_some() {
+                    consider(factory, Route::OwnedModifier(setter.clone()));
+                }
+            }
+        }
         let Some(builder) = callback_builder(factory, classifier, renderer) else { continue };
         let setters = methods.get(builder.as_str()).into_iter().flatten().copied().filter(|f|
             f.dependency_builder_candidate() && f.deref_owner.is_none() && !f.has_other_bounds && f.generics.is_empty() && f.consts.is_empty()
             && f.params.len() <= 1 && matches!(&f.output, Some(Type::Generic(n)) if n == "Self"));
         for declared in std::iter::once(factory).chain(setters) {
-            if emitter.callable_member(declared).is_some() { continue; }
-            let route = Route::BuilderCallback(factory.clone());
-            if let Ok(Planned::Member(m)) = emitter.terminal_member(declared, &route)
-                && m.place == Place::Owned && m.path == declared.path && let Some((owner, _)) = &m.owned_type {
-                let name = pascal(&format!("{}_{}", native_service_prefix(owner), m.name));
-                candidates.entry(name).or_default().push((declared.path.clone(), route));
-            }
+            consider(declared, Route::BuilderCallback(factory.clone()));
         }
     }
     if candidates.is_empty() { return; }
@@ -363,6 +415,7 @@ pub(super) fn query_argument(conv: &Conv) -> bool {
 impl Emitter<'_> {
     pub(super) fn terminal_member(&self, declared: &Function, route: &Route) -> Result<Planned, String> {
         match route {
+            Route::OwnedModifier(setter) => self.owned_modifier_member(declared, setter),
             Route::BuilderCallback(factory) => self.plan_member(factory, Some(Continuation::BuilderCallback((declared.path != factory.path).then_some(declared)))),
             Route::Terminal(factory) => self.plan_member(factory, Some(Continuation::Terminal(declared))),
             Route::Summary { factory, setter, end } => self.plan_member(factory, Some(Continuation::Summary {
@@ -372,6 +425,36 @@ impl Emitter<'_> {
                 view: view.as_deref(), edit: (declared.path != end.path).then_some(declared), end,
             })),
         }
+    }
+
+    fn owned_modifier_member(&self, modifier: &Function, setter: &Function) -> Result<Planned, String> {
+        self.reset();
+        let owner = setter.owner.as_deref().ok_or("the builder needs an owned receiver")?;
+        let lowered = self.context.classifier.transparent(setter);
+        let mut params = vec!["&mut self".to_owned()];
+        let mut setup = Vec::new();
+        let mut args = Vec::new();
+        for (i, (param, ty)) in lowered.params.iter().enumerate() {
+            let param = parameter_name(param, i);
+            let input = self.parameter(&lowered, i, &param, ty)?;
+            if !owned_capture(&input.conv) { return Err("the modifier needs an independently owned builder argument".into()); }
+            params.push(format!("{param}: {}", input.ffi));
+            let value = argument(&param, &input.conv, "", "", &mut setup);
+            if value != param { setup.push(format!("let {param} = {value};")); }
+            args.push(param);
+        }
+        let state = fresh_parameter(setter, "state_".into(), &[]);
+        let call = format!("self.inner.as_mut().expect(\"owned Rust object already consumed\").{}(move |{state}| {state}.{}({}))",
+            raw(&modifier.name), raw(&setter.name), args.join(", "));
+        let step = setter.name.trim_start_matches("r#");
+        let join = if step.split('_').next() == Some("with") { "_" } else { "_with_" };
+        let name = super::escaped(&format!("{}{join}{step}", modifier.name.trim_start_matches("r#")));
+        let requirements = self.requirements.take();
+        let source = super::wrapper(Place::Owned, &modifier.path, &name, &params, "()", &[], &setup, &call, &requirements);
+        Ok(Planned::Member(Box::new(super::Member {
+            place: Place::Owned, owned_type: Some((self.owned_name(owner)?, self.owned_rust_type(owner))), owned_inputs: self.used_owned.take(),
+            requires_handle: false, name, rank: 0, path: modifier.path.clone(), source, mirrors: self.used.take(), requirements, tuples: self.tuples.take(),
+        })))
     }
 
     pub(super) fn builder_callback_argument(&self, factory: &Function, setter: Option<&Function>, capture: &str,
