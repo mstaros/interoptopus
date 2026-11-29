@@ -498,6 +498,7 @@ fn classifier_for<'a>(
     facade::infer_keyed_builder_reads(&mut classifier, renderer, functions, decisions);
     facade::infer_walk_keys(&mut classifier, renderer, functions, decisions);
     facade::terminal::infer_mutable(&mut classifier, renderer, functions, decisions);
+    facade::scoped::infer_configured(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -1043,6 +1044,26 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
 "#;
 
     const OWNED_DEMO: &str = r#"
+#[derive(Clone)]
+pub struct SampleCounter(std::cell::Cell<i32>);
+
+pub fn seeded_counter(seed: i32) -> SampleCounter { SampleCounter(std::cell::Cell::new(seed)) }
+pub fn checked_counter(seed: i32) -> std::io::Result<Option<SampleCounter>> {
+    match seed { -2 => Err(std::io::Error::other("invalid seed")), -1 => Ok(None), _ => Ok(Some(seeded_counter(seed))) }
+}
+impl SampleCounter {
+    pub fn doubled(self) -> Self { self.0.set(self.0.get().wrapping_mul(2)); self }
+    pub fn reversed(self) -> Self { self.0.set(self.0.get().wrapping_neg()); self }
+    pub fn counter_read(&self) -> i32 { self.0.get() }
+    pub fn count_forward(&self, amount: i32) -> std::io::Result<i32> {
+        self.0.set(self.0.get().wrapping_add(amount));
+        if amount < 0 { Err(std::io::Error::other("negative adjustment")) } else { Ok(self.0.get()) }
+    }
+    pub fn borrowed_counter(&self) -> &Self { self }
+}
+// Preserve an existing service method whose name collides with a factory/builder pair.
+impl Repo { pub fn seeded_counter_reversed_scoped(&self) -> i32 { 99 } }
+
 impl Item<'_> {
     pub fn sample(&self, slot: bool) -> Option<&Bits> { slot.then_some(&self.observed) }
     pub fn default_sample(&self) -> Option<&Bits> { Some(&self.observed) }
@@ -2829,7 +2850,9 @@ impl Local {
                 .expect("cargo runs")
                 .success()
         };
-        assert!(cargo(&["generate-lockfile", "--offline"]));
+        // Start the isolated fixture with the workspace's versions for the pinned compiler.
+        fs::copy(core.join("../../Cargo.lock"), root.join("Cargo.lock")).expect("copy workspace dependency versions");
+        assert!(cargo(&["fetch", "--offline"]));
         let extracted = extract(&ExtractRequest {
             workspace_manifest: root.join("Cargo.toml"),
             root_crate: "demo".to_owned(),
@@ -2841,7 +2864,7 @@ impl Local {
         .expect("the workspace is documented");
         let manifest_path = root.join("manifest.json");
         let configuration =
-            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned", "demo_gauges::SampleBytes": "bytes"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags", "demo::gauges::Calibration::suppressed", "demo_gauges::Mark::hidden_sample", "demo_gauges::Reading::hidden_value", "demo::gauges::Reading::ignored_value", "demo::Item::default_sample"], "rust_output": "facade/src/generated"}}"#;
+            r#"{"configuration": {"type_map": {"demo::Repo": "handle", "demo::SampleCounter": "handle", "demo::Name": "string", "demo::schema::Key": "bytes", "demo::Bits": {"custom": {"ffi": "u32", "into_rust": "bits", "into_ffi": "bits_out"}}, "demo::Config": {"keyed": {"handle": "demo::Repo", "rebuild": "{handle}.config()"}}, "demo::Item": {"keyed": {"handle": "demo::Repo", "key": "u32", "rebuild": "{handle}.find({key}).ok_or(\"unknown item\")", "fallible": true, "key_of": "{value}.id()"}}, "demo::builder::Options": "owned", "demo_gauges::SampleBytes": "bytes"}, "vector_helpers": "generated", "exclude_paths": ["demo::schema", "demo::flags", "demo::gauges::Calibration::suppressed", "demo_gauges::Mark::hidden_sample", "demo_gauges::Reading::hidden_value", "demo::gauges::Reading::ignored_value", "demo::Item::default_sample"], "rust_output": "facade/src/generated"}}"#;
         fs::write(&manifest_path, configuration).expect("the manifest can be written");
         let rustdoc_json = extracted.crates[0].json.clone();
         let deps: Vec<_> = extracted.crates.iter().skip(1).map(|c| c.json.clone()).collect();
@@ -3130,10 +3153,16 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (260, 215),
+            (267, 216),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
+        for entry in ["seeded_counter_doubled", "checked_counter_doubled", "checked_counter_reversed"] {
+            assert!(source.contains(&format!("pub fn repo_{entry}_scoped(")), "{entry}");
+        }
+        assert!(!source.contains("pub fn repo_seeded_counter_reversed_scoped("));
+        assert!(!source.contains("borrowed_counter_doubled_scoped("));
+        assert_eq!(source.matches("pub struct SampleCounterConfiguredScope {").count(), 1);
         for method in ["forward", "reverse"] {
             assert!(source.contains(&format!("pub fn item_survey_{method}_with_journal(")));
         }
@@ -3439,11 +3468,15 @@ impl Local {
         manifest.configuration.exclude_paths.push("demo::Shelf::backwards".into());
         manifest.configuration.exclude_paths.push("demo::Journal::rows".into());
         manifest.configuration.exclude_paths.push("demo::Item::sample".into());
-        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from", "demo::Branch::select", "demo::EitherBuffer::mark", "demo::Worksheet::contains_mark", "demo::PairView::score", "demo::PairView::into_event"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Worksheet::choose", "demo::Item::worksheet", "demo::Worksheet::marks_from", "demo::Branch::select", "demo::EitherBuffer::mark", "demo::Worksheet::contains_mark", "demo::PairView::score", "demo::PairView::into_event", "demo::SampleCounter::doubled", "demo::SampleCounter::counter_read"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one walk builder");
         analyze(&analysis).expect("analyze the remaining builders");
         generate(&request).expect("emit the remaining builders");
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
+        assert!(!filtered.contains("checked_counter_doubled_scoped("));
+        assert!(!filtered.contains("sample_counter_configured_scope_counter_read("));
+        assert!(filtered.contains("pub fn repo_checked_counter_reversed_scoped("));
+        assert!(filtered.contains("pub fn sample_counter_configured_scope_count_forward("));
         assert!(!filtered.contains("pub fn visit_catalog_for_backwards_read_all_into_contents("));
         assert!(filtered.contains("pub fn visit_catalog_for_omit_read_all_into_contents("));
         assert!(filtered.contains("pub fn visit_catalog_for_read_all_into_contents("));
@@ -3474,11 +3507,12 @@ impl Local {
         assert!(filtered.contains("pub fn item_survey_reserved_with_journal("));
         manifest.configuration.exclude_paths.clone_from(&previous_excludes);
         manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
-            "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark", "demo::PlainInspection::number"].map(str::to_owned));
+            "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark", "demo::PlainInspection::number", "demo::SampleCounter::counter_read", "demo::SampleCounter::count_forward"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
         analyze(&analysis).expect("recheck adapted visitors");
         generate(&request).expect("generate the remaining visits");
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
+        assert!(!filtered.contains("pub struct SampleCounterConfiguredScope"), "no eligible operation remains");
         for name in ["rows_tail", "matching"] { assert!(filtered.contains(&format!("pub fn visit_shelf_{name}("))); }
         for name in ["fragile_tail", "matching_tail"] { assert!(!filtered.contains(&format!("pub fn visit_shelf_{name}("))); }
         assert!(filtered.contains("pub fn visit_tape_latest("));
@@ -3503,17 +3537,21 @@ impl Local {
             assert!(!filtered.contains(&format!("pub fn {name}(")));
         }
         manifest.configuration.exclude_paths = previous_excludes;
-        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all", "demo::Item::survey", "demo::Repo::worksheet", "demo::Item::worksheet", "demo::Item::review_branch"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all", "demo::Item::survey", "demo::Repo::worksheet", "demo::Item::worksheet", "demo::Item::review_branch", "demo::checked_counter", "demo::seeded_counter"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 228);
+        assert_eq!(generated.emitted, 231);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(filtered.contains("pub fn demo_pair_view_score("));
         assert!(filtered.contains("pub fn demo_pair_view_into_event("));
         assert!(!filtered.contains("pub fn item_review_branch_with_mark("));
         assert!(filtered.contains("pub fn item_review_branch_with_reserved("));
+        assert!(!filtered.contains("pub struct SampleCounterConfiguredScope"), "a borrowed result cannot start a configured scope");
         let mut manifest = Manifest::read(&manifest_path).expect("read the factory control");
+        for builder in ["doubled", "reversed"] {
+            assert!(manifest.items.iter().any(|i| i.path == format!("demo::SampleCounter::{builder}") && i.status == Status::Unresolved));
+        }
         for step in ["choose", "adopt", "reserved", "seal", "contains_mark", "remaining", "trace"] {
             assert!(manifest.items.iter().any(|i| i.path == format!("demo::Worksheet::{step}") && i.status == Status::Unresolved));
         }
@@ -3910,6 +3948,10 @@ fn scoped_services_have_independent_storage_and_drop_their_payload_once() {
     drop(second);
     assert_eq!(DROPS.get(), before + 2);
 }
+
+// Converting through this holder deliberately loses the native counter state.
+impl From<demo::SampleCounter> for Repo { fn from(_: demo::SampleCounter) -> Self { Self(demo::Repo) } }
+impl Repo { pub fn sample_counter(&self) -> demo::SampleCounter { demo::seeded_counter(0) } }
 
 impl From<demo::Repo> for Repo {
     fn from(repo: demo::Repo) -> Self {

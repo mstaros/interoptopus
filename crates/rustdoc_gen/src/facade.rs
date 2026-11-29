@@ -1278,6 +1278,7 @@ fn service_name(classifier: &Classifier<'_>) -> String {
 enum Continuation<'a> {
     Visit { method: &'a str, projection: Option<&'a str>, payload: &'a Type, builder: Option<&'a Function>, keys: Option<(WalkKeys, &'a Function)> },
     Terminal(&'a Function),
+    Configured { builder: &'a Function, group: &'a str },
     BuilderCallback(Option<&'a Function>),
     Summary { configure: Option<(&'a Function, &'a Function)>, end: &'a Function },
     MutableTerminal { view: Option<&'a Function>, edit: Option<&'a Function>, end: &'a Function },
@@ -1443,7 +1444,7 @@ impl Emitter<'_> {
     }
 
     fn scope_identity_field(&self, place: Place) -> &'static str {
-        if place == Place::Service && !self.context.classifier.scopes.is_empty() { ", _scope_identity: std::default::Default::default()" } else { "" }
+        if place == Place::Service && self.uses_service_scopes() { ", _scope_identity: std::default::Default::default()" } else { "" }
     }
 
     fn mapping(&self, canonical: &str) -> Option<Mapping> {
@@ -1778,6 +1779,10 @@ impl Emitter<'_> {
         })
     }
 
+    fn uses_service_scopes(&self) -> bool {
+        self.context.classifier.scopes.values().any(scoped::Method::uses_service_identity)
+    }
+
     /// Already emitted service roots and reserved native names, including secondary wrappers.
     fn prior_service_names(&self, functions: &[Function], decisions: &[Decision]) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
         let (items, _) = crate::manifest::items(functions, self.context.renderer, |f, kind| crate::facade_verdict(f, self.context, kind), decisions);
@@ -1801,12 +1806,17 @@ impl Emitter<'_> {
         let mut members = Vec::new();
         let mut insert = |f: &Function, plan: Result<Planned, String>| -> Result<(), (String, String)> {
             if let Planned::Member(member) = plan.map_err(|why| (f.path.clone(), why))?
-                && reserved.insert(format!("{}_{}", native_service_prefix(member.owned_type.as_ref().map_or(self.service.as_str(), |(n, _)| n.as_str())), member.name)) {
+                && reserved.insert(if member.place == Place::Free { member.name.clone() } else {
+                    format!("{}_{}", native_service_prefix(member.owned_type.as_ref().map_or(self.service.as_str(), |(n, _)| n.as_str())), member.name)
+                }) {
                 members.push(*member);
             }
             Ok(())
         };
         for f in functions {
+            if let Some(scope) = self.context.classifier.scopes.get(&f.path) {
+                for (factory, route) in scope.additional_factories(f) { insert(f, self.plan_member(factory, Some(route)))?; }
+            }
             for visit in self.context.classifier.platform_visits.get(&f.path).into_iter().flatten().skip(1) {
                 insert(f, self.visit_member(f, visit))?;
             }
@@ -1993,6 +2003,7 @@ impl Emitter<'_> {
         let mutable_end = match continuation { Some(Continuation::MutableTerminal { view, edit, end }) => Some((view, edit, end)), _ => None };
         let builder_callback = match continuation { Some(Continuation::BuilderCallback(setter)) => Some(setter), _ => None };
         let summary = match continuation { Some(Continuation::Summary { configure, end }) => Some((configure, end)), _ => None };
+        let configured = match continuation { Some(Continuation::Configured { builder, group }) => Some((builder, group)), _ => None };
         let terminal = match continuation { Some(Continuation::Terminal(method)) => Some(method), _ => None };
         let query = terminal.is_some_and(|end| end.receiver != Receiver::Value);
         let builder_read = match continuation { Some(Continuation::BuilderRead { builder, input }) => Some((builder, input)), _ => None };
@@ -2232,13 +2243,33 @@ impl Emitter<'_> {
             }
         };
         let (place, name, receiver, returns, value) = if let Some(result) = constructor {
-            self.requirements.borrow_mut().cloned_result = result.cloned;
-            let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service), self.scope_identity_field(Place::Service));
             let member_name = if uses_record_input && rank == 2 {
                 format!("{}_{}", snake(last_segment(owner.expect("a secondary constructor has an owner"))), member_name)
             } else { member_name };
             let name = if secondary_factory || result.optional || result.cloned { factory_name(member_name, &self.service) } else { member_name };
-            (Place::Service, escaped(&name), "", returns.to_owned(), holder)
+            if let Some((builder, group)) = configured {
+                let public = builder.owner_public.as_deref().ok_or("configured handle has no public type")?;
+                let callback = fresh_parameter(function, "callback".into(), &declarations.iter().filter_map(|d| d.split_once(':').map(|(n, _)| n)).collect::<Vec<_>>());
+                for decl in &mut declarations {
+                    if let Some(param) = decl.strip_suffix(": &Self") { *decl = format!("{param}: &{}", self.service); }
+                }
+                declarations.push(format!("{callback}: {}Callback", scoped::scope_name(group)));
+                let value = if result.fallible { format!("{call}.map_err(runtime::error)?") } else { call };
+                let method = raw(&builder.name);
+                let run = |v: &str| format!("scoped_{group}::run(&mut {v}.{method}(), {callback})?");
+                let (returns, value) = if result.optional {
+                    ("bool", format!("match {value} {{ Some(value) => {{ {}; true }}, None => false }}", run("value")))
+                } else { ("()", run(&value)) };
+                self.requirements.borrow_mut().scope = Some(scoped::Part::Configured {
+                    group: group.into(), native: rust_path(public), factory: declared.path.clone(), optional: result.optional,
+                });
+                let name = format!("{}_{}_{}_scoped", native_service_prefix(&self.service), name.trim_end_matches('_'), builder.name.trim_start_matches("r#"));
+                (Place::Free, name, "", returns.into(), value)
+            } else {
+                self.requirements.borrow_mut().cloned_result = result.cloned;
+                let (returns, holder) = result.wrap(&call, &format!("runtime::{}::from", self.service), self.scope_identity_field(Place::Service));
+                (Place::Service, escaped(&name), "", returns.to_owned(), holder)
+            }
         } else if let Some((destination, _, result)) = &owned_constructor {
             self.requirements.borrow_mut().cloned_result = result.cloned;
             let (returns, holder) = result.wrap(&call, "Some", "");
@@ -2323,7 +2354,7 @@ impl Emitter<'_> {
         if !receiver.is_empty() {
             parameters.insert(0, receiver.to_owned());
         }
-        let path = &builder_callback.flatten().or_else(|| summary.map(|(configure, end)| configure.map_or(end, |(method, _)| method))).or_else(|| mutable_end.map(|(_, edit, end)| edit.unwrap_or(end))).or_else(|| keys.map(|(_, getter)| getter)).or(builder).or(terminal).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
+        let path = &builder_callback.flatten().or_else(|| summary.map(|(configure, end)| configure.map_or(end, |(method, _)| method))).or_else(|| mutable_end.map(|(_, edit, end)| edit.unwrap_or(end))).or_else(|| keys.map(|(_, getter)| getter)).or(builder).or(terminal).or_else(|| configured.map(|(b, _)| b)).or_else(|| recorded.map(|(method, _)| method)).or_else(|| builder_read.map(|(method, _)| method)).unwrap_or(function).path;
         let value = if let Some((call, _)) = &enum_query { format!("{call} Ok({value}))?") } else { value };
         let mut source = wrapper(place, path, &name, &parameters, &returns, &consuming, &setup, &value, &self.requirements.borrow());
         if let Some(setter) = builder_callback {
@@ -2357,12 +2388,12 @@ impl Emitter<'_> {
         }
         let (mirrors, requirements, tuples) = (self.used.take(), self.requirements.take(), self.tuples.take());
         // A newly service-bound function yields its name to any pre-existing service member.
-        let rank = if enum_query.is_some() { 37 } else if query { 36 } else if builder_callback.is_some() { 35 } else if summary.is_some() { 34 } else if mutable_end.is_some() { 33 } else if keys.is_some() { 32 } else if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
+        let rank = if configured.is_some() { 38 } else if enum_query.is_some() { 37 } else if query { 36 } else if builder_callback.is_some() { 35 } else if summary.is_some() { 34 } else if mutable_end.is_some() { 33 } else if keys.is_some() { 32 } else if builder_read.is_some() { 31 } else if recorded.is_some() { 30 } else if terminal.is_some() { 28 } else if visiting { 25 } else if factory_handle.is_some() || terminal_move { 24 } else if uses_record_input { 23 } else if secondary_factory { 16 }
             else if constructor.is_some_and(|result| result.optional) { 8 }
             else if rebuilt_factory { 7 }
             else if takes_keyed && !method { 6 }
             else { rank };
-        let requires_handle = rebuilt_factory || enum_query.as_ref().is_some_and(|(_, docs)| !docs.is_empty());
+        let requires_handle = rebuilt_factory || (configured.is_some() && method) || enum_query.as_ref().is_some_and(|(_, docs)| !docs.is_empty());
         if let Some((_, docs)) = enum_query { source.insert_str(0, &docs); }
         Ok(Planned::Member(Box::new(Member { place, owned_type: owned_constructor.map(|(name, rust_type, _)| (name, rust_type)), owned_inputs: self.used_owned.take(), requires_handle, name, rank, path: path.clone(), source, mirrors, requirements, tuples })))
     }
@@ -3798,6 +3829,13 @@ impl Emitter<'_> {
             out.push_str(&types);
             scoped_sources.insert(&member.path, source);
         }
+        let groups: BTreeMap<_, _> = members.iter().filter_map(|m| match &m.requirements.scope {
+            Some(scoped::Part::Configured { group, native, .. }) => Some((group, native)), _ => None,
+        }).collect();
+        for (group, native) in groups {
+            let (types, _) = scoped::dispatch(group, members, Some(native)).map_err(|why| (group.clone(), why))?;
+            out.push_str(&types);
+        }
         let visitors: BTreeSet<_> = members.iter().filter_map(|member| member.requirements.visitor.as_ref()).collect();
         if !visitors.is_empty() { out.push_str(VISIT_ITEMS); }
         for (callback, token) in visitors {
@@ -3829,7 +3867,7 @@ impl Emitter<'_> {
             let _ = writeln!(out, "#[ffi(service)]");
             let _ = writeln!(out, "pub struct {} {{", self.service);
             let _ = writeln!(out, "    inner: runtime::{},", self.service);
-            if !self.context.classifier.scopes.is_empty() {
+            if self.uses_service_scopes() {
                 let _ = writeln!(out, "    // Scope tokens compare service addresses. Distinct live handles need distinct storage.");
                 let _ = writeln!(out, "    _scope_identity: [u8; (std::mem::size_of::<runtime::{}>() == 0) as usize],", self.service);
             }
@@ -3965,6 +4003,13 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
         }
         Some(scoped::Part::Factory { .. }) => {
             let _ = writeln!(source, "{indent}/// The callback can reuse its workspace on this service and thread until it returns.");
+        }
+        Some(scoped::Part::Configured { factory, optional, .. }) => {
+            let _ = writeln!(source, "{indent}/// Applies this builder to the owned result of `{factory}` and lends it for the synchronous callback.");
+            if *optional { let _ = writeln!(source, "{indent}/// Returns true when the factory supplied a value and the callback ran."); }
+        }
+        Some(scoped::Part::Operation { .. }) if place == Place::Free => {
+            let _ = writeln!(source, "{indent}/// Requires this thread's active configured scope token.");
         }
         Some(scoped::Part::Operation { .. }) => {
             let _ = writeln!(source, "{indent}/// Requires the active workspace token from this service's callback.");

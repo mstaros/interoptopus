@@ -15,15 +15,29 @@ enum Kind {
     Argument(usize),
     View { result: FactoryResult, readers: Vec<Function> },
     Reader,
+    Configured { factories: Vec<Function>, operations: Vec<Function> },
+    ConfiguredOp,
 }
 
 impl Method {
+    pub(super) fn uses_service_identity(&self) -> bool {
+        !matches!(self.kind, Kind::Configured { .. } | Kind::ConfiguredOp)
+    }
+
+    pub(super) fn additional_factories<'a>(&'a self, builder: &'a Function) -> impl Iterator<Item = (&'a Function, Continuation<'a>)> {
+        let factories = match &self.kind { Kind::Configured { factories, .. } => factories.as_slice(), _ => &[] };
+        factories.iter().skip(1).map(move |factory| (factory, Continuation::Configured { builder, group: &self.factory }))
+    }
+
     /// Ordinary conversions for every argument except the workspace itself.
     pub(crate) fn projected(&self, declared: &Function) -> Function {
         let mut f = declared.clone();
-        if let Kind::Argument(index) = self.kind {
+        if matches!(self.kind, Kind::Configured { .. }) {
+            f.receiver = Receiver::None;
+            f.output = None;
+        } else if let Kind::Argument(index) = self.kind {
             f.params[index].1 = Type::Primitive("usize".into());
-        } else if !matches!(self.kind, Kind::Reader) {
+        } else if !matches!(self.kind, Kind::Reader | Kind::ConfiguredOp) {
             f.generics.clear();
             f.output = None;
             if let Some((_, Type::ResolvedPath(option))) = f.params.first_mut()
@@ -166,7 +180,7 @@ pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[
     classifier.scopes = selected;
 }
 
-fn scope_name(factory: &str) -> String { format!("{}Scope", pascal(factory)) }
+pub(super) fn scope_name(factory: &str) -> String { format!("{}Scope", pascal(factory)) }
 
 /// The factory returns the mapped view itself and can lend only its own call-scoped receiver.
 fn view_result(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<(String, FactoryResult)> {
@@ -240,11 +254,96 @@ pub fn infer_views(classifier: &mut Classifier<'_>, renderer: &Renderer, functio
     classifier.scopes.extend(selected);
 }
 
+/// Keep the owned result of a factory and a consuming builder on the callback's stack.
+pub fn infer_configured(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
+    let decided: BTreeSet<_> = decisions.iter().map(|d| d.path.as_str()).collect();
+    let allowed = |f: &&Function| !f.deprecated && !f.header.is_async && !f.header.is_unsafe && f.deref_owner.is_none()
+        && !decided.contains(f.path.as_str()) && !classifier.excludes(&f.path)
+        && !f.owner.as_ref().is_some_and(|p| classifier.excludes(&format!("{p}::{}", f.name)));
+    let methods: Vec<_> = functions.iter().filter(allowed).collect();
+    let context = Context { renderer, classifier, runtime: "", provenance: "", vector_helpers: VectorHelpers::Manual };
+    let facts = classifier.implementations();
+    let mut builders = BTreeMap::<&str, Vec<&Function>>::new();
+    for &f in &methods {
+        let Some(owner) = f.owner.as_deref() else { continue };
+        if f.dependency_builder_candidate() && f.params.is_empty() && f.generics.is_empty() && f.consts.is_empty() && !f.has_other_bounds
+            && classifier.mapping(owner) == Some(Mapping::Handle) && facts.is_concrete_value(owner)
+            && f.output.as_ref().is_some_and(|ty| match classifier.resolve_type(ty) {
+                Type::Generic(name) => name == "Self",
+                Type::ResolvedPath(p) => matches!(plain_args(&p), Some([])) && renderer.path(&p) == owner,
+                _ => false,
+            }) && verdict(f, &context).class != Class::Automatic { builders.entry(owner).or_default().push(f); }
+    }
+    if builders.is_empty() { return; }
+    let emitter = Emitter::new(&context);
+    let Some((available, mut reserved)) = emitter.prior_service_names(functions, decisions) else { return };
+    let mut selected = BTreeMap::new();
+    let mut entries = BTreeMap::<_, Vec<_>>::new();
+    for (owner, steps) in &builders {
+        let Some(public) = facts.concrete_public_path(owner) else { continue };
+        let type_name = snake(last_segment(&public));
+        let group = format!("{type_name}_configured");
+        let scope = scope_name(&group);
+        if scope == emitter.service || format!("{scope}Callback") == emitter.service || classifier.claims_type_name(&scope) || classifier.claims_type_name(&format!("{scope}Callback"))
+            || classifier.scopes.values().any(|m| scope_name(&m.factory) == scope)
+            || builders.keys().filter_map(|k| facts.concrete_public_path(k)).filter(|p| snake(last_segment(p)) == type_name).count() != 1 { continue; }
+        let op = Method { factory: group.clone(), kind: Kind::ConfiguredOp };
+        let mut operations = BTreeMap::<_, Vec<_>>::new();
+        for &f in &methods {
+            if f.owner.as_deref() != Some(*owner) || !matches!(f.receiver, Receiver::Shared | Receiver::Exclusive) || !f.scoped_receiver
+                || f.has_other_bounds || !f.generics.is_empty() || !f.consts.is_empty() || !available.contains(&f.path)
+                || !f.params.iter().all(|(_, t)| call_input_with(t, &f.local_lifetimes) && call_input_with(&classifier.resolve_type(t), &f.local_lifetimes)) { continue; }
+            if let Ok(Planned::Member(member)) = emitter.scoped_member(f, &op) {
+                let symbol = pascal(&member.name);
+                if !reserved.contains(&symbol) { operations.entry(symbol).or_default().push(f); }
+            }
+        }
+        let operations: Vec<_> = operations.into_iter().filter_map(|(symbol, group)| {
+            let [operation] = group.as_slice() else { return None };
+            reserved.insert(symbol);
+            Some((*operation).clone())
+        }).collect();
+        if operations.is_empty() { continue; }
+        for &factory in &methods {
+            if !matches!(factory.receiver, Receiver::None | Receiver::Shared) || !available.contains(&factory.path)
+                || (factory.receiver == Receiver::Shared && !factory.scoped_receiver) { continue; }
+            let Some(output) = factory.output.as_ref().map(|t| classifier.resolve_type(t)) else { continue };
+            if owned_target(&output, factory.owner.as_deref(), renderer).is_none_or(|(target, _)| target != *owner) { continue; }
+            for &builder in steps {
+                let route = Continuation::Configured { builder, group: &group };
+                if let Ok(Planned::Member(member)) = emitter.plan_member(factory, Some(route))
+                    && matches!(member.requirements.scope, Some(Part::Configured { .. })) && member.path == builder.path {
+                    let symbol = pascal(&member.name);
+                    if !reserved.contains(&symbol) { entries.entry(symbol).or_default().push((builder, factory)); }
+                }
+            }
+        }
+        for builder in steps {
+            selected.insert(builder.path.clone(), Method { factory: group.clone(), kind: Kind::Configured {
+                factories: Vec::new(), operations: operations.clone(),
+            } });
+        }
+    }
+    for (symbol, pair) in entries {
+        if !reserved.contains(&symbol) && let [(builder, factory)] = pair.as_slice() && let Some(Method { kind: Kind::Configured { factories, .. }, .. }) = selected.get_mut(&builder.path) {
+            factories.push((*factory).clone());
+        }
+    }
+    selected.retain(|_, m| matches!(&m.kind, Kind::Configured { factories, .. } if !factories.is_empty()));
+    classifier.scopes.extend(selected);
+}
+
 pub(super) fn view_readers(emitter: &Emitter<'_>, members: &[&Member]) -> Result<Vec<Member>, (String, String)> {
     let mut operations = Vec::new();
+    let mut configured = BTreeSet::new();
     for member in members {
-        let Some(Method { factory, kind: Kind::View { readers, .. } }) = emitter.context.classifier.scopes.get(&member.path) else { continue };
-        let method = Method { factory: factory.clone(), kind: Kind::Reader };
+        let Some(scope) = emitter.context.classifier.scopes.get(&member.path) else { continue };
+        let (readers, kind) = match &scope.kind {
+            Kind::View { readers, .. } => (readers, Kind::Reader),
+            Kind::Configured { operations, .. } if configured.insert(&scope.factory) => (operations, Kind::ConfiguredOp),
+            _ => continue,
+        };
+        let method = Method { factory: scope.factory.clone(), kind };
         for reader in readers {
             if let Planned::Member(op) = emitter.scoped_member(reader, &method).map_err(|why| (reader.path.clone(), why))? { operations.push(*op); }
         }
@@ -254,6 +353,7 @@ pub(super) fn view_readers(emitter: &Emitter<'_>, members: &[&Member]) -> Result
 
 #[derive(Clone, Debug)]
 pub(super) enum Part {
+    Configured { group: String, native: String, factory: String, optional: bool },
     Factory { factory: String, params: Vec<String>, args: Vec<String>, accessor: String, callback: String, view: Option<FactoryResult> },
     Operation { factory: String, variant: String, fields: Vec<String>, bindings: Vec<String>, body: String, result: String },
 }
@@ -265,20 +365,26 @@ impl Emitter<'_> {
     }
 
     pub(super) fn scoped_member(&self, declared: &Function, method: &Method) -> Result<Planned, String> {
+        if let Kind::Configured { factories, .. } = &method.kind {
+            let factory = factories.first().ok_or("the configured scope requires an owned factory")?;
+            return self.plan_member(factory, Some(Continuation::Configured { builder: declared, group: &method.factory }));
+        }
         self.reset();
         let f = self.context.classifier.transparent(&method.projected(declared));
         *self.current.borrow_mut() = (f.name.clone(), f.path.clone());
         let scope = scope_name(&method.factory);
         let module = format!("scoped_{}", method.factory);
-        let reader = matches!(method.kind, Kind::Reader);
+        let configured = matches!(method.kind, Kind::ConfiguredOp);
+        let reader = configured || matches!(method.kind, Kind::Reader);
+        let place = if configured { Place::Free } else { Place::Service };
         let parameter = if let Kind::Argument(index) = method.kind { Some(index) } else { None };
         let operation = reader || parameter.is_some();
         let name = match method.kind {
-            Kind::Reader => format!("{}_scope_{}", method.factory, f.name.trim_start_matches("r#")),
+            Kind::Reader | Kind::ConfiguredOp => format!("{}_scope_{}", method.factory, f.name.trim_start_matches("r#")),
             Kind::Argument(_) => escaped(&f.name),
             _ => format!("with_{}", f.name),
         };
-        let mut params = vec!["&self".to_owned()];
+        let mut params = if configured { Vec::new() } else { vec!["&self".to_owned()] };
         let token = fresh_parameter(&f, "scope".into(), &[]);
         if reader { params.push(format!("{token}: {scope}")); }
         let mut consuming = Vec::new();
@@ -313,7 +419,7 @@ impl Emitter<'_> {
             let (result, value) = self.output(&f, f.output.as_ref().unwrap_or(&Type::Tuple(vec![])), &call)?;
             if reader {
                 let inner = result.strip_prefix("ffi::Option<").and_then(|s| s.strip_suffix('>')).unwrap_or(&result);
-                if !PRIMITIVES.contains(&inner) && !matches!(inner, "ffi::String" | "ffi::Vec<u8>") {
+                if !(PRIMITIVES.contains(&inner) || matches!(inner, "ffi::String" | "ffi::Vec<u8>") || configured && inner == "()") {
                     return Err("scoped readers must return an owned scalar, text or bytes".into());
                 }
             }
@@ -325,7 +431,8 @@ impl Emitter<'_> {
             let answer = fresh_parameter(&f, "answer_".into(), &[]);
             let token = parameter.map_or(token, |i| parameter_name(&f.params[i].0, i));
             supplied.push(format!("&mut {answer}"));
-            let send = format!("{module}::SLOT.with(|slot| slot.call(std::ptr::from_ref(self).cast(), {token}.id, {module}::Call::{variant}({}))).map_err(runtime::error)?;", supplied.join(", "));
+            let owner = if configured { "std::ptr::null()" } else { "std::ptr::from_ref(self).cast()" };
+            let send = format!("{module}::SLOT.with(|slot| slot.call({owner}, {token}.id, {module}::Call::{variant}({}))).map_err(runtime::error)?;", supplied.join(", "));
             let setup = vec![format!("let mut {answer} = None;"), send];
             let value = format!("{answer}.expect(\"scoped operation returned no result\")?");
             (Some((result.clone(), setup, value)), Part::Operation { factory: method.factory.clone(), variant, fields, bindings, body, result })
@@ -339,19 +446,19 @@ impl Emitter<'_> {
         let mut requirements = self.requirements.take();
         requirements.scope = Some(part);
         let source = implementation.map_or_else(String::new, |(result, setup, value)| {
-            wrapper(Place::Service, &f.path, &name, &params, &result, &consuming, &setup, &value, &requirements)
+            wrapper(place, &f.path, &name, &params, &result, &consuming, &setup, &value, &requirements)
         });
-        Ok(Planned::Member(Box::new(Member { place: Place::Service, owned_type: None, owned_inputs: self.used_owned.take(), requires_handle: false,
+        Ok(Planned::Member(Box::new(Member { place, owned_type: None, owned_inputs: self.used_owned.take(), requires_handle: false,
             name, rank: 26, path: f.path, source, mirrors: self.used.take(), requirements, tuples: self.tuples.take() })))
     }
 }
 
-/// Generate only the operations retained with this factory after manifest selection and naming.
-pub(super) fn render(factory_member: &Member, members: &[&Member]) -> Result<(String, String), String> {
-    let Some(Part::Factory { factory, params, args, accessor, callback, view }) = &factory_member.requirements.scope else { unreachable!() };
+/// Emit one typed dispatch slot for all entry points lending the same scope.
+pub(super) fn dispatch(factory: &str, members: &[&Member], native: Option<&str>) -> Result<(String, String), String> {
     let scope = scope_name(factory);
     let module = format!("scoped_{factory}");
-    let mut types = format!("\n/// Identifies this service's workspace during its synchronous callback.\n#[ffi]\n#[derive(Clone, Copy)]\npub struct {scope} {{ pub id: usize }}\n\ninteroptopus::callback!({scope}Callback(scope: {scope}));\n\nmod {module} {{\n    use super::*;\n    use interoptopus::pattern::scoped::{{Requests, Slot}};\n    pub(super) enum Call<'call> {{\n");
+    let subject = if native.is_some() { "the configured native value" } else { "this service's workspace" };
+    let mut types = format!("\n/// Identifies {subject} during its synchronous callback.\n#[ffi]\n#[derive(Clone, Copy)]\npub struct {scope} {{ pub id: usize }}\n\ninteroptopus::callback!({scope}Callback(scope: {scope}));\n\nmod {module} {{\n    use super::*;\n    use interoptopus::pattern::scoped::{{Requests, Slot}};\n    pub(super) enum Call<'call> {{\n");
     let mut arms = String::new();
     for m in members {
         let Some(Part::Operation { factory: group, variant, fields, bindings, body, result }) = &m.requirements.scope else { continue };
@@ -364,7 +471,19 @@ pub(super) fn render(factory_member: &Member, members: &[&Member]) -> Result<(St
         let _ = write!(arms, "\n                    {module}::Call::{variant}({}) => *answer_ = Some({body}),", bindings.join(", "));
     }
     if arms.is_empty() { return Err("no callable operation remains for the scoped factory".into()); }
-    let _ = writeln!(types, "    }}\n    impl Requests for Call<'static> {{ type Call<'a> = Call<'a>; }}\n    thread_local! {{ pub(super) static SLOT: Slot<Call<'static>> = const {{ Slot::new() }}; }}\n}}");
+    let _ = writeln!(types, "    }}\n    impl Requests for Call<'static> {{ type Call<'a> = Call<'a>; }}\n    thread_local! {{ pub(super) static SLOT: Slot<Call<'static>> = const {{ Slot::new() }}; }}");
+    if let Some(native) = native {
+        let _ = writeln!(types, "    pub(super) fn run(state_: &mut {native}, callback: {scope}Callback) -> Result<(), runtime::Error> {{\n        SLOT.with(|slot| slot.enter(std::ptr::null(), |request| match request {{{arms}\n                }}, |id| callback.call({scope} {{ id }}))).map_err(runtime::error)\n    }}");
+    }
+    types.push_str("}\n");
+    Ok((types, arms))
+}
+
+pub(super) fn render(factory_member: &Member, members: &[&Member]) -> Result<(String, String), String> {
+    let Some(Part::Factory { factory, params, args, accessor, callback, view }) = &factory_member.requirements.scope else { unreachable!() };
+    let scope = scope_name(factory);
+    let module = format!("scoped_{factory}");
+    let (types, arms) = dispatch(factory, members, None)?;
     // Evaluate factory arguments before introducing local bindings, including names from the native signature.
     let mut setup: Vec<_> = args.iter().enumerate().map(|(i, arg)| format!("let input_{i} = {arg};")).collect();
     let locals: Vec<_> = (0..args.len()).map(|i| format!("input_{i}")).collect();

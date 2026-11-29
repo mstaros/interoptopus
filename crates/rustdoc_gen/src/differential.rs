@@ -13,6 +13,25 @@ fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
 }
 fn main() {
     let mut repo = demo::open(".").expect("native Repo");
+    for seed in [-2, -1, 0, 7] {
+        for route in 0..3 {
+            let counter = match route {
+                0 => Ok(Some(demo::seeded_counter(seed).doubled())),
+                1 => demo::checked_counter(seed).map(|c| c.map(demo::SampleCounter::doubled)),
+                _ => demo::checked_counter(seed).map(|c| c.map(demo::SampleCounter::reversed)),
+            };
+            match counter {
+                Ok(Some(c)) => {
+                    let start = c.counter_read();
+                    let add = c.count_forward(3).unwrap();
+                    assert!(c.count_forward(-1).is_err());
+                    println!("configured={start}/{add}/{}", c.counter_read());
+                }
+                Ok(None) => println!("configured=none"),
+                Err(_) => println!("configured=error"),
+            }
+        }
+    }
     // Distinct array elements provide stable, distinct addresses even for the zero-sized fixture handle.
     let owners = [(demo::open(".").unwrap(), 0u32), (demo::open("second").unwrap(), 1u32)];
     owners[0].0.mark_pair_owner();
@@ -675,6 +694,34 @@ static class Program
         using var path = Encoding.UTF8.GetBytes(".").Slice();
         using var repo = Repo.Open(path);
         repo.MarkPairOwner();
+        foreach (int seed in new[] { -2, -1, 0, 7 })
+        for (int route = 0; route < 3; route++)
+        {
+            string result = "none";
+            SampleCounterConfiguredScope saved = default;
+            int visits = 0;
+            using var cb = new SampleCounterConfiguredScopeCallback(scope => {
+                visits++;
+                saved = scope;
+                int start = Interop.sample_counter_configured_scope_counter_read(scope).AsOk();
+                int add = Interop.sample_counter_configured_scope_count_forward(scope, 3).AsOk();
+                if (!Interop.sample_counter_configured_scope_count_forward(scope, -1).IsErr) throw new Exception("expected adjustment failure");
+                int end = Interop.sample_counter_configured_scope_counter_read(scope).AsOk();
+                result = $"{start}/{add}/{end}";
+            });
+            try
+            {
+                if (route == 0) Interop.repo_seeded_counter_doubled_scoped(seed, cb).AsOk();
+                else
+                {
+                    var found = route == 1 ? Interop.repo_checked_counter_doubled_scoped(seed, cb) : Interop.repo_checked_counter_reversed_scoped(seed, cb);
+                    if ((bool)found.AsOk() != (visits == 1)) throw new Exception("optional callback count");
+                }
+            }
+            catch (EnumException<Error>) { if (visits != 0) throw; result = "error"; }
+            if (visits > 1 || !Interop.sample_counter_configured_scope_counter_read(saved).IsErr) throw new Exception("scope escaped");
+            Console.WriteLine("configured=" + result);
+        }
         using (var otherPath = Encoding.UTF8.GetBytes("second").Slice())
         using (var second = Repo.Open(otherPath))
         foreach (var (first, last) in new[] { (repo, second), (second, repo), (repo, repo) })
