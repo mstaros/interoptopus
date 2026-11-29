@@ -2721,7 +2721,7 @@ impl Emitter<'_> {
             Type::Generic(name) if name == "Self" => self.owner_output(function, value, ty),
             Type::Tuple(types) if types.is_empty() => Ok(("()".to_owned(), value.to_owned())),
             Type::Tuple(types) => self.tuple_output(types, value),
-            Type::Primitive(name) if name == "char" => Ok(("u32".to_owned(), format!("u32::from({value})"))),
+            Type::Primitive(name) if name == "char" => Ok(("u32".to_owned(), format!("{value} as u32"))),
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), value.to_owned())),
             // The handle a `&mut self` method returns stays in the holder: there is nothing to return.
             Type::BorrowedRef { is_mutable: true, type_, .. }
@@ -3258,7 +3258,7 @@ impl Emitter<'_> {
 
     fn payload_out_untracked(&self, ty: &Type, binding: &str) -> Result<(String, String), String> {
         match ty {
-            Type::Primitive(name) if name == "char" => Ok(("u32".to_owned(), format!("u32::from(*{binding})"))),
+            Type::Primitive(name) if name == "char" => Ok(("u32".to_owned(), format!("*{binding} as u32"))),
             Type::Primitive(name) if PRIMITIVES.contains(&name.as_str()) => Ok((name.clone(), format!("*{binding}"))),
             Type::BorrowedRef { is_mutable: false, type_, .. } => match type_.as_ref() {
                 Type::Primitive(name) if name == "str" => Ok(text_out(binding)),

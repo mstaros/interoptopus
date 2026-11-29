@@ -792,21 +792,21 @@ static class Program
     static void Main()
     {
         foreach (uint value in new uint[] { 0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, uint.MaxValue }) {
-            using var result = Interop.demo_echo_scalar(value);
+            var result = Interop.demo_echo_scalar(value);
             Console.WriteLine("scalar=" + (result.IsErr ? "error" : result.AsOk().ToString(CultureInfo.InvariantCulture)));
         }
         foreach (var (values, fallback) in new (uint[], OptionUint)[] {
             ([], OptionUint.None), ([], OptionUint.Some(0x1f980)), ([0x41, 0x1f980], OptionUint.Some(0x5a))
         }) {
             using var slice = values.Slice();
-            using var result = Interop.demo_first_scalar(slice, fallback);
+            var result = Interop.demo_first_scalar(slice, fallback);
             var first = result.AsOk();
             Console.WriteLine("first-scalar=" + (first.IsSome ? first.AsSome().ToString(CultureInfo.InvariantCulture) : "none"));
         }
         using (var invalid = new uint[] { 0x41, 0xd800 }.Slice())
-        using (var empty = Array.Empty<uint>().Slice())
-        using (var invalidElement = Interop.demo_first_scalar(invalid, OptionUint.None))
-        using (var invalidOption = Interop.demo_first_scalar(empty, OptionUint.Some(0x110000))) {
+        using (var empty = Array.Empty<uint>().Slice()) {
+            var invalidElement = Interop.demo_first_scalar(invalid, OptionUint.None);
+            var invalidOption = Interop.demo_first_scalar(empty, OptionUint.Some(0x110000));
             if (!invalidElement.IsErr || !invalidOption.IsErr) throw new Exception("Expected invalid scalar input to return an error");
         }
         using var path = Encoding.UTF8.GetBytes(".").Slice();
