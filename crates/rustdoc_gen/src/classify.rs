@@ -438,6 +438,10 @@ struct BorrowedParser {
 /// implementations are left out.
 #[derive(Debug, Default)]
 pub struct Implementations {
+    /// Non-packed records whose accessible, named fields can all be copied as scalars.
+    pub(crate) scalar_snapshots: BTreeMap<String, (String, Vec<(String, String)>)>,
+    /// Public synchronous event sources, keyed by the enum they lend to the callback.
+    pub(crate) event_sources: BTreeMap<String, BTreeSet<String>>,
     by_trait: BTreeMap<String, BTreeSet<String>>,
     /// Trait references with their arguments, such as `core::convert::AsRef<[u8]>`.
     by_reference: BTreeMap<String, BTreeSet<String>>,
@@ -520,6 +524,7 @@ impl Implementations {
     pub fn add(&mut self, krate: &Crate) {
         let renderer = Renderer::new(krate);
         let public_paths = surface::public_paths(krate);
+        crate::facade::observed::record_sources(krate, &renderer, &public_paths, &mut self.event_sources);
         let mut type_paths = public_paths.clone();
         for item in krate.index.values().filter(|item| matches!(item.visibility, rustdoc_types::Visibility::Public)) {
             match &item.inner {
@@ -657,7 +662,7 @@ impl Implementations {
         // of a value rebuilt with arbitrary call-local borrows.
         if trait_path == "core::marker::Copy" && !implementation.is_synthetic && implementation.blanket_impl.is_none()
             && let Type::ResolvedPath(path) = &implementation.for_
-            && krate.index.get(&path.id).is_some_and(|item| matches!(item.inner, ItemEnum::Enum(_)))
+            && krate.index.get(&path.id).is_some_and(|item| matches!(item.inner, ItemEnum::Enum(_) | ItemEnum::Struct(_)))
             && plain_args(path).is_some_and(|args| !args.is_empty() && args.iter().all(|arg| matches!(arg, GenericArg::Lifetime(_))))
             && surface::general_receiver(krate, implementation, path)
         {
@@ -710,6 +715,10 @@ impl Implementations {
     /// The types implementing a trait.
     pub fn implementers(&self, trait_path: &str) -> impl Iterator<Item = &str> {
         self.by_trait.get(trait_path).into_iter().flatten().map(String::as_str)
+    }
+
+    pub(crate) fn always_copy(&self, path: &str) -> bool {
+        self.unconditional_traits.get(path).is_some_and(|traits| traits.contains("core::marker::Copy"))
     }
 
     /// Whether the type at `path`, with any generic arguments, implements the trait.
@@ -776,6 +785,15 @@ impl Implementations {
             && !item.attrs.iter().any(|attr| matches!(attr, Attribute::Repr(repr) if repr.packed.is_some()))
             && let StructKind::Plain { fields, .. } = &structure.kind
         {
+            let snapshot = fields.iter().filter_map(|id| krate.index.get(id))
+                .filter(|field| field.visibility == rustdoc_types::Visibility::Public && field.deprecation.is_none())
+                .map(|field| match &field.inner {
+                    ItemEnum::StructField(Type::Primitive(n)) if PRIMITIVES.contains(&n.as_str()) => Some((field.name.clone()?, n.clone())),
+                    _ => None,
+                }).collect::<Option<Vec<_>>>();
+            if let Some(fields) = snapshot.filter(|fields| !fields.is_empty()) {
+                self.scalar_snapshots.insert(canonical.clone(), (public.to_owned(), fields));
+            }
             let mut vectors = fields.iter().filter_map(|id| krate.index.get(id)).filter_map(|field| {
                 if field.deprecation.is_some() || field.visibility != rustdoc_types::Visibility::Public { return None; }
                 let ItemEnum::StructField(ty @ Type::ResolvedPath(path)) = &field.inner else { return None };
@@ -1246,6 +1264,7 @@ pub struct Classifier<'a> {
     /// Each fallible keyed builder's owned input and matching read-only accessor.
     pub(crate) builder_reads: BTreeMap<String, (Type, Function)>,
     pub(crate) scopes: BTreeMap<String, crate::facade::scoped::Method>,
+    pub(crate) observations: BTreeMap<String, crate::facade::observed::Reader>,
     pub(crate) platform_visits: BTreeMap<String, Vec<Visit>>,
     exclude_paths: &'a [String],
     implementations: &'a Implementations,
@@ -1264,7 +1283,7 @@ impl<'a> Classifier<'a> {
     ) -> Self {
         let mut types: BTreeMap<String, Mapping> = STD_TYPES.iter().map(|(path, mapping)| ((*path).to_owned(), mapping.clone())).collect();
         types.extend(overrides.iter().map(|(path, mapping)| (path.clone(), mapping.clone())));
-        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), scopes: BTreeMap::new(), terminal_factories: BTreeMap::new(), from_factories: BTreeMap::new(), builder_reads: BTreeMap::new(), platform_visits: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
+        Self { renderer, types, inferred_services: BTreeMap::new(), retained_methods: BTreeMap::new(), retained_fields: BTreeMap::new(), collected_paths: BTreeSet::new(), scopes: BTreeMap::new(), observations: BTreeMap::new(), terminal_factories: BTreeMap::new(), from_factories: BTreeMap::new(), builder_reads: BTreeMap::new(), platform_visits: BTreeMap::new(), exclude_paths, implementations, visiting: RefCell::default() }
     }
 
     /// This classifier with one more type-map entry, for measuring a proposal.
@@ -1372,7 +1391,7 @@ impl<'a> Classifier<'a> {
         if let Some(prefix) = self.exclude_paths.iter().find(|prefix| is_under(&function.path, prefix) || declared.as_ref().is_some_and(|p| is_under(p, prefix))) {
             return Verdict { class: Class::Excluded, reasons: vec![Reason::new(Category::ExcludedPath, prefix.clone())] };
         }
-        if self.from_factories.contains_key(&function.path) || self.terminal_factories.contains_key(&function.path) || self.builder_reads.contains_key(&function.path) {
+        if self.observations.contains_key(&function.path) || self.from_factories.contains_key(&function.path) || self.terminal_factories.contains_key(&function.path) || self.builder_reads.contains_key(&function.path) {
             // The full call, including the selected factory, passed the normal argument and output lowerers.
             return Verdict { class: Class::Automatic, reasons: Vec::new() };
         }

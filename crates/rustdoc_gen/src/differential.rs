@@ -12,6 +12,12 @@ fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
     items.into_iter().map(|value| value.to_string()).collect::<Vec<_>>().join(",")
 }
 fn main() {
+    for text in ["", "value"] {
+        demo::observe_samples(text, |label, event| {
+            let read = match event { demo::SampleEvent::Flag(view) => view.enabled().to_string(), _ => "none".into() };
+            println!("observed={label}/{}/{read}", event.has_flag());
+        });
+    }
     for value in [0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, u32::MAX] {
         let result = char::from_u32(value).map(demo::echo_scalar);
         println!("scalar={}", result.map_or_else(|| "error".into(), |c| u32::from(c).to_string()));
@@ -791,6 +797,21 @@ static class Program
 
     static void Main()
     {
+        foreach (string inputText in new[] { "", "value" }) {
+            DemoObserveSamplesScope saved = default;
+            using var observer = new DemoObserveSamplesScopeCallback((scope, label) => {
+                using (label) {
+                    saved = scope;
+                    var has = Interop.demo_sample_event_has_flag(scope).AsOk();
+                    var value = Interop.demo_flag_view_enabled(scope).AsOk();
+                    string flag = value.IsNone ? "none" : value.AsSome() ? "true" : "false";
+                    Console.WriteLine($"observed={label.String}/{(has ? "true" : "false")}/{flag}");
+                }
+            });
+            using var inputString = inputText.Utf8();
+            Interop.demo_observe_samples(inputString, observer).AsOk();
+            if (!Interop.demo_sample_event_has_flag(saved).IsErr) throw new Exception("expired event scope");
+        }
         foreach (uint value in new uint[] { 0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, uint.MaxValue }) {
             var result = Interop.demo_echo_scalar(value);
             Console.WriteLine("scalar=" + (result.IsErr ? "error" : result.AsOk().ToString(CultureInfo.InvariantCulture)));

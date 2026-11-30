@@ -134,6 +134,7 @@
 //! - for each custom mapping, its `into_rust(&ffi value) -> Result<T, Error>` and
 //!   `into_ffi(&T) -> ffi value` functions.
 
+pub mod observed;
 pub mod scoped;
 pub mod terminal;
 
@@ -359,6 +360,7 @@ struct ConversionRequirements {
     /// The callback receiving one owned byte vector per call.
     byte_visitor: Option<String>,
     scope: Option<scoped::Part>,
+    event_source: Option<String>,
     /// Name of the timestamp carrier when used by this member or its mirrors.
     system_time: Option<String>,
 }
@@ -524,6 +526,8 @@ pub fn emit(functions: &[&Function], context: &Context<'_>) -> Result<Facade, (S
     members.extend(&scope_readers);
     let others = emitter.alternate_members(functions, &members)?;
     members.extend(&others);
+    let observers = observed::factories(&members);
+    members.extend(&observers);
     Ok(Facade { source: emitter.module(&members)?, emitted: paths, dropped })
 }
 
@@ -1844,6 +1848,9 @@ impl Emitter<'_> {
     }
 
     fn member(&self, declared: &Function) -> Result<Planned, String> {
+        if let Some(reader) = self.context.classifier.observations.get(&declared.path) {
+            return Ok(Planned::Member(Box::new(observed::member(declared, reader))));
+        }
         if let Some((input, getter)) = self.context.classifier.builder_reads.get(&declared.path) {
             return self.plan_member(getter, Some(Continuation::BuilderRead { builder: declared, input }));
         }
@@ -3898,8 +3905,13 @@ impl Emitter<'_> {
             Some(scoped::Part::Configured { group, native, .. }) => Some((group, native)), _ => None,
         }).collect();
         for (group, native) in groups {
-            let (types, _) = scoped::dispatch(group, members, Some(native)).map_err(|why| (group.clone(), why))?;
+            let (types, _) = scoped::dispatch(group, members, Some(native), false).map_err(|why| (group.clone(), why))?;
             out.push_str(&types);
+        }
+        for member in members.iter().filter(|m| matches!(m.requirements.scope, Some(scoped::Part::Observed { .. }))) {
+            let (types, source) = observed::render(member, members).map_err(|why| (member.path.clone(), why))?;
+            out.push_str(&types);
+            scoped_sources.insert(&member.path, source);
         }
         let visitors: BTreeSet<_> = members.iter().filter_map(|member| member.requirements.visitor.as_ref()).collect();
         if !visitors.is_empty() { out.push_str(VISIT_ITEMS); }
@@ -3979,7 +3991,7 @@ impl Emitter<'_> {
         }
         for member in &free {
             let _ = writeln!(out);
-            out.push_str(&member.source);
+            out.push_str(scoped_sources.get(&member.path).unwrap_or(&member.source));
         }
         let _ = writeln!(out);
         let _ = writeln!(out, "/// Registers the generated items with an inventory.");
@@ -4064,6 +4076,9 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
         let _ = writeln!(source, "{indent}/// `{parameter}` takes raw bytes on Unix and WASI, little-endian UTF-16 code units on Windows, and UTF-8 on other targets.");
     }
     match &requirements.scope {
+        Some(scoped::Part::Observed { .. }) => {
+            let _ = writeln!(source, "{indent}/// Runs each callback while its event is alive. Each callback receives an owned event label.");
+        }
         Some(scoped::Part::Factory { view: Some(view), .. }) => {
             let _ = writeln!(source, "{indent}/// Readers use the value returned by this call until the callback returns, on this service and thread.");
             if view.optional {

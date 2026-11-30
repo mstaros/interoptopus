@@ -500,6 +500,7 @@ fn classifier_for<'a>(
     facade::terminal::infer_mutable(&mut classifier, renderer, functions, decisions);
     facade::scoped::infer_configured(&mut classifier, renderer, functions, decisions);
     facade::scoped::infer_fields(&mut classifier, renderer, functions, decisions);
+    facade::observed::infer(&mut classifier, renderer, functions, decisions);
     Ok(classifier)
 }
 
@@ -1045,6 +1046,21 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Repo, std::io::Error> {
 "#;
 
     const OWNED_DEMO: &str = r#"
+#[derive(Clone, Copy)]
+pub struct FlagView<'a>(&'a bool);
+impl<'a> FlagView<'a> {
+    pub fn enabled(self) -> &'a bool { self.0 }
+}
+#[derive(Clone, Copy)]
+pub enum SampleEvent<'a> { Flag(FlagView<'a>), Empty }
+impl SampleEvent<'_> {
+    pub fn has_flag(self) -> bool { matches!(self, Self::Flag(_)) }
+}
+pub fn observe_samples(text: &str, mut callback: impl for<'a> FnMut(&'static str, SampleEvent<'a>)) {
+    let flag = !text.is_empty();
+    callback("empty", SampleEvent::Empty);
+    callback("flag", SampleEvent::Flag(FlagView(&flag)));
+}
 pub fn echo_scalar(value: char) -> char { value }
 pub fn first_scalar(values: &[char], fallback: Option<char>) -> Option<char> { values.first().copied().or(fallback) }
 
@@ -3272,7 +3288,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (296, 228),
+            (299, 228),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3721,7 +3737,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 253);
+        assert_eq!(generated.emitted, 256);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(!filtered.contains("predicate: Walk"));
         assert!(!filtered.contains("demo_window_locate_via_from_workspace"));

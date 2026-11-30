@@ -558,6 +558,7 @@ pub(super) fn view_readers(emitter: &Emitter<'_>, members: &[&Member]) -> Result
 
 #[derive(Clone, Debug)]
 pub(super) enum Part {
+    Observed { producer: String },
     Configured { group: String, native: String, factory: String, optional: bool },
     Factory { factory: String, params: Vec<String>, args: Vec<String>, accessor: String, callback: String, view: Option<FactoryResult> },
     Operation { factory: String, variant: String, fields: Vec<String>, bindings: Vec<String>, body: String, result: String },
@@ -664,11 +665,12 @@ impl Emitter<'_> {
 }
 
 /// Emit one typed dispatch slot for all entry points lending the same scope.
-pub(super) fn dispatch(factory: &str, members: &[&Member], native: Option<&str>) -> Result<(String, String), String> {
+pub(super) fn dispatch(factory: &str, members: &[&Member], native: Option<&str>, labeled: bool) -> Result<(String, String), String> {
     let scope = scope_name(factory);
     let module = format!("scoped_{factory}");
-    let subject = if native.is_some() { "the configured native value" } else { "this service's workspace" };
-    let mut types = format!("\n/// Identifies {subject} during its synchronous callback.\n#[ffi]\n#[derive(Clone, Copy)]\npub struct {scope} {{ pub id: usize }}\n\ninteroptopus::callback!({scope}Callback(scope: {scope}));\n\nmod {module} {{\n    use super::*;\n    use interoptopus::pattern::scoped::{{Requests, Slot}};\n    pub(super) enum Call<'call> {{\n");
+    let subject = if labeled { "the borrowed event" } else if native.is_some() { "the configured native value" } else { "this service's workspace" };
+    let label = if labeled { ", label: ffi::String" } else { "" };
+    let mut types = format!("\n/// Identifies {subject} during its synchronous callback.\n#[ffi]\n#[derive(Clone, Copy)]\npub struct {scope} {{ pub id: usize }}\n\ninteroptopus::callback!({scope}Callback(scope: {scope}{label}));\n\nmod {module} {{\n    use super::*;\n    use interoptopus::pattern::scoped::{{Requests, Slot}};\n    pub(super) enum Call<'call> {{\n");
     let mut arms = String::new();
     for m in members {
         let Some(Part::Operation { factory: group, variant, fields, bindings, body, result }) = &m.requirements.scope else { continue };
@@ -693,7 +695,7 @@ pub(super) fn render(factory_member: &Member, members: &[&Member]) -> Result<(St
     let Some(Part::Factory { factory, params, args, accessor, callback, view }) = &factory_member.requirements.scope else { unreachable!() };
     let scope = scope_name(factory);
     let module = format!("scoped_{factory}");
-    let (types, arms) = dispatch(factory, members, None)?;
+    let (types, arms) = dispatch(factory, members, None, false)?;
     // Evaluate factory arguments before introducing local bindings, including names from the native signature.
     let mut setup: Vec<_> = args.iter().enumerate().map(|(i, arg)| format!("let input_{i} = {arg};")).collect();
     let locals: Vec<_> = (0..args.len()).map(|i| format!("input_{i}")).collect();
