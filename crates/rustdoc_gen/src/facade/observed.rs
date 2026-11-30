@@ -3,21 +3,24 @@
 use super::*;
 use rustdoc_types::{GenericParamDefKind, TraitBoundModifier};
 
+/// Event enum, producer path and the native boolean parameters in declaration order.
+pub type Sources = BTreeMap<String, BTreeMap<String, Vec<String>>>;
+
 /// Discover producers from public functions in the actual Rust dependency inventory.
 pub fn record_sources(krate: &rustdoc_types::Crate, renderer: &Renderer, public: &HashMap<rustdoc_types::Id, String>,
-    sources: &mut BTreeMap<String, BTreeSet<String>>) {
+    sources: &mut Sources) {
     for (id, path) in public {
         if let Some(item) = krate.index.get(id) && item.crate_id == 0 && item.deprecation.is_none()
-            && let rustdoc_types::ItemEnum::Function(f) = &item.inner && let Some(event) = event_type(f, renderer) {
-            sources.entry(event).or_default().insert(path.clone());
+            && let rustdoc_types::ItemEnum::Function(f) = &item.inner && let Some((event, flags)) = event_type(f, renderer) {
+            sources.entry(event).or_default().insert(path.clone(), flags);
         }
     }
 }
 
 /// The source owns the input text borrow and chooses fresh lifetimes for every event.
 /// The label and enum value are the only arguments visible to the callback.
-fn event_type(f: &rustdoc_types::Function, renderer: &Renderer) -> Option<String> {
-    let [(_, input), (_, Type::ImplTrait(bounds))] = f.sig.inputs.as_slice() else { return None };
+fn event_type(f: &rustdoc_types::Function, renderer: &Renderer) -> Option<(String, Vec<String>)> {
+    let [(_, input), options @ .., (_, Type::ImplTrait(bounds))] = f.sig.inputs.as_slice() else { return None };
     if f.header.is_unsafe || f.header.is_async || f.sig.is_c_variadic || f.sig.output.is_some()
         || !f.generics.where_predicates.is_empty() || !f.generics.params.iter().all(|p|
             matches!(p.kind, GenericParamDefKind::Type { is_synthetic: true, .. }))
@@ -34,8 +37,12 @@ fn event_type(f: &rustdoc_types::Function, renderer: &Renderer) -> Option<String
         matches!(&p.kind, GenericParamDefKind::Lifetime { outlives } if outlives.is_empty()).then_some(&p.name)
     }).collect();
     let event_args: Option<BTreeSet<_>> = args.iter().map(|arg| match arg { GenericArg::Lifetime(lt) => Some(lt), _ => None }).collect();
+    let flags = options.iter().enumerate().map(|(i, (name, ty))| {
+        matches!(ty, Type::Primitive(p) if p == "bool").then(|| format!("option_{}", parameter_name(name, i)))
+    }).collect::<Option<Vec<_>>>()?;
     (!lifetimes.is_empty() && lifetimes.len() == generic_params.len() && args.len() == lifetimes.len()
-        && event_args.as_ref() == Some(&lifetimes)).then(|| renderer.path(event))
+        && event_args.as_ref() == Some(&lifetimes) && flags.iter().collect::<BTreeSet<_>>().len() == flags.len())
+        .then(|| (renderer.path(event), flags))
 }
 
 fn is_str(t: &Type) -> bool { matches!(t, Type::Primitive(n) if n == "str") }
@@ -51,14 +58,35 @@ pub enum Output {
     Scalar { name: String, borrowed: bool },
     Record { name: String, fields: Vec<(String, String)> },
     CellIndex { optional: bool },
+    OptionalRecord { name: String, fields: Vec<(String, Self)> },
 }
 
 impl Output {
     fn from_type(ty: &Type, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<Self> {
+        if let Type::ResolvedPath(option) = ty && renderer.path(option) == "core::option::Option" {
+            let [GenericArg::Type(Type::BorrowedRef { is_mutable: false, type_, .. })] = plain_args(option)? else { return None };
+            let Type::ResolvedPath(record) = &**type_ else { return None };
+            if !plain_args(record)?.iter().all(|arg| matches!(arg, GenericArg::Lifetime(_))) { return None; }
+            let canonical = renderer.path(record);
+            let (public, fields) = classifier.implementations().observation_fields.get(&canonical)?;
+            if classifier.mapping(&canonical).is_some() || classifier.excludes(&canonical) || classifier.excludes(public) { return None; }
+            let name = format!("{}Observation", pascal(&free_name(public, true)));
+            if classifier.claims_type_name(&name) { return None; }
+            let fields: Vec<_> = fields.iter().filter(|(key, _)| permitted_field(classifier, &canonical, public, key))
+                .filter_map(|(key, ty)| {
+                    let output = Self::leaf(ty, !matches!(ty, Type::Primitive(_)), classifier, renderer)?;
+                    Some((key.clone(), output))
+                }).collect();
+            return (!fields.is_empty() && unique_fields(&fields)).then_some(Self::OptionalRecord { name, fields });
+        }
         let (target, borrowed) = match ty {
             Type::BorrowedRef { is_mutable: false, type_, .. } => (&**type_, true),
             ty => (ty, false),
         };
+        Self::leaf(target, borrowed, classifier, renderer)
+    }
+
+    fn leaf(target: &Type, borrowed: bool, classifier: &Classifier<'_>, renderer: &Renderer) -> Option<Self> {
         if let Type::Primitive(n) = target && PRIMITIVES.contains(&n.as_str()) {
             return Some(Self::Scalar { name: n.clone(), borrowed });
         }
@@ -78,11 +106,14 @@ impl Output {
                 && classifier.mapping(&canonical).is_none() && !classifier.excludes(&canonical)).then_some(Self::CellIndex { optional });
         }
         if !matches!(plain_args(path), Some([])) { return None; }
-        let (public, fields) = classifier.implementations().scalar_snapshots.get(&canonical)?;
-        if classifier.excludes(public) || fields.iter().any(|(field, _)| classifier.excludes(&format!("{public}::{field}"))
-            || classifier.excludes(&format!("{canonical}::{field}"))) { return None; }
+        let (public, fields) = classifier.implementations().observation_fields.get(&canonical)?;
+        if classifier.excludes(public) { return None; }
+        let fields = fields.iter().map(|(key, ty)| match ty {
+            Type::Primitive(n) if PRIMITIVES.contains(&n.as_str()) && permitted_field(classifier, &canonical, public, key) => Some((key.clone(), n.clone())),
+            _ => None,
+        }).collect::<Option<Vec<_>>>()?;
         let name = format!("{}Observation", pascal(&free_name(public, true)));
-        (!classifier.claims_type_name(&name)).then(|| Self::Record { name, fields: fields.clone() })
+        (!classifier.claims_type_name(&name) && unique_fields(&fields)).then_some(Self::Record { name, fields })
     }
 
     fn lower(&self, call: &str) -> (String, String, Vec<(String, String)>) {
@@ -93,11 +124,42 @@ impl Output {
             Self::Record { name, fields } => {
                 let declarations = fields.iter().map(|(field, ty)| format!("    pub {}: {ty},", escaped(field))).collect::<Vec<_>>().join("\n");
                 let values = fields.iter().map(|(field, _)| format!("{}: record_.{}", escaped(field), raw(field))).collect::<Vec<_>>().join(", ");
-                let definition = format!("\n#[ffi]\n#[derive(Clone, Copy)]\npub struct {name} {{\n{declarations}\n}}\n");
+                let definition = record_definition(name, &declarations);
                 (name.clone(), format!("{{ let record_ = {call}; {name} {{ {values} }} }}"), vec![(name.clone(), definition)])
+            }
+            Self::OptionalRecord { name, fields } => {
+                let mut definitions = Vec::new();
+                let mut declarations = Vec::new();
+                let mut values = Vec::new();
+                for (key, field) in fields {
+                    let access = format!("value_.{}", raw(key));
+                    let access = if matches!(field, Self::Record { .. }) { format!("&{access}") } else { access };
+                    let (ty, value, nested) = field.lower(&access);
+                    let key = escaped(key);
+                    declarations.push(format!("    pub {key}: {ty},"));
+                    values.push(format!("{key}: {value}"));
+                    definitions.extend(nested);
+                }
+                definitions.push((name.clone(), record_definition(name, &declarations.join("\n"))));
+                let fields = values.join(", ");
+                (format!("ffi::Option<{name}>"), format!("ffi::Option::from({call}.map(|value_| {name} {{ {fields} }}))"), definitions)
             }
         }
     }
+}
+
+fn record_definition(name: &str, declarations: &str) -> String {
+    format!("\n#[ffi]\n#[derive(Clone, Copy)]\npub struct {name} {{\n{declarations}\n}}\n")
+}
+
+fn permitted_field(classifier: &Classifier<'_>, canonical: &str, public: &str, key: &str) -> bool {
+    let path = format!("{public}::{key}");
+    !classifier.excludes(&format!("{canonical}::{key}")) && !classifier.excludes(&path)
+        && !classifier.implementations().path_from_root(&path).is_some_and(|p| classifier.excludes(&p))
+}
+
+fn unique_fields<T>(fields: &[(String, T)]) -> bool {
+    fields.iter().map(|(key, _)| escaped(key)).collect::<BTreeSet<_>>().len() == fields.len()
 }
 
 pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[Function], decisions: &[Decision]) {
@@ -107,7 +169,7 @@ pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[
     let excluded = |path: &str| decided.contains(path) || classifier.excludes(path);
     let mut candidates: BTreeMap<String, Vec<Reader>> = BTreeMap::new();
     for (event, sources) in &facts.event_sources {
-        let mut available = sources.iter().filter(|p| !excluded(p));
+        let mut available = sources.keys().filter(|p| !excluded(p));
         let Some(producer) = available.next() else { continue };
         if available.next().is_some() || !facts.always_copy(event) || excluded(event) || classifier.mapping(event).is_some() { continue; }
         let Some(def) = facts.enum_def(event) else { continue };
@@ -180,19 +242,24 @@ pub(super) fn member(f: &Function, reader: &Reader) -> Member {
     free_member(&f.path, name, source, requirements, tuples)
 }
 
-pub(super) fn render(member: &Member, members: &[&Member]) -> Result<(String, String), String> {
+pub(super) fn render(member: &Member, members: &[&Member], sources: &Sources) -> Result<(String, String), String> {
     let Some(scoped::Part::Observed { producer }) = &member.requirements.scope else { unreachable!() };
     let group = &member.name;
     let (types, arms) = scoped::dispatch(group, members, None, true)?;
     let scope = scoped::scope_name(group);
     let native = rust_path(producer);
-    let call = format!("{native}(source.as_str(), |event_, state_| {{
+    let flags = sources.values().find_map(|by_path| by_path.get(producer)).ok_or_else(|| format!("missing callback source {producer}"))?;
+    let mut inputs = vec!["source: ffi::String".to_owned()];
+    inputs.extend(flags.iter().map(|flag| format!("{flag}: bool")));
+    inputs.push(format!("callback: {scope}Callback"));
+    let forwarded = std::iter::once("source.as_str()").chain(flags.iter().map(String::as_str)).collect::<Vec<_>>().join(", ");
+    let call = format!("{native}({forwarded}, |event_, state_| {{
             if failure_.is_none() {{
                 failure_ = scoped_{group}::SLOT.with(|slot| slot.enter(std::ptr::null(), |request| match request {{{arms}
                 }}, |id| callback.call({scope} {{ id }}, ffi::String::from_string(event_.to_owned())))).err();
             }}
         }});");
     let setup = vec!["let mut failure_ = None;".into(), call, "if let Some(error) = failure_ { return Err(runtime::error(error)); }".into()];
-    let source = wrapper(Place::Free, producer, group, &["source: ffi::String".into(), format!("callback: {scope}Callback")], "()", &[], &setup, "()", &member.requirements);
+    let source = wrapper(Place::Free, producer, group, &inputs, "()", &[], &setup, "()", &member.requirements);
     Ok((types, source))
 }

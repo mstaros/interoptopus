@@ -440,10 +440,10 @@ struct BorrowedParser {
 pub struct Implementations {
     /// Concrete nominal values with an explicit, unconditional standard conversion into usize.
     pub(crate) usize_sources: BTreeSet<String>,
-    /// Non-packed records whose accessible, named fields can all be copied as scalars.
-    pub(crate) scalar_snapshots: BTreeMap<String, (String, Vec<(String, String)>)>,
+    /// Public fields that may be read while a callback owns a shared borrow of a non-packed record.
+    pub(crate) observation_fields: BTreeMap<String, (String, Vec<(String, Type)>)>,
     /// Public synchronous event sources, keyed by the enum they lend to the callback.
-    pub(crate) event_sources: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) event_sources: crate::facade::observed::Sources,
     by_trait: BTreeMap<String, BTreeSet<String>>,
     /// Trait references with their arguments, such as `core::convert::AsRef<[u8]>`.
     by_reference: BTreeMap<String, BTreeSet<String>>,
@@ -786,26 +786,28 @@ impl Implementations {
 
     fn add_struct(&mut self, krate: &Crate, renderer: &Renderer, item: &Item, structure: &Struct, canonical: String, public: &str) {
         let dependency = canonical.split("::").next() != self.root.as_deref();
-        if structure.generics.params.is_empty() && item.deprecation.is_none()
+        if structure.generics.params.iter().all(|p| matches!(p.kind, GenericParamDefKind::Lifetime { .. })) && item.deprecation.is_none()
             && !item.attrs.iter().any(|attr| matches!(attr, Attribute::Repr(repr) if repr.packed.is_some()))
             && let StructKind::Plain { fields, .. } = &structure.kind
         {
-            let snapshot = fields.iter().filter_map(|id| krate.index.get(id))
+            let readable: Vec<_> = fields.iter().filter_map(|id| krate.index.get(id))
                 .filter(|field| field.visibility == rustdoc_types::Visibility::Public && field.deprecation.is_none())
-                .map(|field| match &field.inner {
-                    ItemEnum::StructField(Type::Primitive(n)) if PRIMITIVES.contains(&n.as_str()) => Some((field.name.clone()?, n.clone())),
+                .filter_map(|field| match &field.inner {
+                    ItemEnum::StructField(ty) => Some((field.name.clone()?, portable(ty, renderer))),
                     _ => None,
-                }).collect::<Option<Vec<_>>>();
-            if let Some(fields) = snapshot.filter(|fields| !fields.is_empty()) {
-                self.scalar_snapshots.insert(canonical.clone(), (public.to_owned(), fields));
+                }).collect();
+            if !readable.is_empty() {
+                self.observation_fields.insert(canonical.clone(), (public.to_owned(), readable));
             }
-            let mut vectors = fields.iter().filter_map(|id| krate.index.get(id)).filter_map(|field| {
-                if field.deprecation.is_some() || field.visibility != rustdoc_types::Visibility::Public { return None; }
-                let ItemEnum::StructField(ty @ Type::ResolvedPath(path)) = &field.inner else { return None };
-                if renderer.path(path) != "alloc::vec::Vec" || !matches!(plain_args(path), Some([GenericArg::Type(_)])) { return None; }
-                Some((field.name.clone()?, portable(ty, renderer)))
-            });
-            if let Some(field) = vectors.next() && vectors.next().is_none() { self.recorder_vectors.insert(canonical.clone(), field); }
+            if structure.generics.params.is_empty() {
+                let mut vectors = fields.iter().filter_map(|id| krate.index.get(id)).filter_map(|field| {
+                    if field.deprecation.is_some() || field.visibility != rustdoc_types::Visibility::Public { return None; }
+                    let ItemEnum::StructField(ty @ Type::ResolvedPath(path)) = &field.inner else { return None };
+                    if renderer.path(path) != "alloc::vec::Vec" || !matches!(plain_args(path), Some([GenericArg::Type(_)])) { return None; }
+                    Some((field.name.clone()?, portable(ty, renderer)))
+                });
+                if let Some(field) = vectors.next() && vectors.next().is_none() { self.recorder_vectors.insert(canonical.clone(), field); }
+            }
         }
         if item.deprecation.is_none() && !structure.generics.params.is_empty()
             && structure.generics.params.iter().all(|p| matches!(p.kind, GenericParamDefKind::Lifetime { .. })) {

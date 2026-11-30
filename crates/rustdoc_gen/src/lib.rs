@@ -1057,16 +1057,21 @@ impl<'a> FlagView<'a> {
     pub fn optional_index(self) -> &'a std::cell::Cell<Option<SampleIndex>> { self.2 }
 }
 #[derive(Clone, Copy)]
-pub enum SampleEvent<'a> { Flag(FlagView<'a>), Empty }
-impl SampleEvent<'_> {
+pub enum SampleEvent<'a> { Flag(FlagView<'a>), Reading(&'a gauges::Reading), Empty }
+impl<'a> SampleEvent<'a> {
     pub fn has_flag(self) -> bool { matches!(self, Self::Flag(_)) }
+    pub fn as_reading(self) -> Option<&'a gauges::Reading> {
+        match self { Self::Reading(reading) => Some(reading), _ => None }
+    }
 }
-pub fn observe_samples(text: &str, mut callback: impl for<'a> FnMut(&'static str, SampleEvent<'a>)) {
+pub fn observe_samples(text: &str, readings: bool, mut callback: impl for<'a> FnMut(&'static str, SampleEvent<'a>)) {
     let flag = !text.is_empty();
     callback("empty", SampleEvent::Empty);
     let idx = std::cell::Cell::new(SampleIndex(19));
     let opt = std::cell::Cell::new(flag.then_some(SampleIndex(0)));
     callback("flag", SampleEvent::Flag(FlagView(&flag, &idx, &opt)));
+    let reading = gauges::Reading { value: if flag { -7 } else { 0 }, bytes: vec![3], note: None };
+    if readings { callback("reading", SampleEvent::Reading(&reading)); }
 }
 pub fn echo_scalar(value: char) -> char { value }
 pub fn first_scalar(values: &[char], fallback: Option<char>) -> Option<char> { values.first().copied().or(fallback) }
@@ -3295,7 +3300,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (301, 228),
+            (302, 228),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3744,7 +3749,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 258);
+        assert_eq!(generated.emitted, 259);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(!filtered.contains("predicate: Walk"));
         assert!(!filtered.contains("demo_window_locate_via_from_workspace"));

@@ -13,7 +13,7 @@ fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
 }
 fn main() {
     for text in ["", "value"] {
-        demo::observe_samples(text, |label, event| {
+        demo::observe_samples(text, !text.is_empty(), |label, event| {
             let read = match event { demo::SampleEvent::Flag(view) => view.enabled().to_string(), _ => "none".into() };
             let ids = match event {
                 demo::SampleEvent::Flag(view) => format!("{}/{}", usize::from(view.index().get()), view.optional_index().get()
@@ -21,6 +21,7 @@ fn main() {
                 _ => "absent".into(),
             };
             println!("observed={label}/{}/{read}/{ids}", event.has_flag());
+            println!("event-reading={:?}", event.as_reading().map(|r| r.value));
         });
     }
     for value in [0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, u32::MAX] {
@@ -815,11 +816,14 @@ static class Program
                     if (index.IsSome != optional.IsSome) throw new Exception("mismatched event variant");
                     string ids = index.IsNone ? "absent" : $"{index.AsSome()}/{(optional.AsSome().IsNone ? "none" : optional.AsSome().AsSome().ToString())}";
                     Console.WriteLine($"observed={label.String}/{(has ? "true" : "false")}/{flag}/{ids}");
+                    var reading = Interop.demo_sample_event_as_reading(scope).AsOk();
+                    Console.WriteLine("event-reading=" + (reading.IsNone ? "None" : $"Some({reading.AsSome().value_})"));
                 }
             });
             using var inputString = inputText.Utf8();
-            Interop.demo_observe_samples(inputString, observer).AsOk();
+            Interop.demo_observe_samples(inputString, inputText.Length != 0, observer).AsOk();
             if (!Interop.demo_sample_event_has_flag(saved).IsErr) throw new Exception("expired event scope");
+            if (!Interop.demo_sample_event_as_reading(saved).IsErr) throw new Exception("expired reading");
         }
         foreach (uint value in new uint[] { 0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, uint.MaxValue }) {
             var result = Interop.demo_echo_scalar(value);

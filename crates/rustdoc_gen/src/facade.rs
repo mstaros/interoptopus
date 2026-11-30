@@ -3909,7 +3909,7 @@ impl Emitter<'_> {
             out.push_str(&types);
         }
         for member in members.iter().filter(|m| matches!(m.requirements.scope, Some(scoped::Part::Observed { .. }))) {
-            let (types, source) = observed::render(member, members).map_err(|why| (member.path.clone(), why))?;
+            let (types, source) = observed::render(member, members, &self.context.classifier.implementations().event_sources).map_err(|why| (member.path.clone(), why))?;
             out.push_str(&types);
             scoped_sources.insert(&member.path, source);
         }
