@@ -15,7 +15,12 @@ fn main() {
     for text in ["", "value"] {
         demo::observe_samples(text, |label, event| {
             let read = match event { demo::SampleEvent::Flag(view) => view.enabled().to_string(), _ => "none".into() };
-            println!("observed={label}/{}/{read}", event.has_flag());
+            let ids = match event {
+                demo::SampleEvent::Flag(view) => format!("{}/{}", usize::from(view.index().get()), view.optional_index().get()
+                    .map_or_else(|| "none".into(), |n| usize::from(n).to_string())),
+                _ => "absent".into(),
+            };
+            println!("observed={label}/{}/{read}/{ids}", event.has_flag());
         });
     }
     for value in [0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, u32::MAX] {
@@ -805,7 +810,11 @@ static class Program
                     var has = Interop.demo_sample_event_has_flag(scope).AsOk();
                     var value = Interop.demo_flag_view_enabled(scope).AsOk();
                     string flag = value.IsNone ? "none" : value.AsSome() ? "true" : "false";
-                    Console.WriteLine($"observed={label.String}/{(has ? "true" : "false")}/{flag}");
+                    var index = Interop.demo_flag_view_index(scope).AsOk();
+                    var optional = Interop.demo_flag_view_optional_index(scope).AsOk();
+                    if (index.IsSome != optional.IsSome) throw new Exception("mismatched event variant");
+                    string ids = index.IsNone ? "absent" : $"{index.AsSome()}/{(optional.AsSome().IsNone ? "none" : optional.AsSome().AsSome().ToString())}";
+                    Console.WriteLine($"observed={label.String}/{(has ? "true" : "false")}/{flag}/{ids}");
                 }
             });
             using var inputString = inputText.Utf8();

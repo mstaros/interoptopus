@@ -50,6 +50,7 @@ pub enum Reader {
 pub enum Output {
     Scalar { name: String, borrowed: bool },
     Record { name: String, fields: Vec<(String, String)> },
+    CellIndex { optional: bool },
 }
 
 impl Output {
@@ -63,8 +64,20 @@ impl Output {
         }
         let Type::ResolvedPath(path) = target else { return None };
         let canonical = renderer.path(path);
-        if !borrowed || !matches!(plain_args(path), Some([])) || classifier.mapping(&canonical).is_some()
-            || classifier.excludes(&canonical) { return None; }
+        if !borrowed || classifier.mapping(&canonical).is_some() || classifier.excludes(&canonical) { return None; }
+        if canonical == "core::cell::Cell" {
+            let [GenericArg::Type(Type::ResolvedPath(inner))] = plain_args(path)? else { return None };
+            let optional = renderer.path(inner) == "core::option::Option";
+            let id = if optional {
+                let [GenericArg::Type(Type::ResolvedPath(id))] = plain_args(inner)? else { return None };
+                id
+            } else { inner };
+            let canonical = renderer.path(id);
+            let facts = classifier.implementations();
+            return (matches!(plain_args(id), Some([])) && facts.usize_sources.contains(&canonical) && facts.always_copy(&canonical)
+                && classifier.mapping(&canonical).is_none() && !classifier.excludes(&canonical)).then_some(Self::CellIndex { optional });
+        }
+        if !matches!(plain_args(path), Some([])) { return None; }
         let (public, fields) = classifier.implementations().scalar_snapshots.get(&canonical)?;
         if classifier.excludes(public) || fields.iter().any(|(field, _)| classifier.excludes(&format!("{public}::{field}"))
             || classifier.excludes(&format!("{canonical}::{field}"))) { return None; }
@@ -74,6 +87,8 @@ impl Output {
 
     fn lower(&self, call: &str) -> (String, String, Vec<(String, String)>) {
         match self {
+            Self::CellIndex { optional: false } => ("usize".into(), format!("usize::from({call}.get())"), vec![]),
+            Self::CellIndex { optional: true } => ("ffi::Option<usize>".into(), format!("ffi::Option::from({call}.get().map(usize::from))"), vec![]),
             Self::Scalar { name, borrowed } => (name.clone(), format!("{}{call}", if *borrowed { "*" } else { "" }), vec![]),
             Self::Record { name, fields } => {
                 let declarations = fields.iter().map(|(field, ty)| format!("    pub {}: {ty},", escaped(field))).collect::<Vec<_>>().join("\n");

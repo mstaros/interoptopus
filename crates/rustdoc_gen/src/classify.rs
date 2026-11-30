@@ -438,6 +438,8 @@ struct BorrowedParser {
 /// implementations are left out.
 #[derive(Debug, Default)]
 pub struct Implementations {
+    /// Concrete nominal values with an explicit, unconditional standard conversion into usize.
+    pub(crate) usize_sources: BTreeSet<String>,
     /// Non-packed records whose accessible, named fields can all be copied as scalars.
     pub(crate) scalar_snapshots: BTreeMap<String, (String, Vec<(String, String)>)>,
     /// Public synchronous event sources, keyed by the enum they lend to the callback.
@@ -631,6 +633,9 @@ impl Implementations {
         }
         let implementer = renderer.ty(&implementation.for_);
         let trait_path = renderer.path(trait_);
+        if let Some(source) = usize_source(implementation, trait_, &trait_path, renderer) {
+            self.usize_sources.insert(source);
+        }
         if trait_path == "core::convert::From" && !implementation.is_synthetic && implementation.blanket_impl.is_none()
             && implementation.generics.params.is_empty() && implementation.generics.where_predicates.is_empty()
             && let Some([GenericArg::Type(Type::ResolvedPath(source))]) = plain_args(trait_)
@@ -1197,6 +1202,15 @@ fn reader_iterator_bounds(krate: &Crate, renderer: &Renderer, implementation: &I
         take_bounds(bounds)?;
     }
     surface::general_receiver(krate, &general, source).then_some(required)
+}
+
+/// Emit `usize::from(value)` only for the precise, non-generic source type.
+fn usize_source(implementation: &Impl, trait_: &Path, trait_path: &str, renderer: &Renderer) -> Option<String> {
+    if trait_path != "core::convert::From" || implementation.is_synthetic || implementation.blanket_impl.is_some()
+        || !implementation.generics.params.is_empty() || !implementation.generics.where_predicates.is_empty()
+        || !matches!(&implementation.for_, Type::Primitive(n) if n == "usize") { return None; }
+    let [GenericArg::Type(Type::ResolvedPath(source))] = plain_args(trait_)? else { return None };
+    matches!(plain_args(source), Some([])).then(|| renderer.path(source))
 }
 
 fn consuming_no_args(f: &Function) -> bool {

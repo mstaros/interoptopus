@@ -4092,6 +4092,9 @@ fn wrapper(place: Place, path: &str, name: &str, parameters: &[String], returns:
             let _ = writeln!(source, "{indent}/// Applies this builder to the owned result of `{factory}` and lends it for the synchronous callback.");
             if *optional { let _ = writeln!(source, "{indent}/// Returns true when the factory supplied a value and the callback ran."); }
         }
+        Some(scoped::Part::Operation { .. }) if requirements.event_source.is_some() => {
+            let _ = writeln!(source, "{indent}/// Reads the current callback event. A variant-specific reader returns an empty option for other variants.");
+        }
         Some(scoped::Part::Operation { .. }) if place == Place::Free => {
             let _ = writeln!(source, "{indent}/// Requires this thread's active configured scope token.");
         }
