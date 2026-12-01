@@ -1057,7 +1057,7 @@ impl<'a> FlagView<'a> {
     pub fn optional_index(self) -> &'a std::cell::Cell<Option<SampleIndex>> { self.2 }
 }
 #[derive(Clone, Copy)]
-pub enum SampleEvent<'a> { Flag(FlagView<'a>), Reading(&'a gauges::Reading), Empty }
+pub enum SampleEvent<'a> { Flag(FlagView<'a>), Reading(&'a gauges::Reading), Backup(&'a Backup), Empty }
 impl<'a> SampleEvent<'a> {
     pub fn has_flag(self) -> bool { matches!(self, Self::Flag(_)) }
     pub fn as_reading(self) -> Option<&'a gauges::Reading> {
@@ -1072,6 +1072,8 @@ pub fn observe_samples(text: &str, readings: bool, mut callback: impl for<'a> Fn
     callback("flag", SampleEvent::Flag(FlagView(&flag, &idx, &opt)));
     let reading = gauges::Reading { value: if flag { -7 } else { 0 }, bytes: vec![3], note: None };
     if readings { callback("reading", SampleEvent::Reading(&reading)); }
+    let backup = Backup { items: if flag { vec![1, 2] } else { Vec::new() }, _marker: Default::default() };
+    callback("backup", SampleEvent::Backup(&backup));
 }
 pub fn echo_scalar(value: char) -> char { value }
 pub fn first_scalar(values: &[char], fallback: Option<char>) -> Option<char> { values.first().copied().or(fallback) }
@@ -1160,6 +1162,9 @@ impl SurveySink for Journal { fn observe(&mut self, value: String) { self.rows.p
 impl OtherSink for Journal {}
 #[derive(Default)]
 pub struct Backup { pub items: Vec<u32>, _marker: std::rc::Rc<()> }
+impl Backup {
+    pub fn item_count(&self) -> usize { self.items.len() }
+}
 impl OtherSink for Backup {}
 
 pub struct Survey<'item, 'repo> { item: &'item Item<'repo> }
@@ -3300,7 +3305,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (302, 228),
+            (303, 228),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3745,7 +3750,7 @@ impl Local {
             assert!(!filtered.contains(&format!("pub fn {name}(")));
         }
         manifest.configuration.exclude_paths = previous_excludes;
-        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all", "demo::Shelf::retaining", "demo::Shelf::retain_first_if", "demo::Item::survey", "demo::Repo::worksheet", "demo::Item::worksheet", "demo::Item::review_branch", "demo::checked_counter", "demo::seeded_counter", "demo::Window::from_workspace"].map(str::to_owned));
+        manifest.configuration.exclude_paths.extend(["demo::Repo::shelf", "demo::Shelf::read_all", "demo::Shelf::retaining", "demo::Shelf::retain_first_if", "demo::Item::survey", "demo::Repo::worksheet", "demo::Item::worksheet", "demo::Item::review_branch", "demo::checked_counter", "demo::seeded_counter", "demo::Window::from_workspace", "demo::SampleEvent::Backup"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
@@ -3753,6 +3758,7 @@ impl Local {
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(!filtered.contains("predicate: Walk"));
         assert!(!filtered.contains("demo_window_locate_via_from_workspace"));
+        assert!(!filtered.contains("pub fn demo_backup_item_count("));
         assert!(filtered.contains("pub fn demo_pair_view_score("));
         assert!(filtered.contains("pub fn demo_pair_view_into_event("));
         assert!(!filtered.contains("pub fn item_review_branch_with_mark("));

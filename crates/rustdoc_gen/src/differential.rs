@@ -22,6 +22,8 @@ fn main() {
             };
             println!("observed={label}/{}/{read}/{ids}", event.has_flag());
             println!("event-reading={:?}", event.as_reading().map(|r| r.value));
+            let count = match event { demo::SampleEvent::Backup(backup) => Some(backup.item_count()), _ => None };
+            println!("event-count={count:?}");
         });
     }
     for value in [0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, u32::MAX] {
@@ -818,12 +820,15 @@ static class Program
                     Console.WriteLine($"observed={label.String}/{(has ? "true" : "false")}/{flag}/{ids}");
                     var reading = Interop.demo_sample_event_as_reading(scope).AsOk();
                     Console.WriteLine("event-reading=" + (reading.IsNone ? "None" : $"Some({reading.AsSome().value_})"));
+                    var count = Interop.demo_backup_item_count(scope).AsOk();
+                    Console.WriteLine("event-count=" + (count.IsNone ? "None" : $"Some({count.AsSome()})"));
                 }
             });
             using var inputString = inputText.Utf8();
             Interop.demo_observe_samples(inputString, inputText.Length != 0, observer).AsOk();
             if (!Interop.demo_sample_event_has_flag(saved).IsErr) throw new Exception("expired event scope");
             if (!Interop.demo_sample_event_as_reading(saved).IsErr) throw new Exception("expired reading");
+            if (!Interop.demo_backup_item_count(saved).IsErr) throw new Exception("expired borrowed payload");
         }
         foreach (uint value in new uint[] { 0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, uint.MaxValue }) {
             var result = Interop.demo_echo_scalar(value);

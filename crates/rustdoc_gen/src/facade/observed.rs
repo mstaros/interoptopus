@@ -177,24 +177,43 @@ pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[
         let scope = scoped::scope_name(&group);
         if def.generic || excluded(&def.public) || classifier.claims_type_name(&scope) || classifier.claims_type_name(&format!("{scope}Callback"))
             || functions.iter().any(|f| f.path != *producer && free_name(&f.path, true) == group) { continue; }
-        let mut variants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut owned_variants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut shared_variants: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for v in &def.variants {
             let VariantFields::Tuple(fields) = &v.fields else { continue };
-            let [Type::ResolvedPath(payload)] = fields.as_slice() else { continue };
+            let [field] = fields.as_slice() else { continue };
+            if !v.constructible || excluded(&format!("{event}::{}", v.name)) || excluded(&format!("{}::{}", def.public, v.name)) { continue; }
+            let (payload, variants) = match field {
+                Type::ResolvedPath(path) if facts.always_copy(&renderer.path(path)) => (path, &mut owned_variants),
+                Type::BorrowedRef { is_mutable: false, type_, .. } => {
+                    let Type::ResolvedPath(path) = &**type_ else { continue };
+                    if !plain_args(path).is_some_and(|args| args.iter().all(|arg| matches!(arg, GenericArg::Lifetime(_)))) { continue; }
+                    (path, &mut shared_variants)
+                }
+                _ => continue,
+            };
             let owner = renderer.path(payload);
-            if v.constructible && facts.always_copy(&owner) && !excluded(&owner) && classifier.mapping(&owner).is_none() {
-                variants.entry(owner).or_default().push(format!("{}::{}", rust_path(&def.public), raw(&v.name)));
+            if !excluded(&owner) && classifier.mapping(&owner).is_none() {
+                variants.entry(owner).or_default().push(format!("{}::{}(view_)", rust_path(&def.public), raw(&v.name)));
             }
         }
         for f in functions {
             let Some(owner) = &f.owner else { continue };
-            if owner != event && !variants.contains_key(owner) { continue; }
+            if owner != event && !owned_variants.contains_key(owner) && !shared_variants.contains_key(owner) { continue; }
             if !f.scoped_receiver || !matches!(f.receiver, Receiver::Value | Receiver::Shared) || !f.params.is_empty()
                 || f.has_other_bounds || !f.generics.is_empty() || !f.consts.is_empty() || f.header.is_async || f.header.is_unsafe
                 || f.deprecated || f.deref_owner.is_some() || excluded(&f.path) || excluded(&format!("{owner}::{}", f.name))
                 || classifier.classify(f).class != Class::Decision { continue; }
             let Some(output) = f.output.as_ref().and_then(|t| Output::from_type(t, classifier, renderer)) else { continue };
-            let patterns = variants.get(owner).cloned().unwrap_or_default();
+            let mut patterns = Vec::new();
+            if owner != event {
+                if let Some(owned) = owned_variants.get(owner) { patterns.push(owned.join(" | ")); }
+                if f.receiver == Receiver::Shared && matches!(output, Output::Scalar { borrowed: false, .. })
+                    && let Some(shared) = shared_variants.get(owner) {
+                    patterns.push(shared.join(" | "));
+                }
+                if patterns.is_empty() { continue; }
+            }
             candidates.entry(f.path.clone()).or_default().push(Reader::Query { producer: producer.clone(), patterns, output });
         }
     }
@@ -232,8 +251,9 @@ pub(super) fn member(f: &Function, reader: &Reader) -> Member {
     let call = if patterns.is_empty() { "state_" } else { "view_" };
     let (inner, converted, tuples) = output.lower(&format!("{call}.{}()", raw(&f.name)));
     let (result, value) = if patterns.is_empty() { (inner, converted) } else {
-        let pattern = patterns.iter().map(|p| format!("{p}(view_)")).collect::<Vec<_>>().join(" | ");
-        (format!("ffi::Option<{inner}>"), format!("ffi::Option::from(match state_ {{ {pattern} => Some({converted}), _ => None }})"))
+        // Owned and borrowed payloads bind different Rust types and need separate match arms.
+        let arms = patterns.iter().map(|pattern| format!("{pattern} => Some({converted})")).collect::<Vec<_>>().join(", ");
+        (format!("ffi::Option<{inner}>"), format!("ffi::Option::from(match state_ {{ {arms}, _ => None }})"))
     };
     let part = scoped::Part::Operation { factory: group.clone(), variant: variant.clone(), fields: vec![], bindings: vec![], body: format!("Ok({value})"), result: result.clone() };
     let requirements = ConversionRequirements { scope: Some(part), event_source: Some(producer.clone()), ..Default::default() };
