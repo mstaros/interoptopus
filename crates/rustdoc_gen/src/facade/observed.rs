@@ -53,7 +53,7 @@ fn is_str(t: &Type) -> bool { matches!(t, Type::Primitive(n) if n == "str") }
 #[derive(Clone, Debug)]
 pub enum Reader {
     Source,
-    Walk { producer: String, patterns: Vec<String>, field: Option<String>, visitor: walk::Visitor, event: String },
+    Walk { producer: String, inputs: Vec<(String, Option<String>)>, visitor: walk::Visitor, event: String },
     Query { producer: String, patterns: Vec<String>, output: Output },
 }
 
@@ -210,10 +210,10 @@ pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[
         for f in functions {
             if f.owner.is_none() && !excluded(&f.path) && def.call_lifetimes.len() == 1
                 && let Some((key, visitor)) = walk::infer(f, classifier, renderer, event)
-                && let Some((patterns, field)) = walks.resolve(&key)
+                && let Some(inputs) = walks.resolve(&key)
                 && classifier.classify(f).class == Class::Decision {
                 candidates.entry(f.path.clone()).or_default().push(Reader::Walk {
-                    producer: producer.clone(), patterns: vec![patterns.join(" | ")], field, visitor, event: def.public.clone(),
+                    producer: producer.clone(), inputs, visitor, event: def.public.clone(),
                 });
             }
             let Some(owner) = &f.owner else { continue };
@@ -261,25 +261,33 @@ pub(super) fn factories(members: &[&Member]) -> Vec<Member> {
     sources.into_iter().filter(|s| !members.iter().any(|m| m.path == *s)).map(factory).collect()
 }
 
+fn variant_result(inner: &str, arms: impl Iterator<Item = String>) -> (String, String) {
+    let arms = arms.collect::<Vec<_>>().join(", ");
+    (format!("ffi::Option<{inner}>"), format!("ffi::Option::from(match state_ {{ {arms}, _ => None }})"))
+}
+
 pub(super) fn member(f: &Function, reader: &Reader) -> Member {
-    let (producer, patterns, inner, converted, tuples, visitor) = match reader {
+    let (producer, (result, value), tuples, visitor) = match reader {
         Reader::Source => return factory(&f.path),
         Reader::Query { producer, patterns, output } => {
             let call = if patterns.is_empty() { "state_" } else { "view_" };
             let (ty, value, tuples) = output.lower(&format!("{call}.{}()", raw(&f.name)));
-            (producer, patterns, ty, value, tuples, None)
+            let result = if patterns.is_empty() { (ty, value) } else {
+                variant_result(&ty, patterns.iter().map(|pattern| format!("{pattern} => Some({value})")))
+            };
+            (producer, result, tuples, None)
         }
-        Reader::Walk { producer, patterns, visitor, field, .. } => {
-            (producer, patterns, "usize".into(), visitor.count(&f.path, field.as_deref()), Vec::new(), Some(visitor))
+        Reader::Walk { producer, inputs, visitor, .. } => {
+            let result = variant_result("usize", inputs.iter().map(|(pattern, field)| {
+                let count = visitor.count(&f.path, field.as_deref());
+                format!("{pattern} => Some({count})")
+            }));
+            (producer, result, Vec::new(), Some(visitor))
         }
     };
     let group = free_name(producer, true);
     let name = free_name(&f.path, true);
     let variant = format!("Op{}", pascal(&name));
-    let (result, value) = if patterns.is_empty() { (inner, converted) } else {
-        let arms = patterns.iter().map(|pattern| format!("{pattern} => Some({converted})")).collect::<Vec<_>>().join(", ");
-        (format!("ffi::Option<{inner}>"), format!("ffi::Option::from(match state_ {{ {arms}, _ => None }})"))
-    };
     let mut params = vec![format!("scope: {}", scoped::scope_name(&group))];
     let mut setup = Vec::new();
     let (fields, bindings, arg) = if let Some(visitor) = visitor {
@@ -292,11 +300,13 @@ pub(super) fn member(f: &Function, reader: &Reader) -> Member {
     setup.push("let mut answer_ = None;".into());
     setup.push(format!("scoped_{group}::SLOT.with(|slot| slot.call(std::ptr::null(), scope.id, scoped_{group}::Call::{variant}({arg}&mut answer_))).map_err(runtime::error)?;"));
     let mut source = wrapper(Place::Free, &f.path, &name, &params, &result, &[], &setup, "answer_.expect(\"completed event observation\")?", &requirements);
-    if let Some(visitor) = visitor {
+    if let Reader::Walk { visitor, inputs, .. } = reader {
         let hooks = visitor.hooks.join(", ");
-        let field = match reader {
-            Reader::Walk { field: Some(path), .. } => format!(" Borrows the public field `{path}`."),
-            _ => String::new(),
+        let fields: Vec<_> = inputs.iter().filter_map(|(_, field)| field.as_ref()).collect();
+        let field = match fields.as_slice() {
+            [] => String::new(),
+            [path] => format!(" Borrows the public field `{path}`."),
+            _ => format!(" Selects from the public fields {} by event variant.", fields.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ")),
         };
         source.insert_str(0, &format!("/// Counts calls to one visitor hook ({hooks}).{field} A different event variant returns None.\n"));
     }

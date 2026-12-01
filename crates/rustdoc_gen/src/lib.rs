@@ -1057,7 +1057,7 @@ impl<'a> FlagView<'a> {
     pub fn optional_index(self) -> &'a std::cell::Cell<Option<SampleIndex>> { self.2 }
 }
 #[derive(Clone, Copy)]
-pub enum SampleEvent<'a> { Flag(FlagView<'a>), Reading(&'a gauges::Reading), Backup(&'a Backup), Empty }
+pub enum SampleEvent<'a> { Flag(FlagView<'a>), Reading(&'a gauges::Reading), Backup(&'a Backup), Window(&'a WindowSummary<'a>), Empty }
 impl<'a> SampleEvent<'a> {
     pub fn has_flag(self) -> bool { matches!(self, Self::Flag(_)) }
     pub fn as_reading(self) -> Option<&'a gauges::Reading> {
@@ -1074,6 +1074,8 @@ pub fn observe_samples(text: &str, readings: bool, mut callback: impl for<'a> Fn
     if readings { callback("reading", SampleEvent::Reading(&reading)); }
     let backup = Backup { items: if flag { vec![1, 2] } else { Vec::new() }, _marker: Default::default() };
     callback("backup", SampleEvent::Backup(&backup));
+    let summary = Window(text.as_bytes()).locate();
+    callback("window", SampleEvent::Window(&summary));
 }
 pub trait BackupVisitor<'a>: Sized {
     fn seen(&mut self, _event: SampleEvent<'a>) {}
@@ -1085,6 +1087,10 @@ pub fn inspect_backup<'a, V: BackupVisitor<'a>>(visitor: &mut V, backup: &'a Bac
 #[allow(clippy::ptr_arg)]
 pub fn inspect_items<'visit, V: BackupVisitor<'visit>>(visitor: &mut V, items: &Vec<u32>) {
     for _ in items { visitor.repeat(SampleEvent::Empty); }
+}
+#[allow(clippy::ptr_arg)]
+pub fn inspect_bytes<'visit, V: BackupVisitor<'visit>>(visitor: &mut V, bytes: &Vec<u8>) {
+    for _ in bytes { visitor.repeat(SampleEvent::Empty); }
 }
 pub fn echo_scalar(value: char) -> char { value }
 pub fn first_scalar(values: &[char], fallback: Option<char>) -> Option<char> { values.first().copied().or(fallback) }
@@ -3316,7 +3322,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (305, 228),
+            (306, 228),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3720,7 +3726,7 @@ impl Local {
         assert!(!filtered.contains("pub fn item_survey_reverse_with_journal("));
         assert!(filtered.contains("pub fn item_survey_reserved_with_journal("));
         manifest.configuration.exclude_paths.clone_from(&previous_excludes);
-        manifest.configuration.exclude_paths.extend(["demo::Backup::items", "demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
+        manifest.configuration.exclude_paths.extend(["demo::WindowSummary::data", "demo::Backup::items", "demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
             "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark", "demo::PlainInspection::number", "demo::SampleCounter::counter_read", "demo::SampleCounter::count_forward", "demo::SampleCounter::sample_label", "demo::SampleCounter::sample_pair"].map(str::to_owned));
         manifest.configuration.exclude_paths.extend(["demo::builder::Options::toggle", "demo::builder::Options::transform", "demo::builder::keeps_even"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
@@ -3729,6 +3735,9 @@ impl Local {
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(filtered.contains("pub fn demo_inspect_backup("));
         assert!(!filtered.contains("pub fn demo_inspect_items("));
+        assert!(filtered.contains("pub fn demo_inspect_bytes("));
+        assert!(filtered.contains("Borrows the public field `demo_gauges::Reading::bytes`."));
+        assert!(!filtered.contains("`demo::WindowSummary::data`"));
         assert!(!filtered.contains("pub fn revise_with_toggle("));
         assert!(!filtered.contains("pub fn choose_rule_with_keeps_even("));
         assert!(!filtered.contains("pub fn revise_with_choose_rule_with_keeps_even("));
@@ -3767,7 +3776,7 @@ impl Local {
         manifest.write(&manifest_path).expect("exclude the platform factory");
         analyze(&analysis).expect("recheck its visitors");
         let generated = generate(&request).expect("generate without the factory");
-        assert_eq!(generated.emitted, 259);
+        assert_eq!(generated.emitted, 260);
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
         assert!(!filtered.contains("predicate: Walk"));
         assert!(!filtered.contains("demo_window_locate_via_from_workspace"));

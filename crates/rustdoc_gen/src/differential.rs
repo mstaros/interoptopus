@@ -46,6 +46,17 @@ fn main() {
                 Some((seen.0, repeat.0))
             } else { None };
             println!("field-walk={projected:?}");
+            let bytes = match event {
+                demo::SampleEvent::Window(summary) => Some(&summary.data),
+                demo::SampleEvent::Reading(reading) => Some(&reading.bytes),
+                _ => None,
+            };
+            let walked = bytes.map(|field| {
+                let mut seen = Seen(0);
+                demo::inspect_bytes(&mut seen, field);
+                seen.0
+            });
+            println!("bytes-walk={walked:?}");
         });
     }
     for value in [0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, u32::MAX] {
@@ -856,6 +867,9 @@ static class Program
                     var fieldRepeat = Interop.demo_inspect_items(scope, fieldRepeatHook).AsOk();
                     if (fieldSeen.IsSome != fieldRepeat.IsSome) throw new Exception("field walk presence mismatch");
                     Console.WriteLine("field-walk=" + (fieldSeen.IsNone ? "None" : $"Some(({fieldSeen.AsSome()}, {fieldRepeat.AsSome()}))"));
+                    using var bytesHook = "seen".Utf8();
+                    var bytesWalk = Interop.demo_inspect_bytes(scope, bytesHook).AsOk();
+                    Console.WriteLine("bytes-walk=" + (bytesWalk.IsNone ? "None" : $"Some({bytesWalk.AsSome()})"));
                     using var unknown = "unknown".Utf8();
                     if (!Interop.demo_inspect_backup(scope, unknown).IsErr) throw new Exception("unknown hook");
                 }

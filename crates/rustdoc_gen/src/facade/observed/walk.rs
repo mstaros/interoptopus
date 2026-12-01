@@ -95,12 +95,13 @@ impl Inputs {
         }
     }
 
-    pub(super) fn resolve(&self, key: &str) -> Option<(&[String], Option<String>)> {
-        if let Some(patterns) = self.direct.get(key) { return Some((patterns, None)); }
+    pub(super) fn resolve(&self, key: &str) -> Option<Vec<(String, Option<String>)>> {
+        if let Some(patterns) = self.direct.get(key) { return Some(vec![(patterns.join(" | "), None)]); }
         let fields = self.fields.get(key)?;
-        if fields.len() != 1 { return None; }
-        let (field, patterns) = fields.first_key_value()?;
-        Some((patterns, Some(field.clone())))
+        // Different event variants can supply different fields. Within one variant the field must be unique.
+        let mut seen = std::collections::BTreeSet::new();
+        if !fields.values().flatten().all(|pattern| seen.insert(pattern)) { return None; }
+        Some(fields.iter().map(|(field, patterns)| (patterns.join(" | "), Some(field.clone()))).collect())
     }
 }
 
@@ -155,14 +156,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn walks_require_one_source_field_and_prefer_the_payload() {
+    fn walks_require_one_field_per_variant_and_prefer_the_payload() {
         let mut inputs = Inputs::default();
         let first = vec!["First(view_)".to_owned(), "AlsoFirst(view_)".to_owned()];
         inputs.fields.entry("Node".into()).or_default().insert("Pair::left".into(), first.clone());
-        assert_eq!(inputs.resolve("Node"), Some((first.as_slice(), Some("Pair::left".into()))));
+        let mut expected = vec![(first.join(" | "), Some("Pair::left".into()))];
+        assert_eq!(inputs.resolve("Node"), Some(expected.clone()));
+        inputs.fields.get_mut("Node").unwrap().insert("Triple::middle".into(), vec!["Other(view_)".into()]);
+        expected.push(("Other(view_)".into(), Some("Triple::middle".into())));
+        assert_eq!(inputs.resolve("Node"), Some(expected));
         inputs.fields.get_mut("Node").unwrap().insert("Pair::right".into(), first.clone());
         assert!(inputs.resolve("Node").is_none());
         inputs.direct.insert("Node".into(), first.clone());
-        assert_eq!(inputs.resolve("Node"), Some((first.as_slice(), None)));
+        assert_eq!(inputs.resolve("Node"), Some(vec![(first.join(" | "), None)]));
     }
 }
