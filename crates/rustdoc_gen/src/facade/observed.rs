@@ -53,7 +53,7 @@ fn is_str(t: &Type) -> bool { matches!(t, Type::Primitive(n) if n == "str") }
 #[derive(Clone, Debug)]
 pub enum Reader {
     Source,
-    Walk { producer: String, patterns: Vec<String>, visitor: walk::Visitor, event: String },
+    Walk { producer: String, patterns: Vec<String>, field: Option<String>, visitor: walk::Visitor, event: String },
     Query { producer: String, patterns: Vec<String>, output: Output },
 }
 
@@ -72,7 +72,7 @@ impl Output {
             let Type::ResolvedPath(record) = &**type_ else { return None };
             if !plain_args(record)?.iter().all(|arg| matches!(arg, GenericArg::Lifetime(_))) { return None; }
             let canonical = renderer.path(record);
-            let (public, fields) = classifier.implementations().observation_fields.get(&canonical)?;
+            let crate::classify::ObservationFields { public, fields, .. } = classifier.implementations().observation_fields.get(&canonical)?;
             if classifier.mapping(&canonical).is_some() || classifier.excludes(&canonical) || classifier.excludes(public) { return None; }
             let name = format!("{}Observation", pascal(&free_name(public, true)));
             if classifier.claims_type_name(&name) { return None; }
@@ -110,7 +110,7 @@ impl Output {
                 && classifier.mapping(&canonical).is_none() && !classifier.excludes(&canonical)).then_some(Self::CellIndex { optional });
         }
         if !matches!(plain_args(path), Some([])) { return None; }
-        let (public, fields) = classifier.implementations().observation_fields.get(&canonical)?;
+        let crate::classify::ObservationFields { public, fields, .. } = classifier.implementations().observation_fields.get(&canonical)?;
         if classifier.excludes(public) { return None; }
         let fields = fields.iter().map(|(key, ty)| match ty {
             Type::Primitive(n) if PRIMITIVES.contains(&n.as_str()) && permitted_field(classifier, &canonical, public, key) => Some((key.clone(), n.clone())),
@@ -183,6 +183,7 @@ pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[
             || functions.iter().any(|f| f.path != *producer && free_name(&f.path, true) == group) { continue; }
         let mut owned_variants: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut shared_variants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut walks = walk::Inputs::default();
         for v in &def.variants {
             let VariantFields::Tuple(fields) = &v.fields else { continue };
             let [field] = fields.as_slice() else { continue };
@@ -198,16 +199,21 @@ pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[
             };
             let owner = renderer.path(payload);
             if !excluded(&owner) && classifier.mapping(&owner).is_none() {
-                variants.entry(owner).or_default().push(format!("{}::{}(view_)", rust_path(&def.public), raw(&v.name)));
+                let pattern = format!("{}::{}(view_)", rust_path(&def.public), raw(&v.name));
+                if let [lt] = def.call_lifetimes.as_slice()
+                    && let Type::BorrowedRef { lifetime: Some(borrow), is_mutable: false, .. } = field && borrow == lt {
+                    walks.record(payload, lt, &pattern, classifier, renderer);
+                }
+                variants.entry(owner).or_default().push(pattern);
             }
         }
         for f in functions {
             if f.owner.is_none() && !excluded(&f.path) && def.call_lifetimes.len() == 1
-                && let Some((node, visitor)) = walk::infer(f, classifier, renderer, event)
-                && let Some(patterns) = shared_variants.get(&node)
+                && let Some((key, visitor)) = walk::infer(f, classifier, renderer, event)
+                && let Some((patterns, field)) = walks.resolve(&key)
                 && classifier.classify(f).class == Class::Decision {
                 candidates.entry(f.path.clone()).or_default().push(Reader::Walk {
-                    producer: producer.clone(), patterns: vec![patterns.join(" | ")], visitor, event: def.public.clone(),
+                    producer: producer.clone(), patterns: vec![patterns.join(" | ")], field, visitor, event: def.public.clone(),
                 });
             }
             let Some(owner) = &f.owner else { continue };
@@ -263,8 +269,8 @@ pub(super) fn member(f: &Function, reader: &Reader) -> Member {
             let (ty, value, tuples) = output.lower(&format!("{call}.{}()", raw(&f.name)));
             (producer, patterns, ty, value, tuples, None)
         }
-        Reader::Walk { producer, patterns, visitor, .. } => {
-            (producer, patterns, "usize".into(), visitor.count(&f.path), Vec::new(), Some(visitor))
+        Reader::Walk { producer, patterns, visitor, field, .. } => {
+            (producer, patterns, "usize".into(), visitor.count(&f.path, field.as_deref()), Vec::new(), Some(visitor))
         }
     };
     let group = free_name(producer, true);
@@ -288,7 +294,11 @@ pub(super) fn member(f: &Function, reader: &Reader) -> Member {
     let mut source = wrapper(Place::Free, &f.path, &name, &params, &result, &[], &setup, "answer_.expect(\"completed event observation\")?", &requirements);
     if let Some(visitor) = visitor {
         let hooks = visitor.hooks.join(", ");
-        source.insert_str(0, &format!("/// Counts calls to one visitor hook ({hooks}). A different event variant returns None.\n"));
+        let field = match reader {
+            Reader::Walk { field: Some(path), .. } => format!(" Borrows the public field `{path}`."),
+            _ => String::new(),
+        };
+        source.insert_str(0, &format!("/// Counts calls to one visitor hook ({hooks}).{field} A different event variant returns None.\n"));
     }
     free_member(&f.path, name, source, requirements, tuples)
 }

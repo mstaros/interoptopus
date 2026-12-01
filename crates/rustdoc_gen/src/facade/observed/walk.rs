@@ -55,6 +55,55 @@ pub(super) fn record_visitors(krate: &Crate, renderer: &Renderer, public: &HashM
     }
 }
 
+/// Compare nominal types across rustdoc files, binding only the event lifetime.
+fn input_key(path: &rustdoc_types::Path, lifetimes: &[String], classifier: &Classifier<'_>, renderer: &Renderer) -> Option<String> {
+    let mut key = renderer.path(path);
+    if classifier.excludes(&key) || classifier.mapping(&key).is_some() { return None; }
+    let args = plain_args(path)?;
+    if !args.is_empty() {
+        let args = args.iter().map(|arg| match arg {
+            GenericArg::Lifetime(lt) if lifetimes.contains(lt) => Some("'_".to_owned()),
+            GenericArg::Type(Type::ResolvedPath(inner)) => input_key(inner, lifetimes, classifier, renderer),
+            GenericArg::Type(Type::Primitive(name)) => Some(name.clone()),
+            _ => None,
+        }).collect::<Option<Vec<_>>>()?;
+        let _ = write!(key, "<{}>", args.join(","));
+    }
+    Some(key)
+}
+
+#[derive(Default)]
+pub(super) struct Inputs {
+    direct: BTreeMap<String, Vec<String>>,
+    fields: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+}
+
+impl Inputs {
+    pub(super) fn record(&mut self, payload: &rustdoc_types::Path, lt: &String, pattern: &str, classifier: &Classifier<'_>, renderer: &Renderer) {
+        let Some(key) = input_key(payload, std::slice::from_ref(lt), classifier, renderer) else { return };
+        self.direct.entry(key).or_default().push(pattern.to_owned());
+        let owner = renderer.path(payload);
+        let Some(record) = classifier.implementations().observation_fields.get(&owner) else { return };
+        if classifier.excludes(&record.public) || !plain_args(payload).is_some_and(|args| args.len() == record.lifetimes.len()
+            && args.iter().all(|arg| matches!(arg, GenericArg::Lifetime(name) if name == lt))) { return; }
+        for (field, ty) in &record.fields {
+            if let Type::ResolvedPath(path) = ty
+                && super::permitted_field(classifier, &owner, &record.public, field)
+                && let Some(key) = input_key(path, &record.lifetimes, classifier, renderer) {
+                self.fields.entry(key).or_default().entry(format!("{}::{field}", record.public)).or_default().push(pattern.to_owned());
+            }
+        }
+    }
+
+    pub(super) fn resolve(&self, key: &str) -> Option<(&[String], Option<String>)> {
+        if let Some(patterns) = self.direct.get(key) { return Some((patterns, None)); }
+        let fields = self.fields.get(key)?;
+        if fields.len() != 1 { return None; }
+        let (field, patterns) = fields.first_key_value()?;
+        Some((patterns, Some(field.clone())))
+    }
+}
+
 /// The visitor, node and event must agree on the one freely chosen lifetime.
 pub(super) fn infer(f: &Function, classifier: &Classifier<'_>, renderer: &Renderer, event: &str) -> Option<(String, Visitor)> {
     if f.owner.is_some() || f.deprecated || f.header.is_unsafe || f.header.is_async || !matches!(f.header.abi, rustdoc_types::Abi::Rust)
@@ -63,14 +112,15 @@ pub(super) fn infer(f: &Function, classifier: &Classifier<'_>, renderer: &Render
     let [(_, Type::BorrowedRef { lifetime: None, is_mutable: true, type_: visitor }),
         (_, Type::BorrowedRef { lifetime, is_mutable: false, type_: node })] = f.params.as_slice() else { return None };
     let (Type::Generic(v), Type::ResolvedPath(node)) = (&**visitor, &**node) else { return None };
-    if lifetime.as_ref().is_some_and(|name| name != lt) || !(matches!(plain_args(node), Some([])) || one_lifetime(node) == Some(lt)) { return None; }
+    if lifetime.as_ref().is_some_and(|name| name != lt) { return None; }
+    let key = input_key(node, &f.local_lifetimes, classifier, renderer)?;
     let [GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None }] = f.generics.get(v)?.as_slice() else { return None };
     if !generic_params.is_empty() || one_lifetime(trait_) != Some(lt) { return None; }
     let canonical = renderer.path(trait_);
     let mut visitor = classifier.implementations().event_visitors.get(&(canonical.clone(), event.to_owned()))?.clone();
     if classifier.excludes(&canonical) || classifier.excludes(&visitor.public) || classifier.mapping(&canonical).is_some() { return None; }
     visitor.hooks.retain(|hook| !classifier.excludes(&format!("{canonical}::{hook}")) && !classifier.excludes(&format!("{}::{hook}", visitor.public)));
-    (!visitor.hooks.is_empty()).then(|| (renderer.path(node), visitor))
+    (!visitor.hooks.is_empty()).then_some((key, visitor))
 }
 
 impl Visitor {
@@ -89,12 +139,30 @@ impl Visitor {
         format!("let hook_ = match hook.as_str() {{ {choices}_ => return Err(runtime::error(\"unknown visitor hook\")) }};")
     }
 
-    pub(super) fn count(&self, path: &str) -> String {
+    pub(super) fn count(&self, path: &str, field: Option<&str>) -> String {
         let callee = rust_path(path);
+        let input = field.and_then(|p| p.rsplit_once("::")).map_or_else(|| "view_".to_owned(), |(_, name)| format!("&view_.{}", raw(name)));
         let mut arms = String::new();
         for i in 0..self.hooks.len() {
-            let _ = write!(arms, "{i} => {{ let mut visitor = WalkCounter::<{i}>(0); {callee}(&mut visitor, view_); visitor.0 }}, ");
+            let _ = write!(arms, "{i} => {{ let mut visitor = WalkCounter::<{i}>(0); {callee}(&mut visitor, {input}); visitor.0 }}, ");
         }
         format!("match hook_ {{ {arms}_ => unreachable!() }}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walks_require_one_source_field_and_prefer_the_payload() {
+        let mut inputs = Inputs::default();
+        let first = vec!["First(view_)".to_owned(), "AlsoFirst(view_)".to_owned()];
+        inputs.fields.entry("Node".into()).or_default().insert("Pair::left".into(), first.clone());
+        assert_eq!(inputs.resolve("Node"), Some((first.as_slice(), Some("Pair::left".into()))));
+        inputs.fields.get_mut("Node").unwrap().insert("Pair::right".into(), first.clone());
+        assert!(inputs.resolve("Node").is_none());
+        inputs.direct.insert("Node".into(), first.clone());
+        assert_eq!(inputs.resolve("Node"), Some((first.as_slice(), None)));
     }
 }

@@ -39,6 +39,13 @@ fn main() {
                 Some((seen.0, repeat.0))
             } else { None };
             println!("event-walk={walked:?}");
+            let projected = if let demo::SampleEvent::Backup(backup) = event {
+                let (mut seen, mut repeat) = (Seen(0), Repeat(0));
+                demo::inspect_items(&mut seen, &backup.items);
+                demo::inspect_items(&mut repeat, &backup.items);
+                Some((seen.0, repeat.0))
+            } else { None };
+            println!("field-walk={projected:?}");
         });
     }
     for value in [0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, u32::MAX] {
@@ -843,6 +850,12 @@ static class Program
                     var repeat = Interop.demo_inspect_backup(scope, repeatHook).AsOk();
                     if (seen.IsSome != repeat.IsSome) throw new Exception("walk presence mismatch");
                     Console.WriteLine("event-walk=" + (seen.IsNone ? "None" : $"Some(({seen.AsSome()}, {repeat.AsSome()}))"));
+                    using var fieldSeenHook = "seen".Utf8();
+                    using var fieldRepeatHook = "repeat".Utf8();
+                    var fieldSeen = Interop.demo_inspect_items(scope, fieldSeenHook).AsOk();
+                    var fieldRepeat = Interop.demo_inspect_items(scope, fieldRepeatHook).AsOk();
+                    if (fieldSeen.IsSome != fieldRepeat.IsSome) throw new Exception("field walk presence mismatch");
+                    Console.WriteLine("field-walk=" + (fieldSeen.IsNone ? "None" : $"Some(({fieldSeen.AsSome()}, {fieldRepeat.AsSome()}))"));
                     using var unknown = "unknown".Utf8();
                     if (!Interop.demo_inspect_backup(scope, unknown).IsErr) throw new Exception("unknown hook");
                 }
@@ -853,7 +866,8 @@ static class Program
             if (!Interop.demo_sample_event_as_reading(saved).IsErr) throw new Exception("expired reading");
             if (!Interop.demo_backup_item_count(saved).IsErr) throw new Exception("expired borrowed payload");
             using var expiredHook = "seen".Utf8();
-            if (!Interop.demo_inspect_backup(saved, expiredHook).IsErr) throw new Exception("expired walk");
+            using var expiredFieldHook = "seen".Utf8();
+            if (!Interop.demo_inspect_backup(saved, expiredHook).IsErr || !Interop.demo_inspect_items(saved, expiredFieldHook).IsErr) throw new Exception("expired walk");
         }
         foreach (uint value in new uint[] { 0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, uint.MaxValue }) {
             var result = Interop.demo_echo_scalar(value);

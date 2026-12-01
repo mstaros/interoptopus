@@ -1082,6 +1082,10 @@ pub trait BackupVisitor<'a>: Sized {
 pub fn inspect_backup<'a, V: BackupVisitor<'a>>(visitor: &mut V, backup: &'a Backup) {
     for _ in &backup.items { visitor.repeat(SampleEvent::Backup(backup)); }
 }
+#[allow(clippy::ptr_arg)]
+pub fn inspect_items<'visit, V: BackupVisitor<'visit>>(visitor: &mut V, items: &Vec<u32>) {
+    for _ in items { visitor.repeat(SampleEvent::Empty); }
+}
 pub fn echo_scalar(value: char) -> char { value }
 pub fn first_scalar(values: &[char], fallback: Option<char>) -> Option<char> { values.first().copied().or(fallback) }
 
@@ -3312,7 +3316,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (304, 228),
+            (305, 228),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3716,13 +3720,15 @@ impl Local {
         assert!(!filtered.contains("pub fn item_survey_reverse_with_journal("));
         assert!(filtered.contains("pub fn item_survey_reserved_with_journal("));
         manifest.configuration.exclude_paths.clone_from(&previous_excludes);
-        manifest.configuration.exclude_paths.extend(["demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
+        manifest.configuration.exclude_paths.extend(["demo::Backup::items", "demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
             "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark", "demo::PlainInspection::number", "demo::SampleCounter::counter_read", "demo::SampleCounter::count_forward", "demo::SampleCounter::sample_label", "demo::SampleCounter::sample_pair"].map(str::to_owned));
         manifest.configuration.exclude_paths.extend(["demo::builder::Options::toggle", "demo::builder::Options::transform", "demo::builder::keeps_even"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
         analyze(&analysis).expect("recheck adapted visitors");
         generate(&request).expect("generate the remaining visits");
         let filtered = fs::read_to_string(&generated.rust_module).unwrap();
+        assert!(filtered.contains("pub fn demo_inspect_backup("));
+        assert!(!filtered.contains("pub fn demo_inspect_items("));
         assert!(!filtered.contains("pub fn revise_with_toggle("));
         assert!(!filtered.contains("pub fn choose_rule_with_keeps_even("));
         assert!(!filtered.contains("pub fn revise_with_choose_rule_with_keeps_even("));
@@ -3767,6 +3773,7 @@ impl Local {
         assert!(!filtered.contains("demo_window_locate_via_from_workspace"));
         assert!(!filtered.contains("pub fn demo_backup_item_count("));
         assert!(!filtered.contains("pub fn demo_inspect_backup("));
+        assert!(!filtered.contains("pub fn demo_inspect_items("));
         assert!(filtered.contains("pub fn demo_pair_view_score("));
         assert!(filtered.contains("pub fn demo_pair_view_into_event("));
         assert!(!filtered.contains("pub fn item_review_branch_with_mark("));

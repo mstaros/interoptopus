@@ -432,6 +432,13 @@ struct BorrowedParser {
     error: String,
 }
 
+#[derive(Debug)]
+pub struct ObservationFields {
+    pub public: String,
+    pub lifetimes: Vec<String>,
+    pub fields: Vec<(String, Type)>,
+}
+
 /// Trait implementations listed in rustdoc JSON, plus the type facts proposals need.
 ///
 /// Each trait keeps its implementing types as the renderer writes them. Blanket and negative
@@ -441,7 +448,7 @@ pub struct Implementations {
     /// Concrete nominal values with an explicit, unconditional standard conversion into usize.
     pub(crate) usize_sources: BTreeSet<String>,
     /// Public fields that may be read while a callback owns a shared borrow of a non-packed record.
-    pub(crate) observation_fields: BTreeMap<String, (String, Vec<(String, Type)>)>,
+    pub(crate) observation_fields: BTreeMap<String, ObservationFields>,
     /// Public synchronous event sources, keyed by the enum they lend to the callback.
     pub(crate) event_sources: crate::facade::observed::Sources,
     /// Defaulted visitor traits and their hooks taking a callback's event by value.
@@ -799,7 +806,8 @@ impl Implementations {
                     _ => None,
                 }).collect();
             if !readable.is_empty() {
-                self.observation_fields.insert(canonical.clone(), (public.to_owned(), readable));
+                let lifetimes = structure.generics.params.iter().map(|p| p.name.clone()).collect();
+                self.observation_fields.insert(canonical.clone(), ObservationFields { public: public.to_owned(), lifetimes, fields: readable });
             }
             if structure.generics.params.is_empty() {
                 let mut vectors = fields.iter().filter_map(|id| krate.index.get(id)).filter_map(|field| {
