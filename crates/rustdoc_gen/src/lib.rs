@@ -1072,7 +1072,11 @@ pub fn observe_samples(text: &str, readings: bool, mut callback: impl for<'a> Fn
     callback("flag", SampleEvent::Flag(FlagView(&flag, &idx, &opt)));
     let reading = gauges::Reading { value: if flag { -7 } else { 0 }, bytes: vec![3], note: None };
     if readings { callback("reading", SampleEvent::Reading(&reading)); }
-    let backup = Backup { items: if flag { vec![1, 2] } else { Vec::new() }, _marker: Default::default() };
+    let backup = Backup {
+        items: if flag { vec![1, 2] } else { Vec::new() },
+        markers: flag.then(|| text.encode_utf16().skip(1).collect()),
+        _marker: Default::default(),
+    };
     callback("backup", SampleEvent::Backup(&backup));
     let summary = Window(text.as_bytes()).locate();
     callback("window", SampleEvent::Window(&summary));
@@ -1091,6 +1095,10 @@ pub fn inspect_items<'visit, V: BackupVisitor<'visit>>(visitor: &mut V, items: &
 #[allow(clippy::ptr_arg)]
 pub fn inspect_bytes<'visit, V: BackupVisitor<'visit>>(visitor: &mut V, bytes: &Vec<u8>) {
     for _ in bytes { visitor.repeat(SampleEvent::Empty); }
+}
+#[allow(clippy::ptr_arg)]
+pub fn inspect_markers<'visit, V: BackupVisitor<'visit>>(visitor: &mut V, markers: &Vec<u16>) {
+    for _ in markers { visitor.repeat(SampleEvent::Empty); }
 }
 pub fn echo_scalar(value: char) -> char { value }
 pub fn first_scalar(values: &[char], fallback: Option<char>) -> Option<char> { values.first().copied().or(fallback) }
@@ -1178,7 +1186,7 @@ impl Drop for Journal {
 impl SurveySink for Journal { fn observe(&mut self, value: String) { self.rows.push(value); } }
 impl OtherSink for Journal {}
 #[derive(Default)]
-pub struct Backup { pub items: Vec<u32>, _marker: std::rc::Rc<()> }
+pub struct Backup { pub items: Vec<u32>, pub markers: Option<Vec<u16>>, _marker: std::rc::Rc<()> }
 impl Backup {
     pub fn item_count(&self) -> usize { self.items.len() }
 }
@@ -3322,7 +3330,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (306, 228),
+            (307, 228),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3726,7 +3734,7 @@ impl Local {
         assert!(!filtered.contains("pub fn item_survey_reverse_with_journal("));
         assert!(filtered.contains("pub fn item_survey_reserved_with_journal("));
         manifest.configuration.exclude_paths.clone_from(&previous_excludes);
-        manifest.configuration.exclude_paths.extend(["demo::WindowSummary::data", "demo::Backup::items", "demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
+        manifest.configuration.exclude_paths.extend(["demo::WindowSummary::data", "demo::Backup::items", "demo::Backup::markers", "demo::Shelf::fragile", "demo::ShelfMatches::tail", "demo::gauges::Tape::samples", "demo::Item::tape",
             "demo::Repo::sample_entry", "demo::Entry::labels", "demo::AttachedListing::into_contents", "demo::AttachedListing::checked_piece", "demo::Worksheet::seal", "demo::ShelfMatches::read_mark", "demo::PlainInspection::number", "demo::SampleCounter::counter_read", "demo::SampleCounter::count_forward", "demo::SampleCounter::sample_label", "demo::SampleCounter::sample_pair"].map(str::to_owned));
         manifest.configuration.exclude_paths.extend(["demo::builder::Options::toggle", "demo::builder::Options::transform", "demo::builder::keeps_even"].map(str::to_owned));
         manifest.write(&manifest_path).expect("exclude one listing and one adaptor");
@@ -3736,6 +3744,7 @@ impl Local {
         assert!(filtered.contains("pub fn demo_inspect_backup("));
         assert!(!filtered.contains("pub fn demo_inspect_items("));
         assert!(filtered.contains("pub fn demo_inspect_bytes("));
+        assert!(!filtered.contains("pub fn demo_inspect_markers("));
         assert!(filtered.contains("Borrows the public field `demo_gauges::Reading::bytes`."));
         assert!(!filtered.contains("`demo::WindowSummary::data`"));
         assert!(!filtered.contains("pub fn revise_with_toggle("));

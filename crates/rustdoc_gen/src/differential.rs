@@ -12,7 +12,7 @@ fn csv<T: Display>(items: impl IntoIterator<Item = T>) -> String {
     items.into_iter().map(|value| value.to_string()).collect::<Vec<_>>().join(",")
 }
 fn main() {
-    for text in ["", "value"] {
+    for text in ["", "v", "value"] {
         demo::observe_samples(text, !text.is_empty(), |label, event| {
             let read = match event { demo::SampleEvent::Flag(view) => view.enabled().to_string(), _ => "none".into() };
             let ids = match event {
@@ -57,6 +57,16 @@ fn main() {
                 seen.0
             });
             println!("bytes-walk={walked:?}");
+            let markers = match event {
+                demo::SampleEvent::Backup(backup) => backup.markers.as_ref(),
+                _ => None,
+            };
+            let count = markers.map(|values| {
+                let mut seen = Seen(0);
+                demo::inspect_markers(&mut seen, values);
+                seen.0
+            });
+            println!("marker-walk={count:?}");
         });
     }
     for value in [0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, u32::MAX] {
@@ -838,7 +848,7 @@ static class Program
 
     static void Main()
     {
-        foreach (string inputText in new[] { "", "value" }) {
+        foreach (string inputText in new[] { "", "v", "value" }) {
             DemoObserveSamplesScope saved = default;
             using var observer = new DemoObserveSamplesScopeCallback((scope, label) => {
                 using (label) {
@@ -870,6 +880,9 @@ static class Program
                     using var bytesHook = "seen".Utf8();
                     var bytesWalk = Interop.demo_inspect_bytes(scope, bytesHook).AsOk();
                     Console.WriteLine("bytes-walk=" + (bytesWalk.IsNone ? "None" : $"Some({bytesWalk.AsSome()})"));
+                    using var markerHook = "seen".Utf8();
+                    var markers = Interop.demo_inspect_markers(scope, markerHook).AsOk();
+                    Console.WriteLine("marker-walk=" + (markers.IsNone ? "None" : $"Some({markers.AsSome()})"));
                     using var unknown = "unknown".Utf8();
                     if (!Interop.demo_inspect_backup(scope, unknown).IsErr) throw new Exception("unknown hook");
                 }

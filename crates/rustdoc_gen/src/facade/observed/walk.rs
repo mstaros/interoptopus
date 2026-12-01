@@ -72,10 +72,14 @@ fn input_key(path: &rustdoc_types::Path, lifetimes: &[String], classifier: &Clas
     Some(key)
 }
 
+type FieldPatterns = BTreeMap<String, BTreeMap<String, Vec<String>>>;
+pub type Routes = Vec<(String, Option<String>)>;
+
 #[derive(Default)]
 pub(super) struct Inputs {
     direct: BTreeMap<String, Vec<String>>,
-    fields: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    fields: FieldPatterns,
+    optional_fields: FieldPatterns,
 }
 
 impl Inputs {
@@ -90,18 +94,28 @@ impl Inputs {
             if let Type::ResolvedPath(path) = ty
                 && super::permitted_field(classifier, &owner, &record.public, field)
                 && let Some(key) = input_key(path, &record.lifetimes, classifier, renderer) {
-                self.fields.entry(key).or_default().entry(format!("{}::{field}", record.public)).or_default().push(pattern.to_owned());
+                let field_path = format!("{}::{field}", record.public);
+                self.fields.entry(key).or_default().entry(field_path.clone()).or_default().push(pattern.to_owned());
+                if renderer.path(path) == "core::option::Option"
+                    && let Some([GenericArg::Type(Type::ResolvedPath(inner))]) = plain_args(path)
+                    && let Some(inner_key) = input_key(inner, &record.lifetimes, classifier, renderer) {
+                    self.optional_fields.entry(inner_key).or_default().entry(field_path).or_default().push(pattern.to_owned());
+                }
             }
         }
     }
 
-    pub(super) fn resolve(&self, key: &str) -> Option<Vec<(String, Option<String>)>> {
-        if let Some(patterns) = self.direct.get(key) { return Some(vec![(patterns.join(" | "), None)]); }
-        let fields = self.fields.get(key)?;
+    pub(super) fn resolve(&self, key: &str) -> Option<(Routes, bool)> {
+        if let Some(patterns) = self.direct.get(key) { return Some((vec![(patterns.join(" | "), None)], false)); }
+        // Prefer exact field types. Unwrap one Option only when no exact field supplies this input.
+        let (fields, optional) = match self.fields.get(key) {
+            Some(fields) => (fields, false),
+            None => (self.optional_fields.get(key)?, true),
+        };
         // Different event variants can supply different fields. Within one variant the field must be unique.
         let mut seen = std::collections::BTreeSet::new();
         if !fields.values().flatten().all(|pattern| seen.insert(pattern)) { return None; }
-        Some(fields.iter().map(|(field, patterns)| (patterns.join(" | "), Some(field.clone()))).collect())
+        Some((fields.iter().map(|(field, patterns)| (patterns.join(" | "), Some(field.clone()))).collect(), optional))
     }
 }
 
@@ -140,14 +154,16 @@ impl Visitor {
         format!("let hook_ = match hook.as_str() {{ {choices}_ => return Err(runtime::error(\"unknown visitor hook\")) }};")
     }
 
-    pub(super) fn count(&self, path: &str, field: Option<&str>) -> String {
+    pub(super) fn count(&self, path: &str, field: Option<&str>, optional: bool) -> String {
         let callee = rust_path(path);
         let input = field.and_then(|p| p.rsplit_once("::")).map_or_else(|| "view_".to_owned(), |(_, name)| format!("&view_.{}", raw(name)));
+        let argument = if optional { "value_" } else { &input };
         let mut arms = String::new();
         for i in 0..self.hooks.len() {
-            let _ = write!(arms, "{i} => {{ let mut visitor = WalkCounter::<{i}>(0); {callee}(&mut visitor, {input}); visitor.0 }}, ");
+            let _ = write!(arms, "{i} => {{ let mut visitor = WalkCounter::<{i}>(0); {callee}(&mut visitor, {argument}); visitor.0 }}, ");
         }
-        format!("match hook_ {{ {arms}_ => unreachable!() }}")
+        let count = format!("match hook_ {{ {arms}_ => unreachable!() }}");
+        if optional { format!("::core::option::Option::as_ref({input}).map(|value_| {count})") } else { format!("Some({count})") }
     }
 }
 
@@ -159,15 +175,19 @@ mod tests {
     fn walks_require_one_field_per_variant_and_prefer_the_payload() {
         let mut inputs = Inputs::default();
         let first = vec!["First(view_)".to_owned(), "AlsoFirst(view_)".to_owned()];
+        inputs.optional_fields.entry("Node".into()).or_default().insert("Pair::maybe".into(), first.clone());
+        assert_eq!(inputs.resolve("Node"), Some((vec![(first.join(" | "), Some("Pair::maybe".into()))], true)));
+        inputs.optional_fields.get_mut("Node").unwrap().insert("Pair::other".into(), first.clone());
+        assert!(inputs.resolve("Node").is_none());
         inputs.fields.entry("Node".into()).or_default().insert("Pair::left".into(), first.clone());
         let mut expected = vec![(first.join(" | "), Some("Pair::left".into()))];
-        assert_eq!(inputs.resolve("Node"), Some(expected.clone()));
+        assert_eq!(inputs.resolve("Node"), Some((expected.clone(), false)));
         inputs.fields.get_mut("Node").unwrap().insert("Triple::middle".into(), vec!["Other(view_)".into()]);
         expected.push(("Other(view_)".into(), Some("Triple::middle".into())));
-        assert_eq!(inputs.resolve("Node"), Some(expected));
+        assert_eq!(inputs.resolve("Node"), Some((expected, false)));
         inputs.fields.get_mut("Node").unwrap().insert("Pair::right".into(), first.clone());
         assert!(inputs.resolve("Node").is_none());
         inputs.direct.insert("Node".into(), first.clone());
-        assert_eq!(inputs.resolve("Node"), Some(vec![(first.join(" | "), None)]));
+        assert_eq!(inputs.resolve("Node"), Some((vec![(first.join(" | "), None)], false)));
     }
 }
