@@ -1,5 +1,7 @@
 //! Read an enum and its actual variant during a higher-ranked synchronous callback.
 
+pub mod walk;
+
 use super::*;
 use rustdoc_types::{GenericParamDefKind, TraitBoundModifier};
 
@@ -7,12 +9,13 @@ use rustdoc_types::{GenericParamDefKind, TraitBoundModifier};
 pub type Sources = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 
 /// Discover producers from public functions in the actual Rust dependency inventory.
-pub fn record_sources(krate: &rustdoc_types::Crate, renderer: &Renderer, public: &HashMap<rustdoc_types::Id, String>,
-    sources: &mut Sources) {
+pub fn record(krate: &rustdoc_types::Crate, renderer: &Renderer, public: &HashMap<rustdoc_types::Id, String>,
+    facts: &mut crate::classify::Implementations) {
+    walk::record_visitors(krate, renderer, public, &mut facts.event_visitors);
     for (id, path) in public {
         if let Some(item) = krate.index.get(id) && item.crate_id == 0 && item.deprecation.is_none()
             && let rustdoc_types::ItemEnum::Function(f) = &item.inner && let Some((event, flags)) = event_type(f, renderer) {
-            sources.entry(event).or_default().insert(path.clone(), flags);
+            facts.event_sources.entry(event).or_default().insert(path.clone(), flags);
         }
     }
 }
@@ -50,6 +53,7 @@ fn is_str(t: &Type) -> bool { matches!(t, Type::Primitive(n) if n == "str") }
 #[derive(Clone, Debug)]
 pub enum Reader {
     Source,
+    Walk { producer: String, patterns: Vec<String>, visitor: walk::Visitor, event: String },
     Query { producer: String, patterns: Vec<String>, output: Output },
 }
 
@@ -198,6 +202,14 @@ pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[
             }
         }
         for f in functions {
+            if f.owner.is_none() && !excluded(&f.path) && def.call_lifetimes.len() == 1
+                && let Some((node, visitor)) = walk::infer(f, classifier, renderer, event)
+                && let Some(patterns) = shared_variants.get(&node)
+                && classifier.classify(f).class == Class::Decision {
+                candidates.entry(f.path.clone()).or_default().push(Reader::Walk {
+                    producer: producer.clone(), patterns: vec![patterns.join(" | ")], visitor, event: def.public.clone(),
+                });
+            }
             let Some(owner) = &f.owner else { continue };
             if owner != event && !owned_variants.contains_key(owner) && !shared_variants.contains_key(owner) { continue; }
             if !f.scoped_receiver || !matches!(f.receiver, Receiver::Value | Receiver::Shared) || !f.params.is_empty()
@@ -220,7 +232,7 @@ pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[
     let mut routes: BTreeMap<_, _> = candidates.into_iter().filter_map(|(path, mut choices)|
         (choices.len() == 1).then(|| (path, choices.pop().unwrap()))).collect();
     let used: BTreeSet<_> = routes.values().filter_map(|reader| match reader {
-        Reader::Query { producer, .. } => Some(producer.clone()), Reader::Source => None,
+        Reader::Query { producer, .. } | Reader::Walk { producer, .. } => Some(producer.clone()), Reader::Source => None,
     }).collect();
     for f in functions.iter().filter(|f| used.contains(&f.path)) {
         routes.insert(f.path.clone(), Reader::Source);
@@ -244,30 +256,50 @@ pub(super) fn factories(members: &[&Member]) -> Vec<Member> {
 }
 
 pub(super) fn member(f: &Function, reader: &Reader) -> Member {
-    let Reader::Query { producer, patterns, output } = reader else { return factory(&f.path) };
+    let (producer, patterns, inner, converted, tuples, visitor) = match reader {
+        Reader::Source => return factory(&f.path),
+        Reader::Query { producer, patterns, output } => {
+            let call = if patterns.is_empty() { "state_" } else { "view_" };
+            let (ty, value, tuples) = output.lower(&format!("{call}.{}()", raw(&f.name)));
+            (producer, patterns, ty, value, tuples, None)
+        }
+        Reader::Walk { producer, patterns, visitor, .. } => {
+            (producer, patterns, "usize".into(), visitor.count(&f.path), Vec::new(), Some(visitor))
+        }
+    };
     let group = free_name(producer, true);
     let name = free_name(&f.path, true);
     let variant = format!("Op{}", pascal(&name));
-    let call = if patterns.is_empty() { "state_" } else { "view_" };
-    let (inner, converted, tuples) = output.lower(&format!("{call}.{}()", raw(&f.name)));
     let (result, value) = if patterns.is_empty() { (inner, converted) } else {
-        // Owned and borrowed payloads bind different Rust types and need separate match arms.
         let arms = patterns.iter().map(|pattern| format!("{pattern} => Some({converted})")).collect::<Vec<_>>().join(", ");
         (format!("ffi::Option<{inner}>"), format!("ffi::Option::from(match state_ {{ {arms}, _ => None }})"))
     };
-    let part = scoped::Part::Operation { factory: group.clone(), variant: variant.clone(), fields: vec![], bindings: vec![], body: format!("Ok({value})"), result: result.clone() };
+    let mut params = vec![format!("scope: {}", scoped::scope_name(&group))];
+    let mut setup = Vec::new();
+    let (fields, bindings, arg) = if let Some(visitor) = visitor {
+        params.push("hook: ffi::String".into());
+        setup.push(visitor.select_hook());
+        (vec!["usize".into()], vec!["hook_".into()], "hook_, ")
+    } else { (vec![], vec![], "") };
+    let part = scoped::Part::Operation { factory: group.clone(), variant: variant.clone(), fields, bindings, body: format!("Ok({value})"), result: result.clone() };
     let requirements = ConversionRequirements { scope: Some(part), event_source: Some(producer.clone()), ..Default::default() };
-    let setup = vec!["let mut answer_ = None;".into(), format!("scoped_{group}::SLOT.with(|slot| slot.call(std::ptr::null(), scope.id, scoped_{group}::Call::{variant}(&mut answer_))).map_err(runtime::error)?;")];
-    let source = wrapper(Place::Free, &f.path, &name, &[format!("scope: {}", scoped::scope_name(&group))], &result, &[], &setup, "answer_.expect(\"completed event observation\")?", &requirements);
+    setup.push("let mut answer_ = None;".into());
+    setup.push(format!("scoped_{group}::SLOT.with(|slot| slot.call(std::ptr::null(), scope.id, scoped_{group}::Call::{variant}({arg}&mut answer_))).map_err(runtime::error)?;"));
+    let mut source = wrapper(Place::Free, &f.path, &name, &params, &result, &[], &setup, "answer_.expect(\"completed event observation\")?", &requirements);
+    if let Some(visitor) = visitor {
+        let hooks = visitor.hooks.join(", ");
+        source.insert_str(0, &format!("/// Counts calls to one visitor hook ({hooks}). A different event variant returns None.\n"));
+    }
     free_member(&f.path, name, source, requirements, tuples)
 }
 
-pub(super) fn render(member: &Member, members: &[&Member], sources: &Sources) -> Result<(String, String), String> {
+pub(super) fn render(member: &Member, members: &[&Member], classifier: &Classifier<'_>) -> Result<(String, String), String> {
     let Some(scoped::Part::Observed { producer }) = &member.requirements.scope else { unreachable!() };
     let group = &member.name;
     let (types, arms) = scoped::dispatch(group, members, None, true)?;
     let scope = scoped::scope_name(group);
     let native = rust_path(producer);
+    let sources = &classifier.implementations().event_sources;
     let flags = sources.values().find_map(|by_path| by_path.get(producer)).ok_or_else(|| format!("missing callback source {producer}"))?;
     let mut inputs = vec!["source: ffi::String".to_owned()];
     inputs.extend(flags.iter().map(|flag| format!("{flag}: bool")));
@@ -279,7 +311,17 @@ pub(super) fn render(member: &Member, members: &[&Member], sources: &Sources) ->
                 }}, |id| callback.call({scope} {{ id }}, ffi::String::from_string(event_.to_owned())))).err();
             }}
         }});");
-    let setup = vec!["let mut failure_ = None;".into(), call, "if let Some(error) = failure_ { return Err(runtime::error(error)); }".into()];
+    let visitors: BTreeMap<_, _> = members.iter().filter_map(|m| match classifier.observations.get(&m.path) {
+        Some(Reader::Walk { producer: source, visitor, event, .. }) if source == producer =>
+            Some((&visitor.public, (visitor, event))),
+        _ => None,
+    }).collect();
+    let mut setup = Vec::new();
+    if !visitors.is_empty() {
+        setup.push("struct WalkCounter<const HOOK: usize>(usize);".into());
+        setup.extend(visitors.values().map(|(visitor, event)| visitor.implementations(event)));
+    }
+    setup.extend(["let mut failure_ = None;".into(), call, "if let Some(error) = failure_ { return Err(runtime::error(error)); }".into()]);
     let source = wrapper(Place::Free, producer, group, &inputs, "()", &[], &setup, "()", &member.requirements);
     Ok((types, source))
 }

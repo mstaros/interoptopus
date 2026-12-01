@@ -1075,6 +1075,13 @@ pub fn observe_samples(text: &str, readings: bool, mut callback: impl for<'a> Fn
     let backup = Backup { items: if flag { vec![1, 2] } else { Vec::new() }, _marker: Default::default() };
     callback("backup", SampleEvent::Backup(&backup));
 }
+pub trait BackupVisitor<'a>: Sized {
+    fn seen(&mut self, _event: SampleEvent<'a>) {}
+    fn repeat(&mut self, event: SampleEvent<'a>) { self.seen(event); self.seen(event); }
+}
+pub fn inspect_backup<'a, V: BackupVisitor<'a>>(visitor: &mut V, backup: &'a Backup) {
+    for _ in &backup.items { visitor.repeat(SampleEvent::Backup(backup)); }
+}
 pub fn echo_scalar(value: char) -> char { value }
 pub fn first_scalar(values: &[char], fallback: Option<char>) -> Option<char> { values.first().copied().or(fallback) }
 
@@ -3305,7 +3312,7 @@ impl Local {
         assert!(generated.written);
         assert_eq!(
             (generated.emitted, generated.pending),
-            (303, 228),
+            (304, 228),
             "fixture members emitted and items awaiting decisions"
         );
         let source = fs::read_to_string(&generated.rust_module).expect("the facade reads back");
@@ -3759,6 +3766,7 @@ impl Local {
         assert!(!filtered.contains("predicate: Walk"));
         assert!(!filtered.contains("demo_window_locate_via_from_workspace"));
         assert!(!filtered.contains("pub fn demo_backup_item_count("));
+        assert!(!filtered.contains("pub fn demo_inspect_backup("));
         assert!(filtered.contains("pub fn demo_pair_view_score("));
         assert!(filtered.contains("pub fn demo_pair_view_into_event("));
         assert!(!filtered.contains("pub fn item_review_branch_with_mark("));

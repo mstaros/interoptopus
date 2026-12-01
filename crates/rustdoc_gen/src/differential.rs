@@ -24,6 +24,21 @@ fn main() {
             println!("event-reading={:?}", event.as_reading().map(|r| r.value));
             let count = match event { demo::SampleEvent::Backup(backup) => Some(backup.item_count()), _ => None };
             println!("event-count={count:?}");
+            struct Seen(usize);
+            impl<'a> demo::BackupVisitor<'a> for Seen {
+                fn seen(&mut self, _: demo::SampleEvent<'a>) { self.0 += 1; }
+            }
+            struct Repeat(usize);
+            impl<'a> demo::BackupVisitor<'a> for Repeat {
+                fn repeat(&mut self, _: demo::SampleEvent<'a>) { self.0 += 1; }
+            }
+            let walked = if let demo::SampleEvent::Backup(backup) = event {
+                let (mut seen, mut repeat) = (Seen(0), Repeat(0));
+                demo::inspect_backup(&mut seen, backup);
+                demo::inspect_backup(&mut repeat, backup);
+                Some((seen.0, repeat.0))
+            } else { None };
+            println!("event-walk={walked:?}");
         });
     }
     for value in [0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, u32::MAX] {
@@ -822,6 +837,14 @@ static class Program
                     Console.WriteLine("event-reading=" + (reading.IsNone ? "None" : $"Some({reading.AsSome().value_})"));
                     var count = Interop.demo_backup_item_count(scope).AsOk();
                     Console.WriteLine("event-count=" + (count.IsNone ? "None" : $"Some({count.AsSome()})"));
+                    using var seenHook = "seen".Utf8();
+                    using var repeatHook = "repeat".Utf8();
+                    var seen = Interop.demo_inspect_backup(scope, seenHook).AsOk();
+                    var repeat = Interop.demo_inspect_backup(scope, repeatHook).AsOk();
+                    if (seen.IsSome != repeat.IsSome) throw new Exception("walk presence mismatch");
+                    Console.WriteLine("event-walk=" + (seen.IsNone ? "None" : $"Some(({seen.AsSome()}, {repeat.AsSome()}))"));
+                    using var unknown = "unknown".Utf8();
+                    if (!Interop.demo_inspect_backup(scope, unknown).IsErr) throw new Exception("unknown hook");
                 }
             });
             using var inputString = inputText.Utf8();
@@ -829,6 +852,8 @@ static class Program
             if (!Interop.demo_sample_event_has_flag(saved).IsErr) throw new Exception("expired event scope");
             if (!Interop.demo_sample_event_as_reading(saved).IsErr) throw new Exception("expired reading");
             if (!Interop.demo_backup_item_count(saved).IsErr) throw new Exception("expired borrowed payload");
+            using var expiredHook = "seen".Utf8();
+            if (!Interop.demo_inspect_backup(saved, expiredHook).IsErr) throw new Exception("expired walk");
         }
         foreach (uint value in new uint[] { 0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, uint.MaxValue }) {
             var result = Interop.demo_echo_scalar(value);

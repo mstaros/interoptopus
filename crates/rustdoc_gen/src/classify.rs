@@ -444,6 +444,8 @@ pub struct Implementations {
     pub(crate) observation_fields: BTreeMap<String, (String, Vec<(String, Type)>)>,
     /// Public synchronous event sources, keyed by the enum they lend to the callback.
     pub(crate) event_sources: crate::facade::observed::Sources,
+    /// Defaulted visitor traits and their hooks taking a callback's event by value.
+    pub(crate) event_visitors: crate::facade::observed::walk::Visitors,
     by_trait: BTreeMap<String, BTreeSet<String>>,
     /// Trait references with their arguments, such as `core::convert::AsRef<[u8]>`.
     by_reference: BTreeMap<String, BTreeSet<String>>,
@@ -526,7 +528,7 @@ impl Implementations {
     pub fn add(&mut self, krate: &Crate) {
         let renderer = Renderer::new(krate);
         let public_paths = surface::public_paths(krate);
-        crate::facade::observed::record_sources(krate, &renderer, &public_paths, &mut self.event_sources);
+        crate::facade::observed::record(krate, &renderer, &public_paths, self);
         let mut type_paths = public_paths.clone();
         for item in krate.index.values().filter(|item| matches!(item.visibility, rustdoc_types::Visibility::Public)) {
             match &item.inner {
