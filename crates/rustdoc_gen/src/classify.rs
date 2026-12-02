@@ -488,8 +488,8 @@ pub struct Implementations {
     deref_targets: BTreeMap<String, String>,
     /// Concrete types whose unconditional Deref target is a standard Vec.
     vector_derefs: BTreeSet<String>,
-    /// Public collection types whose full-range Index output is a slice for every instantiation.
-    pub(crate) full_slice_indexes: BTreeMap<String, String>,
+    /// Public path for each unconditional full-range slice index, with the element's type-argument position when known.
+    pub(crate) full_slice_indexes: BTreeMap<String, (String, Option<usize>)>,
     /// Concrete services implementing unconditional Deref, indexed by the exact target type.
     deref_sources: BTreeMap<String, BTreeSet<String>>,
     /// Unconditional derefs to the wrapper's sole type argument, with inherent names that shadow its readers.
@@ -595,9 +595,9 @@ impl Implementations {
             match &item.inner {
                 ItemEnum::Impl(implementation) => {
                     self.implementation(krate, &renderer, implementation);
-                    if item.deprecation.is_none() && let Some(owner) = full_slice_index(krate, &renderer, implementation)
+                    if item.deprecation.is_none() && let Some((owner, element)) = full_slice_index(krate, &renderer, implementation)
                         && let Some(public) = public_paths.get(&owner.id) {
-                        self.full_slice_indexes.insert(renderer.path(owner), public.clone());
+                        self.full_slice_indexes.insert(renderer.path(owner), (public.clone(), slice_element_parameter(owner, element)));
                     }
                     if let Some(source) = borrowed_byte_view(krate, &renderer, implementation) {
                         self.borrowed_byte_views.insert(source);
@@ -3555,8 +3555,14 @@ pub fn plain_args(path: &Path) -> Option<&[GenericArg]> {
     }
 }
 
-/// The owner of an `Index` impl that yields a slice for `..` on every instantiation.
-fn full_slice_index<'a>(krate: &Crate, renderer: &Renderer, imp: &'a Impl) -> Option<&'a Path> {
+/// A bare impl parameter identifies the element among the collection's type arguments.
+fn slice_element_parameter(owner: &Path, element: &Type) -> Option<usize> {
+    let Type::Generic(_) = element else { return None };
+    plain_args(owner)?.iter().filter_map(|arg| match arg { GenericArg::Type(ty) => Some(ty), _ => None }).position(|ty| ty == element)
+}
+
+/// The owner and slice element of an `Index` impl that accepts `..` on every instantiation.
+fn full_slice_index<'a>(krate: &'a Crate, renderer: &Renderer, imp: &'a Impl) -> Option<(&'a Path, &'a Type)> {
     const SLICE_INDEX: &str = "core::slice::index::SliceIndex";
     let index = imp.trait_.as_ref()?;
     if imp.is_negative || imp.is_synthetic || imp.blanket_impl.is_some() || renderer.path(index) != "core::ops::index::Index" { return None; }
@@ -3569,13 +3575,14 @@ fn full_slice_index<'a>(krate: &Crate, renderer: &Renderer, imp: &'a Impl) -> Op
         _ => None,
     })?;
     if let Type::ResolvedPath(range) = subscript {
+        let Type::Slice(element) = output else { return None };
         return (renderer.path(range) == "core::ops::range::RangeFull" && matches!(plain_args(range), Some([]))
-            && matches!(output, Type::Slice(_)) && surface::general_receiver(krate, imp, source)).then_some(source);
+            && surface::general_receiver(krate, imp, source)).then_some((source, element.as_ref()));
     }
     let Type::Generic(index_name) = subscript else { return None };
     let Type::QualifiedPath { name, args: None, self_type, trait_: Some(projection) } = output else { return None };
-    if name != "Output" || self_type.as_ref() != subscript || renderer.path(projection) != SLICE_INDEX
-        || !matches!(plain_args(projection), Some([GenericArg::Type(Type::Slice(_))])) { return None; }
+    if name != "Output" || self_type.as_ref() != subscript || renderer.path(projection) != SLICE_INDEX { return None; }
+    let [GenericArg::Type(Type::Slice(element))] = plain_args(projection)? else { return None };
     let projection = portable_path(projection, renderer);
 
     // RangeFull satisfies SliceIndex<[T]> with Output = [T]. Discharge only that obligation,
@@ -3594,7 +3601,7 @@ fn full_slice_index<'a>(krate: &Crate, renderer: &Renderer, imp: &'a Impl) -> Op
     (!bounds.is_empty() && bounds.iter().all(|b| matches!(b,
         GenericBound::TraitBound { trait_, generic_params, modifier: TraitBoundModifier::None }
             if generic_params.is_empty() && portable_path(trait_, renderer) == projection))
-        && surface::general_receiver(krate, &general, source)).then_some(source)
+        && surface::general_receiver(krate, &general, source)).then_some((source, element.as_ref()))
 }
 
 /// A single standard Deref impl for Wrapper<P> with Target = P. Any extra obligation could specialize the impl.

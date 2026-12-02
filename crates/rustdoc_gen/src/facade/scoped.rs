@@ -99,7 +99,7 @@ fn field_projections(ty: &Type, classifier: &Classifier<'_>, renderer: &Renderer
             let canonical = renderer.path(collection);
             if classifier.mapping(&canonical).is_some() || classifier.excludes(&canonical) { continue; }
             let known_vec = canonical == "alloc::vec::Vec" && matches!(plain_args(collection), Some([GenericArg::Type(_)]));
-            let indexed = facts.full_slice_indexes.get(&canonical).is_some_and(|public|
+            let indexed = facts.full_slice_indexes.get(&canonical).is_some_and(|(public, _)|
                 !classifier.excludes(public) && !facts.path_from_root(public).is_some_and(|p| classifier.excludes(&p)));
             if known_vec || indexed { projections.push(FieldProjection::NestedLength(child.to_owned())); }
         }

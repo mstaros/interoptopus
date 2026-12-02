@@ -53,7 +53,7 @@ fn is_str(t: &Type) -> bool { matches!(t, Type::Primitive(n) if n == "str") }
 #[derive(Clone, Debug)]
 pub enum Reader {
     Source,
-    Walk { producer: String, inputs: walk::Routes, optional: bool, visitor: walk::Visitor, event: String },
+    Walk { producer: String, inputs: walk::Routes, visitor: walk::Visitor, event: String },
     Query { producer: String, patterns: Vec<String>, output: Output },
 }
 
@@ -210,10 +210,10 @@ pub fn infer(classifier: &mut Classifier<'_>, renderer: &Renderer, functions: &[
         for f in functions {
             if f.owner.is_none() && !excluded(&f.path) && def.call_lifetimes.len() == 1
                 && let Some((key, visitor)) = walk::infer(f, classifier, renderer, event)
-                && let Some((inputs, optional)) = walks.resolve(&key)
+                && let Some(inputs) = walks.resolve(&key)
                 && classifier.classify(f).class == Class::Decision {
                 candidates.entry(f.path.clone()).or_default().push(Reader::Walk {
-                    producer: producer.clone(), inputs, optional, visitor, event: def.public.clone(),
+                    producer: producer.clone(), inputs, visitor, event: def.public.clone(),
                 });
             }
             let Some(owner) = &f.owner else { continue };
@@ -277,12 +277,12 @@ pub(super) fn member(f: &Function, reader: &Reader) -> Member {
             };
             (producer, result, tuples, None)
         }
-        Reader::Walk { producer, inputs, optional, visitor, .. } => {
+        Reader::Walk { producer, inputs, visitor, .. } => {
             let result = variant_result("usize", inputs.iter().map(|(pattern, field)| {
-                let count = visitor.count(&f.path, field.as_deref(), *optional);
+                let count = visitor.count(&f.path, field);
                 format!("{pattern} => {count}")
             }));
-            (producer, result, Vec::new(), Some(visitor))
+            (producer, result, Vec::new(), Some((visitor, inputs.iter().any(|(_, input)| input.indexed()))))
         }
     };
     let group = free_name(producer, true);
@@ -290,26 +290,30 @@ pub(super) fn member(f: &Function, reader: &Reader) -> Member {
     let variant = format!("Op{}", pascal(&name));
     let mut params = vec![format!("scope: {}", scoped::scope_name(&group))];
     let mut setup = Vec::new();
-    let (fields, bindings, arg) = if let Some(visitor) = visitor {
+    let (fields, bindings, arg) = if let Some((visitor, indexed)) = visitor {
         params.push("hook: ffi::String".into());
         setup.push(visitor.select_hook());
-        (vec!["usize".into()], vec!["hook_".into()], "hook_, ")
+        if indexed {
+            params.push("index: usize".into());
+            (vec!["usize".into(), "usize".into()], vec!["hook_".into(), "index".into()], "hook_, index, ")
+        } else { (vec!["usize".into()], vec!["hook_".into()], "hook_, ") }
     } else { (vec![], vec![], "") };
     let part = scoped::Part::Operation { factory: group.clone(), variant: variant.clone(), fields, bindings, body: format!("Ok({value})"), result: result.clone() };
     let requirements = ConversionRequirements { scope: Some(part), event_source: Some(producer.clone()), ..Default::default() };
     setup.push("let mut answer_ = None;".into());
     setup.push(format!("scoped_{group}::SLOT.with(|slot| slot.call(std::ptr::null(), scope.id, scoped_{group}::Call::{variant}({arg}&mut answer_))).map_err(runtime::error)?;"));
     let mut source = wrapper(Place::Free, &f.path, &name, &params, &result, &[], &setup, "answer_.expect(\"completed event observation\")?", &requirements);
-    if let Reader::Walk { visitor, inputs, optional, .. } = reader {
+    if let Reader::Walk { visitor, inputs, .. } = reader {
         let hooks = visitor.hooks.join(", ");
-        let fields: Vec<_> = inputs.iter().filter_map(|(_, field)| field.as_ref()).collect();
+        let fields: Vec<_> = inputs.iter().filter_map(|(_, input)| input.field()).collect();
         let field = match fields.as_slice() {
             [] => String::new(),
             [path] => format!(" Borrows the public field `{path}`."),
             _ => format!(" Selects from the public fields {} by event variant.", fields.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ")),
         };
-        let absent = if *optional { " An absent field returns None." } else { "" };
-        source.insert_str(0, &format!("/// Counts calls to one visitor hook ({hooks}).{field}{absent} A different event variant returns None.\n"));
+        let indexed = if inputs.iter().any(|(_, input)| input.indexed()) { " Uses a zero-based index. An out-of-range index returns None." } else { "" };
+        let absent = if inputs.iter().any(|(_, input)| input.optional()) { " An absent field returns None." } else { "" };
+        source.insert_str(0, &format!("/// Counts calls to one visitor hook ({hooks}).{field}{indexed}{absent} A different event variant returns None.\n"));
     }
     free_member(&f.path, name, source, requirements, tuples)
 }

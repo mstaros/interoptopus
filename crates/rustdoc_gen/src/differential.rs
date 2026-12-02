@@ -67,6 +67,18 @@ fn main() {
                 seen.0
             });
             println!("marker-walk={count:?}");
+            for index in [0, 1, 2, usize::MAX] {
+                let batch = match event {
+                    demo::SampleEvent::Backup(backup) => backup.batches.as_ref().and_then(|batches| batches.get(index)),
+                    _ => None,
+                };
+                let count = batch.map(|batch| {
+                    let mut seen = Seen(0);
+                    demo::inspect_batch(&mut seen, batch);
+                    seen.0
+                });
+                println!("indexed-walk={count:?}");
+            }
         });
     }
     for value in [0, 0x41, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x1f980, 0x10ffff, 0x110000, u32::MAX] {
@@ -883,6 +895,11 @@ static class Program
                     using var markerHook = "seen".Utf8();
                     var markers = Interop.demo_inspect_markers(scope, markerHook).AsOk();
                     Console.WriteLine("marker-walk=" + (markers.IsNone ? "None" : $"Some({markers.AsSome()})"));
+                    foreach (nuint position in new nuint[] { 0, 1, 2, nuint.MaxValue }) {
+                        using var hook = "seen".Utf8();
+                        var element = Interop.demo_inspect_batch(scope, hook, position).AsOk();
+                        Console.WriteLine("indexed-walk=" + (element.IsNone ? "None" : $"Some({element.AsSome()})"));
+                    }
                     using var unknown = "unknown".Utf8();
                     if (!Interop.demo_inspect_backup(scope, unknown).IsErr) throw new Exception("unknown hook");
                 }
